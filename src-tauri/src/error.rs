@@ -221,18 +221,26 @@ fn scrub_smp_tokens(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if input[i..].starts_with("smp_") {
+        let matched_prefix = if input[i..].starts_with("smp_") {
+            Some("smp_")
+        } else if input[i..].starts_with("smu_") {
+            Some("smu_")
+        } else {
+            None
+        };
+        if let Some(prefix) = matched_prefix {
             let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             if prev_ok {
-                let mut end = i + 4;
+                let mut end = i + prefix.len();
                 while end < bytes.len()
                     && (bytes[end].is_ascii_alphanumeric()
                         || matches!(bytes[end], b'.' | b'_' | b'-'))
                 {
                     end += 1;
                 }
-                if end > i + 4 {
-                    out.push_str("smp_[REDACTED]");
+                if end > i + prefix.len() {
+                    out.push_str(prefix);
+                    out.push_str("[REDACTED]");
                     i = end;
                     continue;
                 }
@@ -487,13 +495,14 @@ mod tests {
     #[test]
     fn scrubs_all_secret_patterns_without_leaking_values() {
         let raw = "connect mysql://admin:SuperPass99@127.0.0.1:3306/db failed; \
-                   token=smp_live_abcdef123456; Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; \
+                   token=smp_live_abcdef123456; user=smu_live_xyz987654; Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; \
                    \"api_key\": \"sk-secret-value\"; x-api-key: key_987654; password=my_pwd";
         let scrubbed = scrub_sensitive_text(raw);
 
         for leaked in [
             "SuperPass99",
             "smp_live_abcdef123456",
+            "smu_live_xyz987654",
             "eyJhbGciOiJIUzI1NiJ9",
             "sk-secret-value",
             "key_987654",
@@ -504,6 +513,7 @@ mod tests {
                 "scrubbed text leaked `{leaked}`: {scrubbed}"
             );
         }
+        assert!(scrubbed.contains("smu_[REDACTED]"));
         assert!(scrubbed.contains("mysql://admin:[REDACTED]@127.0.0.1:3306/db"));
         assert!(scrubbed.contains("Bearer [REDACTED]"));
         assert!(scrubbed.contains("\"api_key\": \"[REDACTED]\""));

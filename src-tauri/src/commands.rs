@@ -40,6 +40,11 @@ use crate::host_runtime::{
 };
 use crate::keyring::KeyringVault;
 use crate::personal_domain::{PersonalRequestsSnapshot, StorageStatus};
+use crate::server_auth::{
+    CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
+    PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
+    PkceStartResult, ServerProfileSummary, TokenLoginRequest,
+};
 use crate::load_worker::{
     ActiveLoadRunSummary, LoadStartReceipt, LoadStartRequest, LoadStreamEvent, LoadWorkerManager,
 };
@@ -1997,6 +2002,127 @@ pub async fn personal_request_delete(
 ) -> Result<bool, DesktopHostError> {
     let trimmed = require_non_empty_arg(&id, "个人请求 ID", "id")?;
     runtime.personal_request_delete(trimmed).await
+}
+
+/// Lists all saved Team Server profiles (zero plaintext tokens).
+#[tauri::command]
+pub async fn server_profile_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<ServerProfileSummary>, DesktopHostError> {
+    runtime.server_profile_list().await
+}
+
+/// Activates an existing Team Server profile by ID.
+#[tauri::command]
+pub async fn server_profile_activate(
+    runtime: State<'_, DesktopHostRuntime>,
+    profile_id: String,
+) -> Result<ServerProfileSummary, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&profile_id, "服务端配置 ID", "profile_id")?;
+    runtime.server_profile_activate(trimmed).await
+}
+
+/// Logs out a Team Server profile, removing its Keychain token and SQLite record.
+#[tauri::command]
+pub async fn server_profile_logout(
+    runtime: State<'_, DesktopHostRuntime>,
+    profile_id: String,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&profile_id, "服务端配置 ID", "profile_id")?;
+    runtime.server_profile_logout(trimmed).await
+}
+
+/// Starts a PKCE browser loopback login session bound on `127.0.0.1:0`.
+#[tauri::command]
+pub async fn server_auth_start_pkce(
+    runtime: State<'_, DesktopHostRuntime>,
+    request: PkceStartRequest,
+) -> Result<PkceStartResult, DesktopHostError> {
+    runtime.server_auth_start_pkce(request).await
+}
+
+/// Cancels an active PKCE loopback login session and releases its listener port.
+#[tauri::command]
+pub async fn server_auth_cancel_pkce(
+    runtime: State<'_, DesktopHostRuntime>,
+    session_id: String,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&session_id, "PKCE 会话 ID", "session_id")?;
+    runtime.server_auth_cancel_pkce(trimmed).await
+}
+
+/// Returns live or terminal status for a PKCE loopback authorization session.
+#[tauri::command]
+pub fn server_auth_pkce_status(
+    runtime: State<'_, DesktopHostRuntime>,
+    session_id: String,
+) -> Option<PkceSessionStatus> {
+    runtime.server_auth_pkce_status(session_id.trim())
+}
+
+/// Logs in with username/password against `POST /api/auth/desktop/login`.
+#[tauri::command]
+pub async fn server_auth_login_password(
+    runtime: State<'_, DesktopHostRuntime>,
+    request: PasswordLoginRequest,
+) -> Result<ServerProfileSummary, DesktopHostError> {
+    runtime.server_auth_login_password(request).await
+}
+
+/// Verifies and stores a manual `smu_` or `smp_` token strictly in Keychain.
+#[tauri::command]
+pub async fn server_auth_login_token(
+    runtime: State<'_, DesktopHostRuntime>,
+    request: TokenLoginRequest,
+) -> Result<ServerProfileSummary, DesktopHostError> {
+    runtime.server_auth_login_token(request).await
+}
+
+/// Lists remote projects visible to the active Team Server profile.
+#[tauri::command]
+pub async fn cloud_project_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<CloudProjectListResponse, DesktopHostError> {
+    runtime.cloud_project_list().await
+}
+
+/// Pulls a remote project into `<storage_root>/projects/` with cross-Server collision isolation.
+#[tauri::command]
+pub async fn cloud_project_pull(
+    runtime: State<'_, DesktopHostRuntime>,
+    project_code: String,
+) -> Result<MockProjectSummary, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&project_code, "项目编码", "project_code")?;
+    runtime.cloud_project_pull(trimmed).await
+}
+
+/// Publishes an unbound local project or pushes updates for a bound project to the active Server.
+#[tauri::command]
+pub async fn local_project_publish(
+    runtime: State<'_, DesktopHostRuntime>,
+    project_id: String,
+) -> Result<MockProjectSummary, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&project_id, "Mock 项目 ID", "project_id")?;
+    runtime.local_project_publish(trimmed).await
+}
+
+/// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against disk.
+#[tauri::command]
+pub async fn personal_sync_pull_plan(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<PersonalSyncPlanResponse, DesktopHostError> {
+    runtime.personal_sync_pull_plan().await
+}
+
+/// Validates zero secrets, clears `binary_file_path`, pushes Personal Space, and merges response.
+#[tauri::command]
+pub async fn personal_sync_commit_push(
+    runtime: State<'_, DesktopHostRuntime>,
+    request: Option<PersonalSyncPushRequest>,
+) -> Result<PersonalSyncPushOutcome, DesktopHostError> {
+    runtime
+        .personal_sync_commit_push(request.unwrap_or_default())
+        .await
 }
 
 #[cfg(test)]

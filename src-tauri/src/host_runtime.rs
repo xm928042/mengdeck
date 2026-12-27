@@ -59,6 +59,11 @@ use crate::gateway_manager::{
 };
 use crate::keyring::KeyringVault;
 use crate::personal_domain::{self, PersonalRequestsSnapshot, StorageStatus};
+use crate::server_auth::{
+    CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
+    PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
+    PkceStartResult, ServerAuthManager, ServerProfileSummary, TokenLoginRequest,
+};
 use crate::runtime_db::{
     DebugHistoryQuery, DebugHistoryRecord, MockProjectRecord, RuntimeDb, WorkspaceRecord,
     DEFAULT_LOG_MAX_ROWS, DEFAULT_LOG_RETENTION_DAYS, SETTING_UNIFIED_GATEWAY_PORT,
@@ -769,6 +774,7 @@ struct DesktopHostInner {
     db: RuntimeDb,
     vault: KeyringVault,
     storage_manager: StorageManager,
+    server_auth: ServerAuthManager,
     watcher: WorkspaceWatcher,
     outbound_policy: Arc<DesktopLocalPolicy>,
     open_workspaces: RwLock<HashMap<String, OpenWorkspaceState>>,
@@ -850,6 +856,7 @@ impl DesktopHostRuntime {
             db,
             vault,
             storage_manager,
+            server_auth: ServerAuthManager::new(),
             watcher,
             outbound_policy: Arc::new(DesktopLocalPolicy::new()),
             open_workspaces: RwLock::new(HashMap::new()),
@@ -5159,6 +5166,164 @@ impl DesktopHostRuntime {
     }
 
     // =========================================================================
+    // Team Server Auth (PKCE / Password / Token), Profiles & Cloud/Personal Sync
+    // =========================================================================
+
+    /// Lists all configured Team Server profiles (never returns plaintext tokens).
+    pub async fn server_profile_list(&self) -> Result<Vec<ServerProfileSummary>, DesktopHostError> {
+        self.inner
+            .server_auth
+            .list_profiles(&self.inner.db, &self.inner.vault)
+            .await
+    }
+
+    /// Activates an existing Team Server profile by ID.
+    pub async fn server_profile_activate(
+        &self,
+        profile_id: &str,
+    ) -> Result<ServerProfileSummary, DesktopHostError> {
+        self.inner
+            .server_auth
+            .activate_profile(&self.inner.db, &self.inner.vault, profile_id)
+            .await
+    }
+
+    /// Logs out a Team Server profile, removing its Keychain token and SQLite record.
+    pub async fn server_profile_logout(&self, profile_id: &str) -> Result<bool, DesktopHostError> {
+        self.inner
+            .server_auth
+            .logout_profile(&self.inner.db, &self.inner.vault, profile_id)
+            .await
+    }
+
+    /// Starts a PKCE loopback browser authorization session on `127.0.0.1:0`.
+    pub async fn server_auth_start_pkce(
+        &self,
+        req: PkceStartRequest,
+    ) -> Result<PkceStartResult, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        self.inner
+            .server_auth
+            .start_pkce(self.inner.db.clone(), self.inner.vault.clone(), req)
+            .await
+    }
+
+    /// Cancels an active PKCE loopback session and releases its listener port.
+    pub async fn server_auth_cancel_pkce(&self, session_id: &str) -> Result<bool, DesktopHostError> {
+        self.inner.server_auth.cancel_pkce(session_id).await
+    }
+
+    /// Returns live or terminal status for a PKCE loopback session.
+    #[must_use]
+    pub fn server_auth_pkce_status(&self, session_id: &str) -> Option<PkceSessionStatus> {
+        self.inner.server_auth.pkce_status(session_id)
+    }
+
+    /// Logs in with username/password against `POST /api/auth/desktop/login`.
+    pub async fn server_auth_login_password(
+        &self,
+        req: PasswordLoginRequest,
+    ) -> Result<ServerProfileSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        self.inner
+            .server_auth
+            .login_password(&self.inner.db, &self.inner.vault, req)
+            .await
+    }
+
+    /// Verifies and stores a manual `smu_` or `smp_` token strictly in Keychain.
+    pub async fn server_auth_login_token(
+        &self,
+        req: TokenLoginRequest,
+    ) -> Result<ServerProfileSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        self.inner
+            .server_auth
+            .login_token(&self.inner.db, &self.inner.vault, req)
+            .await
+    }
+
+    /// Lists cloud projects visible to the active Team Server profile (`GET /api/projects`).
+    pub async fn cloud_project_list(&self) -> Result<CloudProjectListResponse, DesktopHostError> {
+        self.inner
+            .server_auth
+            .cloud_project_list(&self.inner.db, &self.inner.vault)
+            .await
+    }
+
+    /// Pulls a remote project into `<storage_root>/projects/` (handling cross-Server collisions)
+    /// and refreshes the unified gateway mount if enabled.
+    pub async fn cloud_project_pull(
+        &self,
+        project_code: &str,
+    ) -> Result<MockProjectSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        let pulled = self
+            .inner
+            .server_auth
+            .cloud_project_pull(&self.inner.db, &self.inner.vault, &storage_root, project_code)
+            .await?;
+        if pulled.record.enabled {
+            let mount_res = {
+                let mut gw_guard = self.inner.unified_gateway.lock().await;
+                if let Some(gw) = gw_guard.as_mut() {
+                    self.mount_project_on_gateway(gw, &storage_root, &pulled.record)
+                        .await
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(err) = mount_res {
+                self.set_project_error(&pulled.record.id, Some(err));
+            } else {
+                self.set_project_error(&pulled.record.id, None);
+            }
+        }
+        Ok(self.build_mock_project_summary(pulled.record).await)
+    }
+
+    /// Publishes an unbound local project or pushes updates for a bound project to the active Server.
+    pub async fn local_project_publish(
+        &self,
+        project_id: &str,
+    ) -> Result<MockProjectSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        let record = self
+            .inner
+            .server_auth
+            .local_project_publish(&self.inner.db, &self.inner.vault, &storage_root, project_id)
+            .await?;
+        Ok(self.build_mock_project_summary(record).await)
+    }
+
+    /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against local disk.
+    pub async fn personal_sync_pull_plan(
+        &self,
+    ) -> Result<PersonalSyncPlanResponse, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        self.inner
+            .server_auth
+            .personal_sync_pull_plan(&self.inner.db, &self.inner.vault, &storage_root)
+            .await
+    }
+
+    /// Validates zero secrets, clears `binary_file_path`, pushes Personal Space, and merges response.
+    pub async fn personal_sync_commit_push(
+        &self,
+        req: PersonalSyncPushRequest,
+    ) -> Result<PersonalSyncPushOutcome, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        self.inner
+            .server_auth
+            .personal_sync_commit_push(&self.inner.db, &self.inner.vault, &storage_root, req)
+            .await
+    }
+
+    // =========================================================================
     // Shutdown & Lifecycle Cleanup
     // =========================================================================
 
@@ -5166,6 +5331,7 @@ impl DesktopHostRuntime {
     /// clears open workspace state, and closes the SQLite [`RuntimeDb`] pool.
     pub async fn shutdown_all(&self) {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
+        self.inner.server_auth.shutdown().await;
         let _ = self.inner.watcher_shutdown_tx.send(true);
         self.inner.watcher.stop_all();
 

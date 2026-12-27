@@ -417,7 +417,7 @@ async fn e2e_single_port_five_protocols_and_self_loop_guard() {
         examples: vec![make_stub(
             "orders-ok",
             200,
-            r#"{"order_id":"ord-42","env":"${vars.ENV_TAG}"}"#,
+            r#"{"order_id":"ord-42","env":"${env.ENV_TAG}"}"#,
         )],
     };
 

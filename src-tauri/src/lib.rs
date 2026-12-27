@@ -11,6 +11,7 @@ pub mod menu;
 pub mod personal_domain;
 pub mod process_util;
 pub mod runtime_db;
+pub mod server_auth;
 pub mod storage_manager;
 pub mod tray;
 pub mod watcher;
@@ -709,6 +710,20 @@ pub fn run() {
             commands::personal_request_list,
             commands::personal_request_save,
             commands::personal_request_delete,
+            // Team Server Auth, Multi-Server Profiles, Cloud Projects & Personal Sync
+            commands::server_profile_list,
+            commands::server_profile_activate,
+            commands::server_profile_logout,
+            commands::server_auth_start_pkce,
+            commands::server_auth_cancel_pkce,
+            commands::server_auth_pkce_status,
+            commands::server_auth_login_password,
+            commands::server_auth_login_token,
+            commands::cloud_project_list,
+            commands::cloud_project_pull,
+            commands::local_project_publish,
+            commands::personal_sync_pull_plan,
+            commands::personal_sync_commit_push,
         ])
         .build(tauri::generate_context!())
     {

@@ -1,0 +1,3826 @@
+//! Team Server authentication (PKCE loopback, password, manual token), multi-Server profiles,
+//! cloud project pull/publish with cross-Server collision isolation, and Personal Space 3-way sync.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chrono::{SecondsFormat, Utc};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use simmock_protocol::{
+    api_canonical_sha256, bank_datasource_canonical_sha256, bank_set_canonical_sha256,
+    canonical_sha256, compute_personal_sync_plan, environment_canonical_sha256,
+    load_plan_canonical_sha256, sanitize_personal_space_for_sync, scenario_canonical_sha256,
+    validate_personal_space_secrets, validate_project_json_secrets, validate_project_secrets,
+    EnvironmentScope, EnvironmentSpec, PersonalSpaceEnvelope, ProtocolKind,
+    RequestAuthKind as ProtocolRequestAuthKind, SavedRequestSpec as ProtocolSavedRequestSpec,
+    SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::{sanitize_ascii, scrub_sensitive_text, DesktopHostError};
+use crate::keyring::{self, KeyringVault};
+use crate::runtime_db::{
+    MockProjectRecord, PersonalSyncStateRecord, RuntimeDb, ServerProfileRecord,
+    SETTING_ACTIVE_SERVER_PROFILE_ID,
+};
+use crate::workspace_store::{
+    self, ApiKeyLocation, RequestAuthKind, RequestAuthSpec, RequestBodyMode, RequestKvItem,
+    SavedRequestSpec,
+};
+
+/// Default timeout for a PKCE browser loopback authorization session (10 minutes).
+pub const DEFAULT_PKCE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default user-visible token name sent to Team Server during desktop sign-in.
+pub const DEFAULT_AUTH_TOKEN_NAME: &str = "MengDeck Desktop";
+
+/// Default desktop user-token lifetime in days.
+pub const DEFAULT_TOKEN_EXPIRES_DAYS: i64 = 90;
+
+const MAX_CALLBACK_HEAD_BYTES: usize = 16 * 1024;
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_AUTH_RESPONSE_BYTES: usize = 1_048_576;
+const MAX_SYNC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RECENT_PKCE_STATUSES: usize = 64;
+const SETTING_PERSONAL_SYNC_REVISION_PREFIX: &str = "personal_sync_revision:";
+
+/// Sanitized Team Server profile returned across IPC (never contains plaintext tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub server_url: String,
+    pub profile_slug: String,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    /// One of `"browser_pkce"`, `"password"`, or `"token"`.
+    pub auth_kind: String,
+    /// Opaque OS Keychain reference (`server-profile/<profile_id>`).
+    pub token_secret_ref: String,
+    pub has_token: bool,
+    pub is_active: bool,
+    pub last_verified_at: Option<String>,
+    pub updated_at: String,
+}
+
+/// Immediate response returned when starting a PKCE loopback login session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkceStartResult {
+    pub session_id: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub expires_at: String,
+}
+
+/// Live or terminal status of a PKCE loopback authorization session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PkceSessionStatus {
+    Pending {
+        session_id: String,
+        authorize_url: String,
+        redirect_uri: String,
+        expires_at: String,
+    },
+    Completed {
+        session_id: String,
+        profile: ServerProfileSummary,
+    },
+    Cancelled {
+        session_id: String,
+    },
+    TimedOut {
+        session_id: String,
+    },
+    Failed {
+        session_id: String,
+        error: DesktopHostError,
+    },
+}
+
+/// Request payload for `server_auth_start_pkce`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PkceStartRequest {
+    pub server_url: String,
+    pub profile_name: Option<String>,
+    pub token_name: Option<String>,
+    pub expires_in_days: Option<i64>,
+}
+
+/// Request payload for `server_auth_login_password`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasswordLoginRequest {
+    pub server_url: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub token_name: Option<String>,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
+}
+
+/// Request payload for `server_auth_login_token`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenLoginRequest {
+    pub server_url: String,
+    pub token: String,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub project_code: Option<String>,
+}
+
+/// Summary row for a cloud project returned by `GET /api/projects`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudProjectItem {
+    pub id: String,
+    pub code: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub base_path: String,
+    #[serde(default)]
+    pub default_port: Option<u16>,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub my_role: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Paginated response returned by `cloud_project_list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudProjectListResponse {
+    pub items: Vec<CloudProjectItem>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+/// Result returned by `personal_sync_pull_plan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalSyncPlanResponse {
+    pub profile_id: String,
+    pub server_url: String,
+    pub plan: SyncPlan,
+    pub local_space: PersonalSpaceEnvelope,
+    pub remote_space: PersonalSpaceEnvelope,
+    pub base_hashes: BTreeMap<String, String>,
+    pub remote_base_hashes: BTreeMap<String, String>,
+    pub remote_revision: String,
+}
+
+/// Request payload for `personal_sync_commit_push`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonalSyncPushRequest {
+    pub conflict_strategy: Option<String>,
+    pub resolutions: Option<BTreeMap<String, String>>,
+    pub expected_revision: Option<String>,
+}
+
+/// Result returned by `personal_sync_commit_push`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalSyncPushOutcome {
+    pub synced: bool,
+    pub conflict: bool,
+    pub conflict_count: usize,
+    pub pull_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SyncPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<PersonalSpaceEnvelope>,
+    pub base_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DesktopHostError>,
+}
+
+/// Internal result returned by [`ServerAuthManager::cloud_project_pull`] for gateway refresh.
+pub struct CloudPulledProject {
+    pub record: MockProjectRecord,
+    pub base_hashes: BTreeMap<String, String>,
+    pub project_revision: Option<String>,
+    pub server_response: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RemoteUserInfo {
+    id: Option<String>,
+    username: Option<String>,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+struct ActivePkceSession {
+    cancel_tx: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+/// Manages active PKCE loopback listeners and Team Server auth/sync HTTP calls.
+#[derive(Clone)]
+pub struct ServerAuthManager {
+    client: reqwest::Client,
+    pkce_timeout: Duration,
+    sessions: Arc<Mutex<HashMap<String, ActivePkceSession>>>,
+    statuses: Arc<Mutex<HashMap<String, PkceSessionStatus>>>,
+}
+
+impl Default for ServerAuthManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerAuthManager {
+    /// Creates a new [`ServerAuthManager`] with the default 10-minute PKCE timeout.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_config(default_auth_http_client(), DEFAULT_PKCE_TIMEOUT)
+    }
+
+    /// Creates a [`ServerAuthManager`] with an explicit HTTP client and PKCE timeout (for tests).
+    #[must_use]
+    pub fn with_config(client: reqwest::Client, pkce_timeout: Duration) -> Self {
+        Self {
+            client,
+            pkce_timeout,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            statuses: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Starts a PKCE loopback authorization session bound on `127.0.0.1:0`.
+    pub async fn start_pkce(
+        &self,
+        db: RuntimeDb,
+        vault: KeyringVault,
+        req: PkceStartRequest,
+    ) -> Result<PkceStartResult, DesktopHostError> {
+        let server_url = normalize_server_url(&req.server_url)?;
+        let token_name = normalize_token_name(req.token_name.as_deref())?;
+        let expires_in_days = normalize_expires_in_days(req.expires_in_days)?;
+        let profile_name = req
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
+            DesktopHostError::io(
+                "无法绑定本地 PKCE 回调端口",
+                "Failed to bind local PKCE callback port",
+                err,
+            )
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| {
+                DesktopHostError::io(
+                    "无法读取本地 PKCE 回调端口",
+                    "Failed to inspect local PKCE callback port",
+                    err,
+                )
+            })?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let code_verifier = generate_pkce_verifier();
+        let code_challenge = compute_pkce_s256_challenge(&code_verifier);
+        let state = generate_oauth_state();
+        let authorize_url = build_authorize_url(
+            &server_url,
+            &redirect_uri,
+            &code_challenge,
+            &state,
+            &token_name,
+            expires_in_days,
+        )?;
+        let session_id = Uuid::new_v4().to_string();
+        let expires_at_dt = Utc::now()
+            + chrono::Duration::milliseconds(
+                i64::try_from(self.pkce_timeout.as_millis()).unwrap_or(600_000),
+            );
+        let expires_at = expires_at_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
+
+        let pending = PkceSessionStatus::Pending {
+            session_id: session_id.clone(),
+            authorize_url: authorize_url.clone(),
+            redirect_uri: redirect_uri.clone(),
+            expires_at: expires_at.clone(),
+        };
+        set_session_status(&self.statuses, &session_id, pending);
+
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let ctx = PkceLoopContext {
+            session_id: session_id.clone(),
+            server_url,
+            profile_name,
+            redirect_uri: redirect_uri.clone(),
+            code_verifier,
+            expected_state: state,
+            timeout: self.pkce_timeout,
+            client: self.client.clone(),
+            db,
+            vault,
+            statuses: Arc::clone(&self.statuses),
+            sessions: Arc::clone(&self.sessions),
+        };
+        let task = tokio::spawn(run_pkce_loopback_task(listener, cancel_rx, ctx));
+
+        if let Ok(mut guard) = self.sessions.lock() {
+            guard.insert(
+                session_id.clone(),
+                ActivePkceSession {
+                    cancel_tx: Some(cancel_tx),
+                    task: Some(task),
+                },
+            );
+        }
+
+        Ok(PkceStartResult {
+            session_id,
+            authorize_url,
+            redirect_uri,
+            expires_at,
+        })
+    }
+
+    /// Returns the live or terminal status for a PKCE session ID.
+    #[must_use]
+    pub fn pkce_status(&self, session_id: &str) -> Option<PkceSessionStatus> {
+        self.statuses
+            .lock()
+            .ok()
+            .and_then(|map| map.get(session_id.trim()).cloned())
+    }
+
+    /// Cancels an active PKCE loopback session and waits for its listener port to be released.
+    pub async fn cancel_pkce(&self, session_id: &str) -> Result<bool, DesktopHostError> {
+        let trimmed = session_id.trim();
+        let entry = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(trimmed));
+        let Some(mut active) = entry else {
+            return Ok(false);
+        };
+        if let Some(tx) = active.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(mut handle) = active.task.take() {
+            if tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        set_session_status(
+            &self.statuses,
+            trimmed,
+            PkceSessionStatus::Cancelled {
+                session_id: trimmed.to_string(),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Cancels all active PKCE loopback listeners during host shutdown.
+    pub async fn shutdown(&self) {
+        let drained: Vec<(String, ActivePkceSession)> = self
+            .sessions
+            .lock()
+            .map(|mut map| map.drain().collect())
+            .unwrap_or_default();
+        for (id, mut active) in drained {
+            if let Some(tx) = active.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(mut handle) = active.task.take() {
+                if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+            set_session_status(
+                &self.statuses,
+                &id,
+                PkceSessionStatus::Cancelled {
+                    session_id: id.clone(),
+                },
+            );
+        }
+    }
+
+    /// Authenticates against `POST /api/auth/desktop/login` and stores `smu_` strictly in Keychain.
+    pub async fn login_password(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        req: PasswordLoginRequest,
+    ) -> Result<ServerProfileSummary, DesktopHostError> {
+        let server_url = normalize_server_url(&req.server_url)?;
+        let username = req.username.trim();
+        if username.is_empty() || req.password.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                "用户名和密码不能为空",
+                "Username and password must not be empty",
+            ));
+        }
+        let token_name = normalize_token_name(req.token_name.as_deref())?;
+        let expires_in_days = normalize_expires_in_days(req.expires_in_days)?;
+        let profile_name = req
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut secrets = vec![req.password.clone()];
+        let endpoint = build_api_url(&server_url, &["api", "auth", "desktop", "login"])?;
+        let body = json!({
+            "username": username,
+            "password": req.password,
+            "token_name": token_name,
+            "expires_in_days": expires_in_days,
+        });
+
+        let payload = self
+            .send_json_request(
+                reqwest::Method::POST,
+                endpoint,
+                None,
+                Some(&body),
+                MAX_AUTH_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        let token = extract_required_token(&payload, &secrets)?;
+        secrets.push(token.clone());
+        let user = extract_remote_user_info(payload.get("user"));
+
+        let record = persist_authenticated_profile(
+            db,
+            vault,
+            &server_url,
+            profile_name.as_deref(),
+            "password",
+            &token,
+            user,
+        )
+        .await
+        .map_err(|err| scrub_error_values(err, &secrets))?;
+
+        Ok(build_profile_summary(record, vault, true))
+    }
+
+    /// Verifies and stores a manual `smu_` or `smp_` token strictly in Keychain.
+    pub async fn login_token(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        req: TokenLoginRequest,
+    ) -> Result<ServerProfileSummary, DesktopHostError> {
+        let server_url = normalize_server_url(&req.server_url)?;
+        let token = req.token.trim().to_string();
+        if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(DesktopHostError::invalid_input(
+                "访问令牌不能为空且不能包含空白或控制字符",
+                "Access token must be non-empty without whitespace or control characters",
+            ));
+        }
+        let profile_name = req
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut secrets = vec![token.clone()];
+
+        let user = if token.starts_with("smu_") {
+            let endpoint = build_api_url(&server_url, &["api", "auth", "me"])?;
+            let payload = self
+                .send_json_request(
+                    reqwest::Method::GET,
+                    endpoint,
+                    Some(&token),
+                    None,
+                    MAX_AUTH_RESPONSE_BYTES,
+                    &mut secrets,
+                )
+                .await?;
+            extract_remote_user_info(payload.get("user"))
+        } else if token.starts_with("smp_") {
+            let project_code = req
+                .project_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DesktopHostError::new(
+                        "desktop.smp_project_code_required",
+                        "项目令牌 `smp_` 校验时必须提供对应的 `project_code`",
+                        "Project token `smp_` requires `project_code` for verification",
+                    )
+                })?;
+            validate_path_segment("project_code", project_code)?;
+            let endpoint = build_api_url(
+                &server_url,
+                &["api", "projects", project_code, "sync", "pull"],
+            )?;
+            let _ = self
+                .send_json_request(
+                    reqwest::Method::GET,
+                    endpoint,
+                    Some(&token),
+                    None,
+                    MAX_SYNC_RESPONSE_BYTES,
+                    &mut secrets,
+                )
+                .await?;
+            RemoteUserInfo {
+                username: Some(format!("project:{project_code}")),
+                display_name: Some(format!("Project Token ({project_code})")),
+                ..RemoteUserInfo::default()
+            }
+        } else {
+            return Err(DesktopHostError::new(
+                "desktop.invalid_token_format",
+                "仅支持 `smu_` 用户令牌或 `smp_` 项目令牌",
+                "Only `smu_` user tokens or `smp_` project tokens are supported",
+            ));
+        };
+
+        let record = persist_authenticated_profile(
+            db,
+            vault,
+            &server_url,
+            profile_name.as_deref(),
+            "token",
+            &token,
+            user,
+        )
+        .await
+        .map_err(|err| scrub_error_values(err, &secrets))?;
+
+        Ok(build_profile_summary(record, vault, true))
+    }
+
+    /// Lists all configured server profiles (zero plaintext tokens).
+    pub async fn list_profiles(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+    ) -> Result<Vec<ServerProfileSummary>, DesktopHostError> {
+        let active_id = get_active_profile_id(db).await?;
+        let profiles = db.list_server_profiles().await?;
+        Ok(profiles
+            .into_iter()
+            .map(|rec| {
+                let is_active = active_id.as_deref() == Some(rec.id.as_str());
+                build_profile_summary(rec, vault, is_active)
+            })
+            .collect())
+    }
+
+    /// Activates an existing server profile by ID.
+    pub async fn activate_profile(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        profile_id: &str,
+    ) -> Result<ServerProfileSummary, DesktopHostError> {
+        let trimmed = profile_id.trim();
+        let rec = db
+            .get_server_profile(trimmed)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("服务端配置 `{trimmed}`"),
+                    format!("Server profile `{}`", sanitize_ascii(trimmed)),
+                )
+            })?;
+        set_active_profile_id(db, &rec.id).await?;
+        Ok(build_profile_summary(rec, vault, true))
+    }
+
+    /// Logs out a server profile, removing its Keychain token, revision setting, and SQLite metadata.
+    pub async fn logout_profile(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        profile_id: &str,
+    ) -> Result<bool, DesktopHostError> {
+        let trimmed = profile_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let _ = vault.delete_server_profile_token(trimmed);
+        let _ = db
+            .delete_app_setting(&personal_sync_revision_key(trimmed))
+            .await;
+        let deleted = db.delete_server_profile(trimmed).await?;
+        if get_active_profile_id(db).await?.as_deref() == Some(trimmed) {
+            let _ = db.delete_app_setting(SETTING_ACTIVE_SERVER_PROFILE_ID).await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Lists remote projects visible to the active profile (`GET /api/projects`).
+    pub async fn cloud_project_list(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+    ) -> Result<CloudProjectListResponse, DesktopHostError> {
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let mut secrets = vec![token.clone()];
+        let endpoint = build_api_url(&profile.server_url, &["api", "projects"])?;
+        let payload = self
+            .send_json_request(
+                reqwest::Method::GET,
+                endpoint,
+                Some(&token),
+                None,
+                MAX_AUTH_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        let items_val = payload
+            .get("items")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let items: Vec<CloudProjectItem> = serde_json::from_value(items_val).map_err(|err| {
+            DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                format!("解析云端项目列表失败：{err}"),
+                format!("Failed to parse cloud project list: {err}"),
+            )
+        })?;
+        let total = payload
+            .get("total")
+            .and_then(Value::as_i64)
+            .unwrap_or(items.len() as i64);
+        let page = payload.get("page").and_then(Value::as_i64).unwrap_or(1);
+        let page_size = payload
+            .get("page_size")
+            .and_then(Value::as_i64)
+            .unwrap_or(items.len() as i64);
+        Ok(CloudProjectListResponse {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    /// Pulls a remote project from the active Server into `<storage_root>/projects/`.
+    ///
+    /// Enforces the cross-Server collision rule: if another `mock_projects` row already occupies
+    /// `project_code` with a different (or unbound) `remote_server_url`, stores the pulled project
+    /// at `projects/<project_code>__<profile_slug>/`.
+    pub async fn cloud_project_pull(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        storage_root: &Path,
+        project_code: &str,
+    ) -> Result<CloudPulledProject, DesktopHostError> {
+        let clean_code = validate_path_segment("project_code", project_code)?;
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let active_url = normalize_server_url(&profile.server_url)?;
+        let profile_slug = compute_profile_slug(&profile.name, &active_url, &profile.id);
+        let mut secrets = vec![token.clone()];
+
+        let endpoint = build_api_url(
+            &active_url,
+            &["api", "projects", &clean_code, "sync", "pull"],
+        )?;
+        let payload = self
+            .send_json_request(
+                reqwest::Method::GET,
+                endpoint,
+                Some(&token),
+                None,
+                MAX_SYNC_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        let (remote_project, server_base_hashes, project_revision, remote_project_id) =
+            extract_project_pull_payload(payload)?;
+        validate_project_secrets(&remote_project).map_err(DesktopHostError::from)?;
+
+        let existing_projects = db.list_mock_projects().await?;
+        let same_binding = existing_projects.iter().find(|p| {
+            p.project_code.eq_ignore_ascii_case(&clean_code)
+                && p.remote_server_url
+                    .as_deref()
+                    .and_then(|u| normalize_server_url(u).ok())
+                    .as_deref()
+                    == Some(active_url.as_str())
+        });
+
+        let (record_id, relative_path, enabled, standalone_port, standalone_keep_prefix, existing_remote_id) =
+            if let Some(existing) = same_binding {
+                (
+                    existing.id.clone(),
+                    existing.relative_path.clone(),
+                    existing.enabled,
+                    existing.standalone_port,
+                    existing.standalone_keep_prefix,
+                    existing.remote_project_id.clone(),
+                )
+            } else {
+                let rel = pick_cloud_project_relative_path(
+                    storage_root,
+                    &existing_projects,
+                    &clean_code,
+                    &active_url,
+                    &profile_slug,
+                );
+                (
+                    Uuid::new_v4().to_string(),
+                    rel,
+                    true,
+                    None,
+                    true,
+                    None,
+                )
+            };
+
+        let project_root = storage_root.join(&relative_path);
+        let save_root = project_root.clone();
+        let save_project = remote_project.clone();
+        tokio::task::spawn_blocking(move || {
+            workspace_store::save_workspace_with_options(
+                &save_root,
+                &save_project,
+                standalone_port,
+                standalone_keep_prefix,
+                None,
+            )?;
+            workspace_store::ensure_global_bank_set_file(&save_root, None)?;
+            Ok::<_, DesktopHostError>(())
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存云端项目文件任务异常中断：{err}"),
+                format!("Cloud project write task panicked: {err}"),
+            )
+        })??;
+
+        let effective_base_hashes = match server_base_hashes {
+            Some(map) => map,
+            None => compute_project_entity_hashes(&remote_project, true)?,
+        };
+        let hashes_json = serde_json::to_string(&effective_base_hashes).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化同步基线哈希失败：{err}"),
+                format!("Failed to serialize sync base hashes: {err}"),
+            )
+        })?;
+
+        let record = MockProjectRecord {
+            id: record_id,
+            project_code: remote_project.project.code.clone(),
+            name: remote_project.project.name.clone(),
+            relative_path,
+            enabled,
+            standalone_port,
+            standalone_keep_prefix,
+            remote_server_url: Some(active_url),
+            remote_project_id: remote_project_id.or(existing_remote_id),
+            last_sync_hashes_json: hashes_json,
+            updated_at: now_utc_rfc3339(),
+        };
+        let persisted = db.upsert_mock_project(&record).await?;
+
+        Ok(CloudPulledProject {
+            record: persisted,
+            base_hashes: effective_base_hashes,
+            project_revision,
+            server_response: None,
+        })
+    }
+
+    /// Publishes an unbound local project or pushes updates for a bound project to the active Server.
+    ///
+    /// Strictly rejects pushing a project bound to a different `remote_server_url`.
+    pub async fn local_project_publish(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        storage_root: &Path,
+        project_id: &str,
+    ) -> Result<MockProjectRecord, DesktopHostError> {
+        let trimmed_id = project_id.trim();
+        let record = db.get_mock_project(trimmed_id).await?.ok_or_else(|| {
+            DesktopHostError::not_found(
+                format!("Mock 项目 `{trimmed_id}`"),
+                format!("Mock project `{}`", sanitize_ascii(trimmed_id)),
+            )
+        })?;
+
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let active_url = normalize_server_url(&profile.server_url)?;
+        let mut secrets = vec![token.clone()];
+
+        // Strict cross-Server guard BEFORE any network call!
+        if let Some(ref bound_raw) = record.remote_server_url {
+            let bound_url = normalize_server_url(bound_raw)?;
+            if bound_url != active_url {
+                return Err(DesktopHostError::new(
+                    "desktop.sync_server_mismatch",
+                    format!(
+                        "项目 `{}` 已绑定至 `{bound_url}`，禁止推送到当前活跃服务端 `{active_url}`",
+                        record.project_code
+                    ),
+                    format!(
+                        "Project `{}` is bound to `{bound_url}`; refusing to push to active server `{active_url}`",
+                        sanitize_ascii(&record.project_code)
+                    ),
+                ));
+            }
+        }
+
+        let project_root = storage_root.join(&record.relative_path);
+        let load_path = project_root.clone();
+        let loaded = tokio::task::spawn_blocking(move || workspace_store::load_workspace(&load_path))
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("读取本地项目任务异常中断：{err}"),
+                    format!("Local project load task panicked: {err}"),
+                )
+            })??;
+        for parse_err in &loaded.parse_errors {
+            if matches!(
+                parse_err.error.code.as_str(),
+                "protocol.secret_plaintext_forbidden"
+                    | "protocol.secret_leak_detected"
+                    | "desktop.request_secret_plaintext_forbidden"
+                    | "desktop.invalid_json"
+            ) {
+                return Err(parse_err.error.clone());
+            }
+        }
+        let envelope = loaded.project;
+        validate_project_secrets(&envelope).map_err(DesktopHostError::from)?;
+
+        let (target_ref, remote_project_id, is_initial_publish) =
+            if record.remote_server_url.is_none() {
+                let create_url = build_api_url(&active_url, &["api", "projects"])?;
+                let create_body = json!({
+                    "code": envelope.project.code,
+                    "name": envelope.project.name,
+                    "description": envelope.project.description,
+                    "faker_locale": envelope.project.faker_locale,
+                    "base_path": envelope.project.base_path,
+                    "default_port": envelope.project.default_port,
+                });
+                let created = self
+                    .send_json_request(
+                        reqwest::Method::POST,
+                        create_url,
+                        Some(&token),
+                        Some(&create_body),
+                        MAX_AUTH_RESPONSE_BYTES,
+                        &mut secrets,
+                    )
+                    .await?;
+                let created_id = created
+                    .get("project")
+                    .and_then(|p| p.get("id"))
+                    .or_else(|| created.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let created_code = created
+                    .get("project")
+                    .and_then(|p| p.get("code"))
+                    .or_else(|| created.get("code"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| envelope.project.code.clone());
+                let target = created_id
+                    .clone()
+                    .unwrap_or(created_code);
+                (target, created_id, true)
+            } else {
+                let target = record
+                    .remote_project_id
+                    .clone()
+                    .unwrap_or_else(|| record.project_code.clone());
+                (target, record.remote_project_id.clone(), false)
+            };
+
+        let base_hashes: BTreeMap<String, String> =
+            serde_json::from_str(&record.last_sync_hashes_json).unwrap_or_default();
+        let mut push_body = json!({
+            "project": envelope,
+            "base_hashes": base_hashes,
+            "include_local_envs": true,
+        });
+        if is_initial_publish {
+            if let Some(obj) = push_body.as_object_mut() {
+                // Initial publish onto a freshly-created remote project overrides the auto-seeded empty global bank set.
+                obj.insert("conflict_strategy".to_string(), json!("prefer_local"));
+            }
+        }
+
+        let push_url = build_api_url(
+            &active_url,
+            &["api", "projects", &target_ref, "sync", "push"],
+        )?;
+        let push_resp = self
+            .send_json_request(
+                reqwest::Method::POST,
+                push_url,
+                Some(&token),
+                Some(&push_body),
+                MAX_SYNC_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        let updated_hashes = push_resp
+            .get("base_hashes")
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .map(Ok)
+            .unwrap_or_else(|| compute_project_entity_hashes(&envelope, true))?;
+        let hashes_json = serde_json::to_string(&updated_hashes).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化同步基线哈希失败：{err}"),
+                format!("Failed to serialize sync base hashes: {err}"),
+            )
+        })?;
+
+        let updated_record = MockProjectRecord {
+            remote_server_url: Some(active_url),
+            remote_project_id,
+            last_sync_hashes_json: hashes_json,
+            updated_at: now_utc_rfc3339(),
+            ..record
+        };
+        db.upsert_mock_project(&updated_record).await
+    }
+
+    /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against local disk.
+    pub async fn personal_sync_pull_plan(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        storage_root: &Path,
+    ) -> Result<PersonalSyncPlanResponse, DesktopHostError> {
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let active_url = normalize_server_url(&profile.server_url)?;
+        let mut secrets = vec![token.clone()];
+
+        let root = storage_root.to_path_buf();
+        let (local_space, _raw_reqs) =
+            tokio::task::spawn_blocking(move || load_personal_space_strict(&root))
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("加载本地个人空间任务异常中断：{err}"),
+                        format!("Local personal space load task panicked: {err}"),
+                    )
+                })??;
+        let mut local_for_plan = local_space;
+        sanitize_personal_space_for_sync(&mut local_for_plan);
+
+        let endpoint = build_api_url(&active_url, &["api", "personal", "sync"])?;
+        let payload = self
+            .send_json_request(
+                reqwest::Method::GET,
+                endpoint,
+                Some(&token),
+                None,
+                MAX_SYNC_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        let (remote_space, remote_base_hashes, remote_revision) =
+            extract_personal_pull_payload(payload)?;
+        validate_personal_space_secrets(&remote_space).map_err(DesktopHostError::from)?;
+
+        let base_hashes = load_personal_base_hashes(db, &profile.id).await?;
+        let plan = compute_personal_sync_plan(&base_hashes, &local_for_plan, &remote_space)
+            .map_err(DesktopHostError::from)?;
+
+        Ok(PersonalSyncPlanResponse {
+            profile_id: profile.id,
+            server_url: active_url,
+            plan,
+            local_space: local_for_plan,
+            remote_space,
+            base_hashes,
+            remote_base_hashes,
+            remote_revision,
+        })
+    }
+
+    /// Validates zero secrets, clears `binary_file_path`, pushes Personal Space, and merges response.
+    pub async fn personal_sync_commit_push(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        storage_root: &Path,
+        req: PersonalSyncPushRequest,
+    ) -> Result<PersonalSyncPushOutcome, DesktopHostError> {
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let active_url = normalize_server_url(&profile.server_url)?;
+        let mut secrets = vec![token.clone()];
+
+        let root = storage_root.to_path_buf();
+        let (mut outgoing_space, existing_reqs) =
+            tokio::task::spawn_blocking(move || load_personal_space_strict(&root))
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("加载本地个人空间任务异常中断：{err}"),
+                        format!("Local personal space load task panicked: {err}"),
+                    )
+                })??;
+
+        // Hard zero-secret gate BEFORE clearing fields or sending anything over HTTP!
+        validate_personal_space_secrets(&outgoing_space).map_err(DesktopHostError::from)?;
+        let raw_space_val = serde_json::to_value(&outgoing_space).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化个人空间失败：{err}"),
+                format!("Failed to serialize personal space: {err}"),
+            )
+        })?;
+        validate_project_json_secrets(&raw_space_val).map_err(DesktopHostError::from)?;
+
+        // Clear device-local `binary_file_path` on wire while preserving env `scope`!
+        sanitize_personal_space_for_sync(&mut outgoing_space);
+
+        let base_hashes = load_personal_base_hashes(db, &profile.id).await?;
+        let expected_rev = match req.expected_revision {
+            Some(r) if !r.trim().is_empty() => Some(r.trim().to_string()),
+            _ => load_personal_sync_revision_str(db, &profile.id).await?,
+        };
+
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "space".to_string(),
+            serde_json::to_value(&outgoing_space).map_err(|err| {
+                DesktopHostError::internal(
+                    format!("编码个人空间推送报文失败：{err}"),
+                    format!("Failed to encode personal space push payload: {err}"),
+                )
+            })?,
+        );
+        body.insert(
+            "base_hashes".to_string(),
+            serde_json::to_value(&base_hashes).unwrap_or_else(|_| json!({})),
+        );
+        if let Some(strategy) = req
+            .conflict_strategy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert("conflict_strategy".to_string(), json!(strategy));
+        }
+        if let Some(resolutions) = req.resolutions.filter(|m| !m.is_empty()) {
+            body.insert(
+                "resolutions".to_string(),
+                serde_json::to_value(resolutions).unwrap_or_else(|_| json!({})),
+            );
+        }
+        if let Some(rev) = expected_rev {
+            body.insert("expected_revision".to_string(), json!(rev));
+        }
+
+        let endpoint = build_api_url(&active_url, &["api", "personal", "sync", "push"])?;
+        let (status, payload) = self
+            .send_json_request_raw(
+                reqwest::Method::POST,
+                endpoint,
+                Some(&token),
+                Some(&Value::Object(body)),
+                MAX_SYNC_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        if status == reqwest::StatusCode::CONFLICT {
+            let err_obj = extract_server_error(status, &payload, &secrets);
+            if err_obj.code == "server.sync_conflict" {
+                let plan = payload
+                    .get("plan")
+                    .and_then(|v| serde_json::from_value::<SyncPlan>(v.clone()).ok());
+                let conflict_count = payload
+                    .get("conflict_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .or_else(|| plan.as_ref().map(|p| p.conflict_count))
+                    .unwrap_or(0);
+                let pull_count = payload
+                    .get("pull_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .or_else(|| plan.as_ref().map(|p| p.pull_count))
+                    .unwrap_or(0);
+                return Ok(PersonalSyncPushOutcome {
+                    synced: false,
+                    conflict: true,
+                    conflict_count,
+                    pull_count,
+                    plan,
+                    space: None,
+                    base_hashes,
+                    revision: None,
+                    error: Some(err_obj),
+                });
+            }
+            return Err(err_obj);
+        }
+
+        if !status.is_success() {
+            return Err(extract_server_error(status, &payload, &secrets));
+        }
+
+        let space_val = payload
+            .get("space")
+            .cloned()
+            .ok_or_else(|| {
+                DesktopHostError::new(
+                    "desktop.sync_invalid_payload",
+                    "个人空间同步响应缺少 `space` 对象",
+                    "Personal space sync response is missing `space` object",
+                )
+            })?;
+        validate_project_json_secrets(&space_val).map_err(DesktopHostError::from)?;
+        let merged_space: PersonalSpaceEnvelope =
+            serde_json::from_value(space_val).map_err(|err| {
+                DesktopHostError::new(
+                    "desktop.sync_invalid_payload",
+                    format!("解析远端返回的个人空间失败：{err}"),
+                    format!("Failed to deserialize returned personal space: {err}"),
+                )
+            })?;
+        validate_personal_space_secrets(&merged_space).map_err(DesktopHostError::from)?;
+
+        let new_base_hashes: BTreeMap<String, String> = payload
+            .get("base_hashes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let revision = payload
+            .get("revision")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        // Persist merged personal space to disk while preserving device-local binary_file_path,
+        // desktop-only request fields, and environment scopes (NEVER touching Keychain or Capture).
+        let persist_root = storage_root.to_path_buf();
+        let persist_space = merged_space.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_merged_personal_space(&persist_root, &persist_space, &existing_reqs)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存同步后的个人空间任务异常中断：{err}"),
+                format!("Persisting synced personal space panicked: {err}"),
+            )
+        })??;
+
+        let prev_state = db.get_personal_sync_state(&profile.id).await?;
+        let next_rev_counter = prev_state
+            .and_then(|s| s.last_revision)
+            .unwrap_or(0)
+            .saturating_add(1);
+        let now = now_utc_rfc3339();
+        let hashes_json = serde_json::to_string(&new_base_hashes).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化个人空间基线哈希失败：{err}"),
+                format!("Failed to serialize personal sync base hashes: {err}"),
+            )
+        })?;
+        db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            profile_id: profile.id.clone(),
+            last_sync_hashes_json: hashes_json,
+            last_revision: Some(next_rev_counter),
+            last_synced_at: Some(now.clone()),
+            updated_at: now,
+        })
+        .await?;
+        if let Some(ref rev_str) = revision {
+            save_personal_sync_revision_str(db, &profile.id, rev_str).await?;
+        }
+
+        Ok(PersonalSyncPushOutcome {
+            synced: true,
+            conflict: false,
+            conflict_count: 0,
+            pull_count: 0,
+            plan: None,
+            space: Some(merged_space),
+            base_hashes: new_base_hashes,
+            revision,
+            error: None,
+        })
+    }
+
+    async fn send_json_request(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        bearer_token: Option<&str>,
+        json_body: Option<&Value>,
+        max_bytes: usize,
+        secrets: &mut [String],
+    ) -> Result<Value, DesktopHostError> {
+        let (status, payload) = self
+            .send_json_request_raw(method, url, bearer_token, json_body, max_bytes, secrets)
+            .await?;
+        if !status.is_success() {
+            return Err(extract_server_error(status, &payload, secrets));
+        }
+        Ok(payload)
+    }
+
+    async fn send_json_request_raw(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        bearer_token: Option<&str>,
+        json_body: Option<&Value>,
+        max_bytes: usize,
+        secrets: &mut [String],
+    ) -> Result<(reqwest::StatusCode, Value), DesktopHostError> {
+        let mut req = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(token) = bearer_token {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(body) = json_body {
+            req = req.json(body);
+        }
+
+        let mut resp = req.send().await.map_err(|err| {
+            scrub_error_values(
+                DesktopHostError::io(
+                    "请求 Team Server 失败",
+                    "Failed to contact Team Server",
+                    err,
+                ),
+                secrets,
+            )
+        })?;
+        let status = resp.status();
+        if let Some(content_length) = resp.content_length() {
+            if content_length > max_bytes as u64 {
+                return Err(DesktopHostError::new(
+                    "desktop.sync_response_too_large",
+                    format!("服务端响应体过大（{content_length} 字节，超出上限 {max_bytes} 字节）"),
+                    format!(
+                        "Server response body exceeds maximum size ({content_length} > {max_bytes})"
+                    ),
+                ));
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            scrub_error_values(
+                DesktopHostError::io(
+                    "读取 Team Server 响应体失败",
+                    "Failed to read Team Server response body",
+                    err,
+                ),
+                secrets,
+            )
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(DesktopHostError::new(
+                    "desktop.sync_response_too_large",
+                    format!("服务端响应体超出最大允许体积（{max_bytes} 字节）"),
+                    format!("Server response body exceeded maximum allowed size ({max_bytes})"),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        if buf.is_empty() {
+            return Ok((status, json!({})));
+        }
+        let payload = match serde_json::from_slice::<Value>(&buf) {
+            Ok(v) => v,
+            Err(_) if !status.is_success() => {
+                let preview = String::from_utf8_lossy(&buf[..buf.len().min(512)]).into_owned();
+                json!({ "raw_error": preview })
+            }
+            Err(err) => {
+                return Err(scrub_error_values(
+                    DesktopHostError::new(
+                        "desktop.sync_invalid_payload",
+                        format!("Team Server 响应不是有效 JSON：{err}"),
+                        format!("Team Server response is not valid JSON: {err}"),
+                    ),
+                    secrets,
+                ));
+            }
+        };
+        Ok((status, payload))
+    }
+}
+
+struct PkceLoopContext {
+    session_id: String,
+    server_url: String,
+    profile_name: Option<String>,
+    redirect_uri: String,
+    code_verifier: String,
+    expected_state: String,
+    timeout: Duration,
+    client: reqwest::Client,
+    db: RuntimeDb,
+    vault: KeyringVault,
+    statuses: Arc<Mutex<HashMap<String, PkceSessionStatus>>>,
+    sessions: Arc<Mutex<HashMap<String, ActivePkceSession>>>,
+}
+
+async fn run_pkce_loopback_task(
+    listener: TcpListener,
+    mut cancel_rx: oneshot::Receiver<()>,
+    ctx: PkceLoopContext,
+) {
+    let deadline = tokio::time::Instant::now() + ctx.timeout;
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+
+    let terminal_status = loop {
+        tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                break PkceSessionStatus::Cancelled { session_id: ctx.session_id.clone() };
+            }
+            () = &mut sleep => {
+                break PkceSessionStatus::TimedOut { session_id: ctx.session_id.clone() };
+            }
+            accepted = listener.accept() => {
+                let Ok((mut stream, _)) = accepted else {
+                    continue;
+                };
+                let head = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        break PkceSessionStatus::Cancelled { session_id: ctx.session_id.clone() };
+                    }
+                    () = &mut sleep => {
+                        break PkceSessionStatus::TimedOut { session_id: ctx.session_id.clone() };
+                    }
+                    res = tokio::time::timeout(CALLBACK_READ_TIMEOUT, read_http_request_head(&mut stream)) => {
+                        match res {
+                            Ok(Ok(Some(raw))) => raw,
+                            _ => continue,
+                        }
+                    }
+                };
+
+                let Some((method, target)) = parse_request_line(&head) else {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "text/plain; charset=utf-8",
+                        "Invalid HTTP request",
+                    ).await;
+                    continue;
+                };
+
+                let Ok(parsed_target) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "text/plain; charset=utf-8",
+                        "Invalid request URI",
+                    ).await;
+                    continue;
+                };
+
+                if parsed_target.path() != "/callback" {
+                    let _ = write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "text/plain; charset=utf-8",
+                        "Not Found",
+                    ).await;
+                    continue;
+                }
+
+                if method != "GET" {
+                    let _ = write_http_response(
+                        &mut stream,
+                        405,
+                        "Method Not Allowed",
+                        "text/plain; charset=utf-8",
+                        "Method Not Allowed",
+                    ).await;
+                    continue;
+                }
+
+                let params: BTreeMap<String, String> =
+                    parsed_target.query_pairs().into_owned().collect();
+                let received_state = params.get("state").map(String::as_str).unwrap_or("");
+                if !constant_time_eq(received_state.as_bytes(), ctx.expected_state.as_bytes()) {
+                    let body = render_callback_html(
+                        false,
+                        "Authorization rejected",
+                        "State verification failed. You may return to MengDeck and try again.",
+                    );
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "text/html; charset=utf-8",
+                        &body,
+                    ).await;
+                    // Reject wrong state WITHOUT closing or consuming the valid session!
+                    continue;
+                }
+
+                if let Some(err_code) = params.get("error").filter(|s| !s.trim().is_empty()) {
+                    let desc = params
+                        .get("error_description")
+                        .map(String::as_str)
+                        .unwrap_or("Authorization denied");
+                    let host_err = DesktopHostError::new(
+                        "desktop.pkce_denied",
+                        format!("浏览器授权被拒绝：{err_code}"),
+                        format!("Browser authorization denied: {err_code} - {desc}"),
+                    );
+                    let html = render_callback_html(
+                        false,
+                        "Authorization cancelled",
+                        &host_err.message_en,
+                    );
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "text/html; charset=utf-8",
+                        &html,
+                    ).await;
+                    break PkceSessionStatus::Failed {
+                        session_id: ctx.session_id.clone(),
+                        error: host_err,
+                    };
+                }
+
+                let Some(code) = params.get("code").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    let html = render_callback_html(
+                        false,
+                        "Missing authorization code",
+                        "No authorization code was supplied in the callback.",
+                    );
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "text/html; charset=utf-8",
+                        &html,
+                    ).await;
+                    continue;
+                };
+
+                // Valid state + code: perform PKCE exchange and close listener immediately afterward.
+                let exchange_res = exchange_pkce_code(&ctx, code).await;
+                match exchange_res {
+                    Ok(profile) => {
+                        let html = render_callback_html(
+                            true,
+                            "MengDeck Sign-In Complete",
+                            "Your desktop app is now connected. You may close this browser tab and return to MengDeck.",
+                        );
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "text/html; charset=utf-8",
+                            &html,
+                        ).await;
+                        break PkceSessionStatus::Completed {
+                            session_id: ctx.session_id.clone(),
+                            profile,
+                        };
+                    }
+                    Err(err) => {
+                        let html = render_callback_html(
+                            false,
+                            "Sign-In Failed",
+                            &err.message_en,
+                        );
+                        let _ = write_http_response(
+                            &mut stream,
+                            502,
+                            "Bad Gateway",
+                            "text/html; charset=utf-8",
+                            &html,
+                        ).await;
+                        break PkceSessionStatus::Failed {
+                            session_id: ctx.session_id.clone(),
+                            error: err,
+                        };
+                    }
+                }
+            }
+        }
+    };
+
+    drop(listener);
+    set_session_status(&ctx.statuses, &ctx.session_id, terminal_status);
+    if let Ok(mut guard) = ctx.sessions.lock() {
+        guard.remove(&ctx.session_id);
+    }
+}
+
+async fn exchange_pkce_code(
+    ctx: &PkceLoopContext,
+    code: &str,
+) -> Result<ServerProfileSummary, DesktopHostError> {
+    let mut secrets = vec![code.to_string(), ctx.code_verifier.clone()];
+    let endpoint = build_api_url(&ctx.server_url, &["api", "auth", "desktop", "exchange"])?;
+    let body = json!({
+        "code": code,
+        "code_verifier": ctx.code_verifier,
+        "redirect_uri": ctx.redirect_uri,
+    });
+
+    let mut resp = ctx
+        .client
+        .post(endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| {
+            scrub_error_values(
+                DesktopHostError::io(
+                    "交换 PKCE 授权码失败",
+                    "Failed to exchange PKCE authorization code",
+                    err,
+                ),
+                &secrets,
+            )
+        })?;
+
+    let status = resp.status();
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        scrub_error_values(
+            DesktopHostError::io(
+                "读取 PKCE 交换响应失败",
+                "Failed to read PKCE exchange response",
+                err,
+            ),
+            &secrets,
+        )
+    })? {
+        if buf.len().saturating_add(chunk.len()) > MAX_AUTH_RESPONSE_BYTES {
+            return Err(DesktopHostError::new(
+                "desktop.sync_response_too_large",
+                "PKCE 交换响应体积超出限制",
+                "PKCE exchange response exceeded size limit",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let payload: Value = serde_json::from_slice(&buf).unwrap_or_else(|_| {
+        json!({ "raw_error": String::from_utf8_lossy(&buf[..buf.len().min(512)]).into_owned() })
+    });
+    if !status.is_success() {
+        return Err(extract_server_error(status, &payload, &secrets));
+    }
+
+    let token = extract_required_token(&payload, &secrets)?;
+    secrets.push(token.clone());
+    let user = extract_remote_user_info(payload.get("user"));
+
+    let record = persist_authenticated_profile(
+        &ctx.db,
+        &ctx.vault,
+        &ctx.server_url,
+        ctx.profile_name.as_deref(),
+        "browser_pkce",
+        &token,
+        user,
+    )
+    .await
+    .map_err(|err| scrub_error_values(err, &secrets))?;
+
+    Ok(build_profile_summary(record, &ctx.vault, true))
+}
+
+async fn persist_authenticated_profile(
+    db: &RuntimeDb,
+    vault: &KeyringVault,
+    server_url: &str,
+    requested_name: Option<&str>,
+    auth_kind: &str,
+    token: &str,
+    user: RemoteUserInfo,
+) -> Result<ServerProfileRecord, DesktopHostError> {
+    let existing = db.list_server_profiles().await?;
+    let reuse_id = existing.iter().find_map(|p| {
+        let same_url = normalize_server_url(&p.server_url).ok().as_deref() == Some(server_url);
+        let same_user = match (user.id.as_deref(), p.user_id.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        (same_url && same_user).then(|| p.id.clone())
+    });
+    let profile_id = reuse_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let token_secret_ref = vault.set_server_profile_token(&profile_id, token)?;
+
+    let fallback_name = Url::parse(server_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|host| match u.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
+        .unwrap_or_else(|| "Team Server".to_string());
+    let name = requested_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            user.username
+                .as_deref()
+                .map(|u| format!("{fallback_name} ({u})"))
+        })
+        .unwrap_or(fallback_name);
+
+    let now = now_utc_rfc3339();
+    let record = ServerProfileRecord {
+        id: profile_id.clone(),
+        name,
+        server_url: server_url.to_string(),
+        user_id: user.id,
+        username: user.username,
+        display_name: user.display_name,
+        avatar_url: user.avatar_url,
+        auth_kind: auth_kind.to_string(),
+        token_secret_ref,
+        last_verified_at: Some(now.clone()),
+        updated_at: now,
+    };
+
+    let persisted = match db.upsert_server_profile(&record).await {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = vault.delete_server_profile_token(&profile_id);
+            return Err(err);
+        }
+    };
+    set_active_profile_id(db, &persisted.id).await?;
+    Ok(persisted)
+}
+
+async fn require_active_profile_and_token(
+    db: &RuntimeDb,
+    vault: &KeyringVault,
+) -> Result<(ServerProfileRecord, String), DesktopHostError> {
+    let active_id = get_active_profile_id(db).await?.ok_or_else(|| {
+        DesktopHostError::new(
+            "desktop.no_active_server_profile",
+            "尚未选择活跃的 Team Server 账号配置，请先登录或切换配置",
+            "No active Team Server profile selected; please sign in or activate a profile",
+        )
+    })?;
+    let profile = db.get_server_profile(&active_id).await?.ok_or_else(|| {
+        DesktopHostError::new(
+            "desktop.no_active_server_profile",
+            "活跃的 Team Server 配置不存在，请重新登录",
+            "Active Team Server profile no longer exists; please sign in again",
+        )
+    })?;
+    let token = vault
+        .resolve_secret_ref(&profile.token_secret_ref)?
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            DesktopHostError::new(
+                "desktop.server_token_missing",
+                "钥匙串中未找到该服务端配置的访问令牌，请重新登录",
+                "Access token for the active server profile was not found in keyring; please sign in again",
+            )
+        })?;
+    Ok((profile, token))
+}
+
+async fn get_active_profile_id(db: &RuntimeDb) -> Result<Option<String>, DesktopHostError> {
+    let Some(rec) = db.get_app_setting(SETTING_ACTIVE_SERVER_PROFILE_ID).await? else {
+        return Ok(None);
+    };
+    let parsed: Option<String> = serde_json::from_str(&rec.value_json).ok();
+    Ok(parsed.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }))
+}
+
+async fn set_active_profile_id(db: &RuntimeDb, profile_id: &str) -> Result<(), DesktopHostError> {
+    let encoded = serde_json::to_string(profile_id.trim()).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化活跃配置 ID 失败：{err}"),
+            format!("Failed to encode active profile ID: {err}"),
+        )
+    })?;
+    db.set_app_setting(SETTING_ACTIVE_SERVER_PROFILE_ID, &encoded)
+        .await?;
+    Ok(())
+}
+
+fn personal_sync_revision_key(profile_id: &str) -> String {
+    format!("{SETTING_PERSONAL_SYNC_REVISION_PREFIX}{}", profile_id.trim())
+}
+
+async fn load_personal_sync_revision_str(
+    db: &RuntimeDb,
+    profile_id: &str,
+) -> Result<Option<String>, DesktopHostError> {
+    let Some(rec) = db
+        .get_app_setting(&personal_sync_revision_key(profile_id))
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<String>(&rec.value_json)
+        .ok()
+        .filter(|s| !s.trim().is_empty()))
+}
+
+async fn save_personal_sync_revision_str(
+    db: &RuntimeDb,
+    profile_id: &str,
+    revision: &str,
+) -> Result<(), DesktopHostError> {
+    let trimmed = revision.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let encoded = serde_json::to_string(trimmed).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化个人空间版本标识失败：{err}"),
+            format!("Failed to encode personal sync revision: {err}"),
+        )
+    })?;
+    db.set_app_setting(&personal_sync_revision_key(profile_id), &encoded)
+        .await?;
+    Ok(())
+}
+
+async fn load_personal_base_hashes(
+    db: &RuntimeDb,
+    profile_id: &str,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let Some(state) = db.get_personal_sync_state(profile_id).await? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(serde_json::from_str(&state.last_sync_hashes_json).unwrap_or_default())
+}
+
+fn build_profile_summary(
+    record: ServerProfileRecord,
+    vault: &KeyringVault,
+    is_active: bool,
+) -> ServerProfileSummary {
+    let profile_slug = compute_profile_slug(&record.name, &record.server_url, &record.id);
+    let has_token = keyring::server_profile_slot(&record.id)
+        .map(|(scope, key)| vault.has_secret(&scope, &key))
+        .unwrap_or(false);
+    ServerProfileSummary {
+        id: record.id,
+        name: record.name,
+        server_url: record.server_url,
+        profile_slug,
+        user_id: record.user_id,
+        username: record.username,
+        display_name: record.display_name,
+        avatar_url: record.avatar_url,
+        auth_kind: record.auth_kind,
+        token_secret_ref: record.token_secret_ref,
+        has_token,
+        is_active,
+        last_verified_at: record.last_verified_at,
+        updated_at: record.updated_at,
+    }
+}
+
+/// Normalizes and validates a Team Server base URL (http/https only, no userinfo/query/fragment/tokens).
+pub fn normalize_server_url(raw: &str) -> Result<String, DesktopHostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DesktopHostError::invalid_input(
+            "Team Server 地址不能为空",
+            "Team Server URL must not be empty",
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        DesktopHostError::invalid_input(
+            format!("Team Server 地址格式无效：{err}"),
+            format!("Invalid Team Server URL: {err}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DesktopHostError::invalid_input(
+            "Team Server 地址仅支持 http 或 https 协议",
+            "Team Server URL must use http or https scheme",
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(DesktopHostError::invalid_input(
+            "Team Server 地址缺少主机名",
+            "Team Server URL is missing a host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DesktopHostError::new(
+            "protocol.secret_plaintext_forbidden",
+            "Team Server 地址禁止内联用户名或密码凭据",
+            "Team Server URL must not embed inline credentials",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(DesktopHostError::invalid_input(
+            "Team Server 基础地址不能包含查询参数或锚点片段",
+            "Team Server base URL must not include query parameters or fragments",
+        ));
+    }
+    if trimmed.contains("smp_") || trimmed.contains("smu_") {
+        return Err(DesktopHostError::new(
+            "protocol.secret_leak_detected",
+            "Team Server 地址禁止包含明文令牌",
+            "Team Server URL must not contain plaintext tokens",
+        ));
+    }
+    let mut normalized = parsed.as_str().to_string();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    Ok(normalized)
+}
+
+/// Computes a safe lowercase ASCII slug for cross-Server project collision directories.
+#[must_use]
+pub fn compute_profile_slug(name: &str, server_url: &str, profile_id: &str) -> String {
+    let from_name = slugify_ascii(name);
+    if !from_name.is_empty() {
+        return from_name;
+    }
+    if let Ok(parsed) = Url::parse(server_url) {
+        if let Some(host) = parsed.host_str() {
+            let candidate = match parsed.port() {
+                Some(port) => format!("{host}-{port}"),
+                None => host.to_string(),
+            };
+            let slug = slugify_ascii(&candidate);
+            if !slug.is_empty() {
+                return slug;
+            }
+        }
+    }
+    let fallback = slugify_ascii(profile_id);
+    if !fallback.is_empty() {
+        fallback.chars().take(12).collect()
+    } else {
+        "server".to_string()
+    }
+}
+
+fn slugify_ascii(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn validate_path_segment(label: &str, raw: &str) -> Result<String, DesktopHostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(DesktopHostError::invalid_input(
+            format!("参数 `{label}` 非法，不能包含路径分隔符、`..` 或控制字符"),
+            format!("Invalid `{label}`: path separators, `..`, and control characters are forbidden"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_token_name(opt: Option<&str>) -> Result<String, DesktopHostError> {
+    let name = opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_AUTH_TOKEN_NAME);
+    if name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err(DesktopHostError::invalid_input(
+            "token_name 长度不能超过 80 且不能包含控制字符",
+            "token_name must be at most 80 characters without control characters",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn normalize_expires_in_days(opt: Option<i64>) -> Result<i64, DesktopHostError> {
+    let days = opt.unwrap_or(DEFAULT_TOKEN_EXPIRES_DAYS);
+    if !(1..=365).contains(&days) {
+        return Err(DesktopHostError::invalid_input(
+            "expires_in_days 必须在 1..=365 之间",
+            "expires_in_days must be between 1 and 365",
+        ));
+    }
+    Ok(days)
+}
+
+fn generate_pkce_verifier() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn compute_pkce_s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn generate_oauth_state() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+fn build_authorize_url(
+    server_url: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+    token_name: &str,
+    expires_in_days: i64,
+) -> Result<String, DesktopHostError> {
+    let mut url = Url::parse(server_url).map_err(|err| {
+        DesktopHostError::invalid_input(
+            format!("Team Server 地址无效：{err}"),
+            format!("Invalid Team Server URL: {err}"),
+        )
+    })?;
+    {
+        let mut segs = url.path_segments_mut().map_err(|()| {
+            DesktopHostError::invalid_input(
+                "Team Server 地址不支持路径拼接",
+                "Team Server URL does not support path segments",
+            )
+        })?;
+        segs.pop_if_empty();
+        segs.push("desktop-auth");
+    }
+    url.query_pairs_mut()
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state)
+        .append_pair("token_name", token_name)
+        .append_pair("expires_in_days", &expires_in_days.to_string());
+    Ok(url.into())
+}
+
+fn build_api_url(base_url: &str, segments: &[&str]) -> Result<Url, DesktopHostError> {
+    let mut url = Url::parse(base_url).map_err(|err| {
+        DesktopHostError::invalid_input(
+            format!("Team Server 地址无效：{err}"),
+            format!("Invalid Team Server URL: {err}"),
+        )
+    })?;
+    {
+        let mut path_segs = url.path_segments_mut().map_err(|()| {
+            DesktopHostError::invalid_input(
+                "Team Server 地址不支持路径拼接",
+                "Team Server URL does not support path segments",
+            )
+        })?;
+        path_segs.pop_if_empty();
+        for seg in segments {
+            path_segs.push(seg);
+        }
+    }
+    Ok(url)
+}
+
+fn set_session_status(
+    statuses: &Arc<Mutex<HashMap<String, PkceSessionStatus>>>,
+    session_id: &str,
+    status: PkceSessionStatus,
+) {
+    if let Ok(mut guard) = statuses.lock() {
+        if guard.len() >= MAX_RECENT_PKCE_STATUSES && !guard.contains_key(session_id) {
+            if let Some(evict_key) = guard
+                .iter()
+                .find(|(_, st)| !matches!(st, PkceSessionStatus::Pending { .. }))
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(session_id.to_string(), status);
+    }
+}
+
+async fn read_http_request_head(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if buf.len() >= MAX_CALLBACK_HEAD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "callback header exceeded limit",
+            ));
+        }
+    }
+}
+
+fn parse_request_line(head: &str) -> Option<(&str, &str)> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let _version = parts.next()?;
+    if !target.starts_with('/') {
+        return None;
+    }
+    Some((method, target))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_callback_html(ok: bool, title: &str, message: &str) -> String {
+    let accent = if ok { "#10b981" } else { "#ef4444" };
+    let esc_title = html_escape(title);
+    let esc_msg = html_escape(message);
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>{esc_title} — MengDeck</title>\
+         <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+         background:#17181b;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}}\
+         .card{{max-width:420px;padding:32px;border-radius:12px;border:1px solid #2d3139;background:#1f2127;\
+         text-align:center;}}h1{{font-size:20px;margin:0 0 12px;color:{accent};}}\
+         p{{font-size:14px;line-height:1.6;color:#cbd5e1;margin:0;}}</style></head>\
+         <body><div class=\"card\"><h1>{esc_title}</h1><p>{esc_msg}</p></div></body></html>"
+    )
+}
+
+fn extract_required_token(payload: &Value, secrets: &[String]) -> Result<String, DesktopHostError> {
+    payload
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            scrub_error_values(
+                DesktopHostError::new(
+                    "desktop.auth_invalid_response",
+                    "服务端登录响应缺少访问令牌",
+                    "Server auth response is missing an access token",
+                ),
+                secrets,
+            )
+        })
+}
+
+fn extract_remote_user_info(user_val: Option<&Value>) -> RemoteUserInfo {
+    let Some(obj) = user_val.and_then(Value::as_object) else {
+        return RemoteUserInfo::default();
+    };
+    let get_str = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    RemoteUserInfo {
+        id: get_str("id"),
+        username: get_str("username"),
+        display_name: get_str("display_name"),
+        avatar_url: get_str("avatar_url"),
+    }
+}
+
+fn extract_server_error(
+    status: reqwest::StatusCode,
+    payload: &Value,
+    secrets: &[String],
+) -> DesktopHostError {
+    let err_obj = payload.get("error").and_then(Value::as_object);
+    let code = err_obj
+        .and_then(|o| o.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop.sync_remote_error");
+    let msg_zh = err_obj
+        .and_then(|o| o.get("message_zh"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let preview = payload
+                .get("raw_error")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("远端服务端返回 HTTP {} {}", status.as_u16(), preview)
+        });
+    let msg_en = err_obj
+        .and_then(|o| o.get("message_en"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let preview = payload
+                .get("raw_error")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("Remote server returned HTTP {} {}", status.as_u16(), preview)
+        });
+    scrub_error_values(DesktopHostError::new(code, msg_zh, msg_en), secrets)
+}
+
+fn scrub_error_values(mut err: DesktopHostError, secrets: &[String]) -> DesktopHostError {
+    for secret in secrets {
+        if !secret.is_empty() {
+            err.message_zh = err.message_zh.replace(secret, "[REDACTED]");
+            err.message_en = err.message_en.replace(secret, "[REDACTED]");
+            if let Some(ref mut d) = err.details {
+                *d = d.replace(secret, "[REDACTED]");
+            }
+        }
+    }
+    err.message_zh = scrub_sensitive_text(&err.message_zh);
+    err.message_en = sanitize_ascii(&scrub_sensitive_text(&err.message_en));
+    err
+}
+
+type ParsedProjectPullPayload = (
+    SimMockProjectEnvelope,
+    Option<BTreeMap<String, String>>,
+    Option<String>,
+    Option<String>,
+);
+
+fn extract_project_pull_payload(raw: Value) -> Result<ParsedProjectPullPayload, DesktopHostError> {
+    let base_hashes = raw
+        .get("base_hashes")
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok());
+    let project_revision = raw
+        .get("project_revision")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let remote_project_id = raw
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let envelope = if raw.get("format").and_then(Value::as_str) == Some(PROJECT_FORMAT) {
+        validate_project_json_secrets(&raw).map_err(DesktopHostError::from)?;
+        serde_json::from_value(raw).map_err(|err| {
+            DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                format!("解析远端项目契约失败：{err}"),
+                format!("Failed to deserialize remote project envelope: {err}"),
+            )
+        })?
+    } else if let Some(inner) = raw.get("project").filter(|v| v.is_object()) {
+        if inner.get("format").and_then(Value::as_str) != Some(PROJECT_FORMAT) {
+            return Err(DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                format!("远端响应缺少合法的 `{PROJECT_FORMAT}` 项目契约"),
+                format!("Remote response is missing valid `{PROJECT_FORMAT}` envelope"),
+            ));
+        }
+        validate_project_json_secrets(inner).map_err(DesktopHostError::from)?;
+        serde_json::from_value(inner.clone()).map_err(|err| {
+            DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                format!("解析远端包裹的项目契约失败：{err}"),
+                format!("Failed to deserialize wrapped remote project envelope: {err}"),
+            )
+        })?
+    } else {
+        return Err(DesktopHostError::new(
+            "desktop.sync_invalid_payload",
+            format!("远端响应缺少合法的 `{PROJECT_FORMAT}` 项目契约"),
+            format!("Remote response is missing valid `{PROJECT_FORMAT}` envelope"),
+        ));
+    };
+
+    Ok((envelope, base_hashes, project_revision, remote_project_id))
+}
+
+fn extract_personal_pull_payload(
+    raw: Value,
+) -> Result<(PersonalSpaceEnvelope, BTreeMap<String, String>, String), DesktopHostError> {
+    let space_val = raw.get("space").cloned().ok_or_else(|| {
+        DesktopHostError::new(
+            "desktop.sync_invalid_payload",
+            "远端个人空间同步响应缺少 `space` 对象",
+            "Remote personal sync response is missing `space` object",
+        )
+    })?;
+    validate_project_json_secrets(&space_val).map_err(DesktopHostError::from)?;
+    let space: PersonalSpaceEnvelope = serde_json::from_value(space_val).map_err(|err| {
+        DesktopHostError::new(
+            "desktop.sync_invalid_payload",
+            format!("解析远端个人空间契约失败：{err}"),
+            format!("Failed to deserialize remote personal space envelope: {err}"),
+        )
+    })?;
+    let base_hashes = raw
+        .get("base_hashes")
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+        .unwrap_or_default();
+    let revision = raw
+        .get("revision")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((space, base_hashes, revision))
+}
+
+fn pick_cloud_project_relative_path(
+    storage_root: &Path,
+    existing_projects: &[MockProjectRecord],
+    project_code: &str,
+    _active_url: &str,
+    profile_slug: &str,
+) -> String {
+    let safe_code = workspace_store::sanitize_workspace_dir_name(project_code, project_code);
+    let safe_slug = slugify_ascii(profile_slug);
+    let safe_slug = if safe_slug.is_empty() {
+        "server"
+    } else {
+        safe_slug.as_str()
+    };
+
+    let code_occupied = existing_projects
+        .iter()
+        .any(|p| p.project_code.eq_ignore_ascii_case(project_code));
+    let plain_rel = format!("projects/{safe_code}");
+    let plain_taken = existing_projects
+        .iter()
+        .any(|p| p.relative_path == plain_rel)
+        || storage_root.join(&plain_rel).exists();
+
+    let base_dir = if code_occupied || plain_taken {
+        format!("{safe_code}__{safe_slug}")
+    } else {
+        safe_code
+    };
+
+    let mut candidate = base_dir.clone();
+    let mut suffix = 2usize;
+    loop {
+        let rel = format!("projects/{candidate}");
+        let taken = existing_projects.iter().any(|p| p.relative_path == rel)
+            || storage_root.join(&rel).exists();
+        if !taken {
+            return rel;
+        }
+        candidate = format!("{base_dir}-{suffix}");
+        suffix += 1;
+    }
+}
+
+fn compute_project_entity_hashes(
+    project: &SimMockProjectEnvelope,
+    include_local_envs: bool,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let mut hashes = BTreeMap::new();
+    for dir in &project.directories {
+        hashes.insert(
+            format!("dir:{dir}"),
+            canonical_sha256(dir).map_err(DesktopHostError::from)?,
+        );
+    }
+    for env in &project.environments {
+        if !include_local_envs && env.scope == EnvironmentScope::Local {
+            continue;
+        }
+        hashes.insert(
+            format!("env:{}", env.slug),
+            environment_canonical_sha256(env).map_err(DesktopHostError::from)?,
+        );
+    }
+    for ds in &project.bank.datasources {
+        hashes.insert(
+            format!("bank_ds:{}", ds.key),
+            bank_datasource_canonical_sha256(ds).map_err(DesktopHostError::from)?,
+        );
+    }
+    for set in &project.bank.sets {
+        hashes.insert(
+            format!("bank_set:{}", set.slug),
+            bank_set_canonical_sha256(set).map_err(DesktopHostError::from)?,
+        );
+    }
+    for api in &project.apis {
+        let proto = match api.protocol {
+            ProtocolKind::Http => "http",
+            ProtocolKind::Graphql => "graphql",
+            ProtocolKind::Sse => "sse",
+            ProtocolKind::Websocket => "websocket",
+            ProtocolKind::Grpc => "grpc",
+        };
+        hashes.insert(
+            format!("api:{proto}:{}:{}", api.method, api.path),
+            api_canonical_sha256(api).map_err(DesktopHostError::from)?,
+        );
+    }
+    for scenario in &project.scenarios {
+        hashes.insert(
+            format!("scenario:{}", scenario.id),
+            scenario_canonical_sha256(scenario).map_err(DesktopHostError::from)?,
+        );
+    }
+    for plan in &project.load_plans {
+        hashes.insert(
+            format!("load_plan:{}", plan.id),
+            load_plan_canonical_sha256(plan).map_err(DesktopHostError::from)?,
+        );
+    }
+    for asset in &project.assets_manifest {
+        hashes.insert(
+            format!("asset:{}", asset.asset_key),
+            canonical_sha256(asset).map_err(DesktopHostError::from)?,
+        );
+    }
+    Ok(hashes)
+}
+
+fn load_personal_space_strict(
+    storage_root: &Path,
+) -> Result<(PersonalSpaceEnvelope, Vec<SavedRequestSpec>), DesktopHostError> {
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    let mut parse_errors = Vec::new();
+    let environments =
+        workspace_store::load_split_environments(&canonical_root, &mut parse_errors)?;
+    let bank = workspace_store::load_split_bank(&canonical_root, &mut parse_errors)?;
+    let (requests, _dirs) =
+        workspace_store::load_split_requests(&canonical_root, &mut parse_errors)?;
+
+    if let Some(first_err) = parse_errors.first() {
+        return Err(first_err.error.clone());
+    }
+
+    let proto_requests = requests
+        .iter()
+        .map(SavedRequestSpec::to_protocol_saved_request)
+        .collect();
+    let space = PersonalSpaceEnvelope {
+        requests: proto_requests,
+        environments,
+        bank,
+        updated_at: String::new(),
+    };
+    Ok((space, requests))
+}
+
+fn persist_merged_personal_space(
+    storage_root: &Path,
+    merged: &PersonalSpaceEnvelope,
+    existing_requests: &[SavedRequestSpec],
+) -> Result<(), DesktopHostError> {
+    validate_personal_space_secrets(merged).map_err(DesktopHostError::from)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+
+    // 1. Saved requests: preserve device-local `binary_file_path` and desktop-only fields.
+    let existing_by_id: HashMap<&str, &SavedRequestSpec> = existing_requests
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let mut merged_reqs = Vec::with_capacity(merged.requests.len());
+    let mut dirs_set = BTreeSet::new();
+    for proto_req in &merged.requests {
+        let req = desktop_saved_request_from_protocol(
+            proto_req,
+            existing_by_id.get(proto_req.id.as_str()).copied(),
+        );
+        let dir = req.directory_path.trim();
+        if !dir.is_empty() {
+            dirs_set.insert(dir.to_string());
+        }
+        merged_reqs.push(req);
+    }
+    let directories: Vec<String> = dirs_set.into_iter().collect();
+    workspace_store::save_workspace_requests(&canonical_root, &merged_reqs, &directories, None)?;
+
+    // 2. Environments: preserve exact `scope` (`local` / `server`), remove deleted files.
+    let env_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "environments")?;
+    workspace_store::ensure_dir_all_tracked(&env_dir, None)?;
+    let keep_env_slugs: BTreeSet<&str> = merged
+        .environments
+        .iter()
+        .map(|e| e.slug.as_str())
+        .collect();
+    if let Ok(entries) = fs::read_dir(&env_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(slug) = file_name.strip_suffix(".env.json") {
+                if !keep_env_slugs.contains(slug) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    for env in &merged.environments {
+        persist_personal_env_preserving_scope(&canonical_root, env)?;
+    }
+
+    // 3. Bank datasources (`bank/datasources.json`).
+    let ds_val = serde_json::to_value(&merged.bank.datasources).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化数据源列表失败：{err}"),
+            format!("Failed to serialize bank datasources: {err}"),
+        )
+    })?;
+    let wrapped_ds = json!({ "bank": { "datasources": ds_val } });
+    validate_project_json_secrets(&wrapped_ds).map_err(DesktopHostError::from)?;
+    workspace_store::validate_no_smp_tokens_in_json(&wrapped_ds, "bank/datasources.json")?;
+    let bank_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "bank")?;
+    workspace_store::ensure_dir_all_tracked(&bank_dir, None)?;
+    let ds_path =
+        workspace_store::resolve_safe_workspace_path(&canonical_root, "bank/datasources.json")?;
+    workspace_store::atomic_write_bytes(
+        &ds_path,
+        workspace_store::to_pretty_json_deterministic(&merged.bank.datasources)?.as_bytes(),
+        None,
+    )?;
+
+    // 4. Bank variable sets (protect built-in `global`, remove deleted non-builtin sets).
+    workspace_store::ensure_global_bank_set_file(&canonical_root, None)?;
+    let keep_set_slugs: BTreeSet<&str> = merged.bank.sets.iter().map(|s| s.slug.as_str()).collect();
+    let sets_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "bank/sets")?;
+    if let Ok(entries) = fs::read_dir(&sets_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(slug) = file_name.strip_suffix(".set.json") {
+                if slug != "global" && !keep_set_slugs.contains(slug) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    for set in &merged.bank.sets {
+        let mut to_save = set.clone();
+        if to_save.slug == "global" {
+            to_save.is_builtin = true;
+        }
+        workspace_store::save_bank_variable_set(&canonical_root, &to_save, None)?;
+    }
+
+    Ok(())
+}
+
+fn persist_personal_env_preserving_scope(
+    canonical_root: &Path,
+    env: &EnvironmentSpec,
+) -> Result<(), DesktopHostError> {
+    workspace_store::validate_single_environment_secrets(env)?;
+    let raw_val = serde_json::to_value(env).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化个人环境失败：{err}"),
+            format!("Failed to serialize personal environment: {err}"),
+        )
+    })?;
+    let rel = format!("environments/{}.env.json", env.slug);
+    workspace_store::validate_no_smp_tokens_in_json(&raw_val, &rel)?;
+    let path = workspace_store::resolve_safe_workspace_path(canonical_root, &rel)?;
+    workspace_store::atomic_write_bytes(
+        &path,
+        workspace_store::to_pretty_json_deterministic(env)?.as_bytes(),
+        None,
+    )?;
+    Ok(())
+}
+
+fn desktop_saved_request_from_protocol(
+    proto: &ProtocolSavedRequestSpec,
+    existing: Option<&SavedRequestSpec>,
+) -> SavedRequestSpec {
+    let body_mode = match proto.body_mode.as_str() {
+        "json" => RequestBodyMode::Json,
+        "raw" => RequestBodyMode::Raw,
+        "multipart" => RequestBodyMode::Multipart,
+        "form" => RequestBodyMode::Urlencoded,
+        "binary" => RequestBodyMode::Binary,
+        _ => RequestBodyMode::None,
+    };
+    let auth_kind = match proto.auth.kind {
+        ProtocolRequestAuthKind::None => RequestAuthKind::None,
+        ProtocolRequestAuthKind::Bearer => RequestAuthKind::Bearer,
+        ProtocolRequestAuthKind::Basic => RequestAuthKind::Basic,
+        ProtocolRequestAuthKind::ApiKey => RequestAuthKind::ApiKey,
+    };
+    let api_key_in = match proto.auth.api_key_in.as_deref() {
+        Some("query") => ApiKeyLocation::Query,
+        _ => ApiKeyLocation::Header,
+    };
+    let headers = proto
+        .headers
+        .iter()
+        .map(|(k, v)| RequestKvItem {
+            key: k.clone(),
+            value: v.clone(),
+            enabled: true,
+            description: String::new(),
+        })
+        .collect();
+    let params = proto
+        .query
+        .iter()
+        .map(|(k, v)| RequestKvItem {
+            key: k.clone(),
+            value: v.clone(),
+            enabled: true,
+            description: String::new(),
+        })
+        .collect();
+
+    SavedRequestSpec {
+        id: proto.id.clone(),
+        name: proto.name.clone(),
+        directory_path: proto.folder_path.clone(),
+        sort_order: proto.sort_order,
+        protocol: proto.protocol,
+        method: proto.method.clone(),
+        url: proto.url.clone(),
+        params,
+        path_params: existing
+            .map(|r| r.path_params.clone())
+            .unwrap_or_default(),
+        headers,
+        disabled_auto_headers: existing
+            .map(|r| r.disabled_auto_headers.clone())
+            .unwrap_or_default(),
+        body_mode,
+        body_text: proto.body.clone().unwrap_or_default(),
+        multipart_fields: existing
+            .map(|r| r.multipart_fields.clone())
+            .unwrap_or_default(),
+        binary_file_path: existing
+            .map(|r| r.binary_file_path.clone())
+            .unwrap_or_default(),
+        auth: RequestAuthSpec {
+            kind: auth_kind,
+            token: proto.auth.token.clone().unwrap_or_default(),
+            username: proto.auth.username.clone().unwrap_or_default(),
+            password: proto.auth.password.clone().unwrap_or_default(),
+            api_key_name: proto.auth.api_key_name.clone().unwrap_or_default(),
+            api_key_value: proto.auth.api_key_value.clone().unwrap_or_default(),
+            api_key_in,
+        },
+        graphql_query: existing
+            .map(|r| r.graphql_query.clone())
+            .unwrap_or_default(),
+        graphql_variables: existing
+            .map(|r| r.graphql_variables.clone())
+            .unwrap_or_default(),
+        graphql_operation_name: existing
+            .map(|r| r.graphql_operation_name.clone())
+            .unwrap_or_default(),
+        grpc_service: existing
+            .map(|r| r.grpc_service.clone())
+            .unwrap_or_default(),
+        grpc_method: existing
+            .map(|r| r.grpc_method.clone())
+            .unwrap_or_default(),
+        grpc_call_type: existing
+            .map(|r| r.grpc_call_type)
+            .unwrap_or(simmock_protocol::GrpcCallType::Unary),
+        grpc_message_json: existing
+            .map(|r| r.grpc_message_json.clone())
+            .unwrap_or_default(),
+        grpc_metadata: existing
+            .map(|r| r.grpc_metadata.clone())
+            .unwrap_or_default(),
+        ws_send_text: existing
+            .map(|r| r.ws_send_text.clone())
+            .unwrap_or_default(),
+        ws_frame_type: existing
+            .map(|r| r.ws_frame_type)
+            .unwrap_or(simmock_protocol::WsFrameType::Text),
+        assertions: proto.assertions.clone(),
+        extract_rules: existing
+            .map(|r| r.extract_rules.clone())
+            .unwrap_or_default(),
+        pre_steps: proto.pre_steps.clone(),
+        post_steps: proto.post_steps.clone(),
+        settings: existing.map(|r| r.settings.clone()).unwrap_or_default(),
+        description: proto.description.clone(),
+    }
+}
+
+fn default_auth_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn now_utc_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::service::service_fn;
+    use hyper::{Method, Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use simmock_protocol::{
+        BankSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType, ProjectMeta,
+        ProtocolKind, SimMockProjectEnvelope, WsFrameType, PROJECT_FORMAT,
+    };
+    use tempfile::TempDir;
+
+    use crate::capture::capture_store::CaptureStore;
+    use crate::runtime_db::{MockProjectRecord, RuntimeDb};
+    use crate::workspace_store::{self, RequestSettingsSpec};
+
+    async fn setup_test_env() -> (TempDir, RuntimeDb, KeyringVault, PathBuf) {
+        let dir = TempDir::new().expect("tempdir");
+        let db = RuntimeDb::open(&dir.path().join("runtime.db"))
+            .await
+            .expect("open db");
+        let vault = KeyringVault::encrypted_only(dir.path().join("vault"));
+        let storage_root = dir.path().join("MengDeck");
+        fs::create_dir_all(storage_root.join("requests")).expect("requests");
+        fs::create_dir_all(storage_root.join("environments")).expect("environments");
+        fs::create_dir_all(storage_root.join("bank/sets")).expect("bank/sets");
+        fs::create_dir_all(storage_root.join("projects")).expect("projects");
+        db.set_storage_root(&storage_root)
+            .await
+            .expect("set storage root");
+        (dir, db, vault, storage_root)
+    }
+
+    async fn spawn_fake_server<F, Fut>(handler: F) -> (String, JoinHandle<()>)
+    where
+        F: Fn(Method, String, Option<String>, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (StatusCode, Value)> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let handler = Arc::clone(&handler);
+                                async move {
+                                    let method = req.method().clone();
+                                    let uri = req.uri().to_string();
+                                    let auth = req
+                                        .headers()
+                                        .get(hyper::header::AUTHORIZATION)
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string);
+                                    let body = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|c| c.to_bytes().to_vec())
+                                        .unwrap_or_default();
+                                    let (status, payload) = handler(method, uri, auth, body).await;
+                                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(bytes)))
+                                            .expect("resp"),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), task)
+    }
+
+    fn sample_project_envelope(code: &str, name: &str) -> SimMockProjectEnvelope {
+        SimMockProjectEnvelope {
+            format: PROJECT_FORMAT.to_string(),
+            exported_at: "2026-12-27T00:00:00Z".to_string(),
+            project: ProjectMeta {
+                code: code.to_string(),
+                name: name.to_string(),
+                description: String::new(),
+                faker_locale: "zh_CN".to_string(),
+                base_path: format!("/{code}"),
+                default_port: 8080,
+                global_headers: BTreeMap::new(),
+                upstream_proxy: None,
+            },
+            directories: Vec::new(),
+            environments: vec![EnvironmentSpec {
+                slug: "dev".to_string(),
+                name: "Dev".to_string(),
+                scope: EnvironmentScope::Server,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "BASE_URL".to_string(),
+                    default_value: Some("http://127.0.0.1:8080".to_string()),
+                    is_secret: false,
+                    description: String::new(),
+                }],
+            }],
+            bank: BankSpec::default(),
+            apis: Vec::new(),
+            scenarios: Vec::new(),
+            load_plans: Vec::new(),
+            assets_manifest: Vec::new(),
+        }
+    }
+
+    fn assert_sqlite_has_no_token(dir: &Path, secret_token: &str) {
+        let bytes = fs::read(dir.join("runtime.db")).expect("read runtime.db");
+        let needle = secret_token.as_bytes();
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "runtime.db leaked plaintext token"
+        );
+    }
+
+    #[test]
+    fn normalize_server_url_and_profile_slug_enforce_strict_hygiene() {
+        assert_eq!(
+            normalize_server_url("https://team.example.com/sub/").expect("ok"),
+            "https://team.example.com/sub"
+        );
+        assert!(normalize_server_url("ftp://team.example.com").is_err());
+        assert!(normalize_server_url("https://user:pass@team.example.com").is_err());
+        assert!(normalize_server_url("https://team.example.com?token=abc").is_err());
+        assert!(normalize_server_url("https://team.example.com#frag").is_err());
+        assert!(normalize_server_url("https://team.example.com/smu_leak").is_err());
+        assert_eq!(
+            compute_profile_slug("Server Beta!", "http://127.0.0.1:8080", "abc-123"),
+            "server-beta"
+        );
+        assert_eq!(
+            compute_profile_slug("   ", "http://127.0.0.1:8080", "abc-123"),
+            "127-0-0-1-8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn pkce_loopback_happy_path_exchanges_and_stores_smu_in_keychain_only() {
+        let (dir, db, vault, _) = setup_test_env().await;
+        let issued_token = "smu_pkce_super_secret_token_001";
+        let exchange_hits = Arc::new(AtomicUsize::new(0));
+        let last_challenge_match = Arc::new(Mutex::new(false));
+        let challenge_from_url = Arc::new(Mutex::new(String::new()));
+
+        let hits_clone = Arc::clone(&exchange_hits);
+        let match_clone = Arc::clone(&last_challenge_match);
+        let ch_clone = Arc::clone(&challenge_from_url);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, body| {
+            let hits = Arc::clone(&hits_clone);
+            let matched = Arc::clone(&match_clone);
+            let ch = Arc::clone(&ch_clone);
+            async move {
+                if method == Method::POST && uri == "/api/auth/desktop/exchange" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let v: Value = serde_json::from_slice(&body).expect("json");
+                    assert_eq!(v["code"], "auth_code_ok_123");
+                    let verifier = v["code_verifier"].as_str().expect("verifier");
+                    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                    let expected = ch.lock().expect("lock").clone();
+                    *matched.lock().expect("lock") = computed == expected;
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "token": issued_token,
+                            "token_id": "tok-1",
+                            "token_prefix": "smu_pkce",
+                            "expires_at": "2027-03-27T00:00:00Z",
+                            "user": {
+                                "id": "user-pkce-1",
+                                "username": "alice",
+                                "display_name": "Alice Dev",
+                                "avatar_object_id": null
+                            }
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({"error": "not found"}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        let started = mgr
+            .start_pkce(
+                db.clone(),
+                vault.clone(),
+                PkceStartRequest {
+                    server_url: server_url.clone(),
+                    profile_name: Some("Team Alpha".to_string()),
+                    token_name: Some("My MacBook".to_string()),
+                    expires_in_days: Some(30),
+                },
+            )
+            .await
+            .expect("start pkce");
+
+        let auth_url = Url::parse(&started.authorize_url).expect("parse authorize_url");
+        assert_eq!(auth_url.path(), "/desktop-auth");
+        let params: BTreeMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        let challenge = params.get("code_challenge").expect("code_challenge").clone();
+        assert!(challenge.len() >= 43);
+        let state = params.get("state").expect("state").clone();
+        *challenge_from_url.lock().expect("lock") = challenge;
+
+        let callback_url = format!("{}?code=auth_code_ok_123&state={state}", started.redirect_uri);
+        let cb_resp = reqwest::Client::new()
+            .get(&callback_url)
+            .send()
+            .await
+            .expect("callback GET");
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+        let html = cb_resp.text().await.expect("html");
+        assert!(html.contains("MengDeck"));
+        assert!(!html.contains(issued_token));
+
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(st) = mgr.pkce_status(&started.session_id) {
+                    if !matches!(st, PkceSessionStatus::Pending { .. }) {
+                        return st;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pkce completion timeout");
+
+        let profile = match status {
+            PkceSessionStatus::Completed { profile, .. } => profile,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(profile.auth_kind, "browser_pkce");
+        assert_eq!(profile.username.as_deref(), Some("alice"));
+        assert_eq!(
+            profile.token_secret_ref,
+            format!("server-profile/{}", profile.id)
+        );
+        assert!(profile.has_token);
+        assert!(profile.is_active);
+        assert_eq!(exchange_hits.load(Ordering::SeqCst), 1);
+        assert!(*last_challenge_match.lock().expect("lock"));
+
+        assert_eq!(
+            vault
+                .resolve_secret_ref(&profile.token_secret_ref)
+                .expect("resolve"),
+            Some(issued_token.to_string())
+        );
+        let stored_row = db
+            .get_server_profile(&profile.id)
+            .await
+            .expect("get row")
+            .expect("row exists");
+        assert!(!serde_json::to_string(&stored_row)
+            .unwrap()
+            .contains(issued_token));
+        assert_sqlite_has_no_token(dir.path(), issued_token);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pkce_rejects_mismatched_state_without_closing_session_then_accepts_valid_callback() {
+        let (_dir, db, vault, _) = setup_test_env().await;
+        let (server_url, server_task) = spawn_fake_server(|method, uri, _auth, _body| async move {
+            if method == Method::POST && uri == "/api/auth/desktop/exchange" {
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "token": "smu_valid_after_bad_state_999",
+                        "user": { "id": "u-1", "username": "bob" }
+                    }),
+                );
+            }
+            (StatusCode::NOT_FOUND, json!({}))
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        let started = mgr
+            .start_pkce(
+                db.clone(),
+                vault.clone(),
+                PkceStartRequest {
+                    server_url,
+                    ..PkceStartRequest::default()
+                },
+            )
+            .await
+            .expect("start pkce");
+
+        let auth_url = Url::parse(&started.authorize_url).expect("url");
+        let params: BTreeMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        let real_state = params["state"].clone();
+
+        let http = reqwest::Client::new();
+        let fav_url = started.redirect_uri.replace("/callback", "/favicon.ico");
+        let fav_resp = http.get(&fav_url).send().await.expect("favicon");
+        assert_eq!(fav_resp.status(), StatusCode::NOT_FOUND);
+
+        let bad_resp = http
+            .get(format!(
+                "{}?code=evil&state=wrong_state_value",
+                started.redirect_uri
+            ))
+            .send()
+            .await
+            .expect("bad state");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(matches!(
+            mgr.pkce_status(&started.session_id),
+            Some(PkceSessionStatus::Pending { .. })
+        ));
+
+        let ok_resp = http
+            .get(format!(
+                "{}?code=good_code&state={real_state}",
+                started.redirect_uri
+            ))
+            .send()
+            .await
+            .expect("good state");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let completed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(st) = mgr.pkce_status(&started.session_id) {
+                    if !matches!(st, PkceSessionStatus::Pending { .. }) {
+                        return st;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("complete");
+        assert!(matches!(completed, PkceSessionStatus::Completed { .. }));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pkce_cancel_and_timeout_release_listener_port_cleanly() {
+        let (_dir, db, vault, _) = setup_test_env().await;
+
+        let mgr =
+            ServerAuthManager::with_config(default_auth_http_client(), Duration::from_secs(60));
+        let started = mgr
+            .start_pkce(
+                db.clone(),
+                vault.clone(),
+                PkceStartRequest {
+                    server_url: "http://127.0.0.1:19999".to_string(),
+                    ..PkceStartRequest::default()
+                },
+            )
+            .await
+            .expect("start pkce");
+        let port = Url::parse(&started.redirect_uri)
+            .expect("url")
+            .port()
+            .expect("port");
+        assert!(mgr.cancel_pkce(&started.session_id).await.expect("cancel"));
+        assert!(matches!(
+            mgr.pkce_status(&started.session_id),
+            Some(PkceSessionStatus::Cancelled { .. })
+        ));
+        let rebind = TcpListener::bind(("127.0.0.1", port)).await;
+        assert!(
+            rebind.is_ok(),
+            "cancelled PKCE listener port must be immediately reusable"
+        );
+        drop(rebind);
+
+        let short_mgr =
+            ServerAuthManager::with_config(default_auth_http_client(), Duration::from_millis(120));
+        let started_t = short_mgr
+            .start_pkce(
+                db,
+                vault,
+                PkceStartRequest {
+                    server_url: "http://127.0.0.1:19999".to_string(),
+                    ..PkceStartRequest::default()
+                },
+            )
+            .await
+            .expect("start pkce short timeout");
+        let t_port = Url::parse(&started_t.redirect_uri)
+            .expect("url")
+            .port()
+            .expect("port");
+        let final_st = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(st) = short_mgr.pkce_status(&started_t.session_id) {
+                    if !matches!(st, PkceSessionStatus::Pending { .. }) {
+                        return st;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timeout status");
+        assert!(matches!(final_st, PkceSessionStatus::TimedOut { .. }));
+        let rebind_t = TcpListener::bind(("127.0.0.1", t_port)).await;
+        assert!(
+            rebind_t.is_ok(),
+            "timed-out PKCE listener port must be released"
+        );
+    }
+
+    #[tokio::test]
+    async fn password_login_stores_smu_in_keychain_and_surfaces_password_change_required() {
+        let (dir, db, vault, _) = setup_test_env().await;
+        let issued_token = "smu_password_login_secret_777";
+        let (server_url, server_task) =
+            spawn_fake_server(move |method, uri, _auth, body| async move {
+                if method == Method::POST && uri == "/api/auth/desktop/login" {
+                    let v: Value = serde_json::from_slice(&body).expect("json");
+                    if v["username"] == "mustchange" {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            json!({
+                                "error": {
+                                    "code": "auth.password_change_required",
+                                    "message_zh": "当前账号需先修改初始密码",
+                                    "message_en": "Password change is required before signing in"
+                                }
+                            }),
+                        );
+                    }
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "token": issued_token,
+                            "token_id": "tok-pw",
+                            "token_prefix": "smu_pass",
+                            "user": { "id": "u-pw", "username": "carol", "display_name": "Carol" }
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            })
+            .await;
+
+        let mgr = ServerAuthManager::new();
+        let err = mgr
+            .login_password(
+                &db,
+                &vault,
+                PasswordLoginRequest {
+                    server_url: server_url.clone(),
+                    username: "mustchange".to_string(),
+                    password: "InitialPassword!123".to_string(),
+                    profile_name: None,
+                    token_name: None,
+                    expires_in_days: None,
+                },
+            )
+            .await
+            .expect_err("must surface 403 password change required");
+        assert_eq!(err.code, "auth.password_change_required");
+        assert!(!err.message_en.contains("InitialPassword!123"));
+        assert!(!err.message_zh.contains("InitialPassword!123"));
+
+        let profile = mgr
+            .login_password(
+                &db,
+                &vault,
+                PasswordLoginRequest {
+                    server_url,
+                    username: "carol".to_string(),
+                    password: "StrongPassword!456".to_string(),
+                    profile_name: Some("Prod Server".to_string()),
+                    token_name: Some("Desktop".to_string()),
+                    expires_in_days: Some(30),
+                },
+            )
+            .await
+            .expect("password login");
+        assert_eq!(profile.auth_kind, "password");
+        assert_eq!(profile.username.as_deref(), Some("carol"));
+        assert!(profile.is_active);
+        assert_eq!(
+            vault.resolve_secret_ref(&profile.token_secret_ref).unwrap(),
+            Some(issued_token.to_string())
+        );
+        assert_sqlite_has_no_token(dir.path(), issued_token);
+        assert_sqlite_has_no_token(dir.path(), "StrongPassword!456");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_smu_and_smp_token_login_and_logout_clears_keychain() {
+        let (_dir, db, vault, _) = setup_test_env().await;
+        let smu_tok = "smu_manual_verify_12345";
+        let smp_tok = "smp_manual_project_67890";
+        let (server_url, server_task) =
+            spawn_fake_server(move |method, uri, auth, _body| async move {
+                match (method, uri.as_str(), auth.as_deref()) {
+                    (Method::GET, "/api/auth/me", Some(h)) if h == format!("Bearer {smu_tok}") => (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-tok", "username": "dave" } }),
+                    ),
+                    (Method::GET, "/api/auth/me", Some(h)) if h == format!("Bearer {smp_tok}") => (
+                        StatusCode::FORBIDDEN,
+                        json!({ "error": { "code": "auth.user_token_required", "message_zh": "仅限用户令牌", "message_en": "User token required" } }),
+                    ),
+                    (Method::GET, "/api/projects/orders/sync/pull", Some(h))
+                        if h == format!("Bearer {smp_tok}") =>
+                    {
+                        (
+                            StatusCode::OK,
+                            json!({ "project": sample_project_envelope("orders", "Orders"), "base_hashes": {} }),
+                        )
+                    }
+                    (Method::GET, "/api/projects", Some(h)) if h == format!("Bearer {smp_tok}") => (
+                        StatusCode::FORBIDDEN,
+                        json!({ "error": { "code": "auth.user_token_required", "message_zh": "项目令牌不支持列出全部项目", "message_en": "Project token cannot list all projects" } }),
+                    ),
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        json!({ "error": { "code": "auth.invalid_token", "message_zh": "无效令牌", "message_en": "Invalid token" } }),
+                    ),
+                }
+            })
+            .await;
+
+        let mgr = ServerAuthManager::new();
+        let smu_profile = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url: server_url.clone(),
+                    token: smu_tok.to_string(),
+                    profile_name: Some("Token User".to_string()),
+                    project_code: None,
+                },
+            )
+            .await
+            .expect("smu login");
+        assert_eq!(smu_profile.auth_kind, "token");
+        assert_eq!(smu_profile.username.as_deref(), Some("dave"));
+        assert!(vault.has_secret("server-profile", &smu_profile.id));
+
+        let smp_profile = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url: server_url.clone(),
+                    token: smp_tok.to_string(),
+                    profile_name: Some("Orders Bot".to_string()),
+                    project_code: Some("orders".to_string()),
+                },
+            )
+            .await
+            .expect("smp login");
+        assert!(vault.has_secret("server-profile", &smp_profile.id));
+
+        let list_err = mgr
+            .cloud_project_list(&db, &vault)
+            .await
+            .expect_err("smp cannot list projects");
+        assert_eq!(list_err.code, "auth.user_token_required");
+
+        assert!(mgr
+            .logout_profile(&db, &vault, &smp_profile.id)
+            .await
+            .expect("logout"));
+        assert!(!vault.has_secret("server-profile", &smp_profile.id));
+        assert!(db
+            .get_server_profile(&smp_profile.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_server_project_code_collision_uses_profile_slug_and_blocks_wrong_server_push() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let (server_a, task_a) = spawn_fake_server(|method, uri, _auth, _body| async move {
+            if method == Method::GET && uri == "/api/auth/me" {
+                return (
+                    StatusCode::OK,
+                    json!({ "user": { "id": "ua", "username": "alice" } }),
+                );
+            }
+            if method == Method::GET && uri == "/api/projects/orders/sync/pull" {
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "project": sample_project_envelope("orders", "Orders A"),
+                        "base_hashes": {},
+                        "project_revision": "rev-a"
+                    }),
+                );
+            }
+            (StatusCode::NOT_FOUND, json!({}))
+        })
+        .await;
+        let push_b_hits = Arc::new(AtomicUsize::new(0));
+        let create_b_hits = Arc::new(AtomicUsize::new(0));
+        let push_b_hits_clone = Arc::clone(&push_b_hits);
+        let create_b_hits_clone = Arc::clone(&create_b_hits);
+        let (server_b, task_b) = spawn_fake_server(move |method, uri, _auth, body| {
+            let hits = Arc::clone(&push_b_hits_clone);
+            let creates = Arc::clone(&create_b_hits_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "ub", "username": "bob" } }),
+                    );
+                }
+                if method == Method::GET && uri == "/api/projects/orders/sync/pull" {
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "project": sample_project_envelope("orders", "Orders B"),
+                            "base_hashes": {},
+                            "project_revision": "rev-b"
+                        }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/projects" {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    return (
+                        StatusCode::CREATED,
+                        json!({ "project": { "id": "proj-local-uuid", "code": v["code"] } }),
+                    );
+                }
+                if method == Method::POST && uri.contains("/sync/push") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::OK,
+                        json!({ "ok": true, "base_hashes": {}, "project_revision": "rev-b2" }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        let prof_a = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url: server_a.clone(),
+                    token: "smu_server_a_token".to_string(),
+                    profile_name: Some("Server Alpha".to_string()),
+                    project_code: None,
+                },
+            )
+            .await
+            .expect("login a");
+        let pulled_a = mgr
+            .cloud_project_pull(&db, &vault, &storage_root, "orders")
+            .await
+            .expect("pull a");
+        assert_eq!(pulled_a.record.relative_path, "projects/orders");
+        assert_eq!(
+            pulled_a.record.remote_server_url.as_deref(),
+            Some(server_a.as_str())
+        );
+
+        let prof_b = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url: server_b.clone(),
+                    token: "smu_server_b_token".to_string(),
+                    profile_name: Some("Server Beta".to_string()),
+                    project_code: None,
+                },
+            )
+            .await
+            .expect("login b");
+        let pulled_b = mgr
+            .cloud_project_pull(&db, &vault, &storage_root, "orders")
+            .await
+            .expect("pull b");
+        assert_eq!(
+            pulled_b.record.relative_path,
+            format!("projects/orders__{}", prof_b.profile_slug)
+        );
+        assert_ne!(pulled_a.record.relative_path, pulled_b.record.relative_path);
+        assert_eq!(
+            pulled_b.record.remote_server_url.as_deref(),
+            Some(server_b.as_str())
+        );
+
+        mgr.activate_profile(&db, &vault, &prof_a.id)
+            .await
+            .expect("activate a");
+        let mismatch_err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &pulled_b.record.id)
+            .await
+            .expect_err("cross-server push must be blocked");
+        assert_eq!(mismatch_err.code, "desktop.sync_server_mismatch");
+        assert_eq!(push_b_hits.load(Ordering::SeqCst), 0);
+
+        mgr.activate_profile(&db, &vault, &prof_b.id)
+            .await
+            .expect("activate b");
+        let pushed_b = mgr
+            .local_project_publish(&db, &vault, &storage_root, &pulled_b.record.id)
+            .await
+            .expect("push b to server b");
+        assert_eq!(
+            pushed_b.remote_server_url.as_deref(),
+            Some(server_b.as_str())
+        );
+        assert_eq!(push_b_hits.load(Ordering::SeqCst), 1);
+
+        // Publish an unbound local project -> calls POST /api/projects then pushes and binds.
+        let local_dir = storage_root.join("projects/billing");
+        workspace_store::save_workspace_with_options(
+            &local_dir,
+            &sample_project_envelope("billing", "Billing"),
+            None,
+            true,
+            None,
+        )
+        .expect("save billing");
+        let local_rec = db
+            .upsert_mock_project(&MockProjectRecord {
+                id: "local-billing".to_string(),
+                project_code: "billing".to_string(),
+                name: "Billing".to_string(),
+                relative_path: "projects/billing".to_string(),
+                enabled: true,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                remote_server_url: None,
+                remote_project_id: None,
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("insert billing");
+        let published = mgr
+            .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect("publish unbound billing");
+        assert_eq!(create_b_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(push_b_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            published.remote_server_url.as_deref(),
+            Some(server_b.as_str())
+        );
+        assert_eq!(
+            published.remote_project_id.as_deref(),
+            Some("proj-local-uuid")
+        );
+
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn personal_sync_blocks_plaintext_auth_clears_binary_path_preserves_scope_and_handles_conflict()
+    {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let _capture_store = CaptureStore::init(db.pool().clone())
+            .await
+            .expect("capture store");
+        let capture_count_before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM capture_entries")
+                .fetch_one(db.pool())
+                .await
+                .unwrap_or(0);
+
+        let remote_state: Arc<Mutex<PersonalSpaceEnvelope>> =
+            Arc::new(Mutex::new(PersonalSpaceEnvelope {
+                requests: Vec::new(),
+                environments: vec![EnvironmentSpec {
+                    slug: "cloud-staging".to_string(),
+                    name: "Cloud Staging".to_string(),
+                    scope: EnvironmentScope::Server,
+                    is_default: false,
+                    variables: vec![EnvVariableSpec {
+                        key: "API_HOST".to_string(),
+                        default_value: Some("https://staging.example.com".to_string()),
+                        is_secret: false,
+                        description: String::new(),
+                    }],
+                }],
+                bank: BankSpec::default(),
+                updated_at: "2026-12-27T00:00:00Z".to_string(),
+            }));
+        let captured_push_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let force_conflict = Arc::new(Mutex::new(false));
+
+        let rs_clone = Arc::clone(&remote_state);
+        let push_clone = Arc::clone(&captured_push_body);
+        let conflict_clone = Arc::clone(&force_conflict);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, body| {
+            let rs = Arc::clone(&rs_clone);
+            let push = Arc::clone(&push_clone);
+            let conflict = Arc::clone(&conflict_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-ps", "username": "eve" } }),
+                    );
+                }
+                if method == Method::GET && uri == "/api/personal/sync" {
+                    let space = rs.lock().expect("lock").clone();
+                    let plan =
+                        compute_personal_sync_plan(&BTreeMap::new(), &space, &space).unwrap();
+                    let mut base_hashes = BTreeMap::new();
+                    for item in plan.items {
+                        if let Some(h) = item.local_hash {
+                            base_hashes.insert(item.entity_key, h);
+                        }
+                    }
+                    return (
+                        StatusCode::OK,
+                        json!({ "space": space, "base_hashes": base_hashes, "revision": "sha256-rev-1" }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/personal/sync/push" {
+                    let payload: Value = serde_json::from_slice(&body).expect("push json");
+                    *push.lock().expect("lock") = Some(payload.clone());
+                    let has_resolutions = payload
+                        .get("resolutions")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    if *conflict.lock().expect("lock") && !has_resolutions {
+                        let remote_sp = rs.lock().expect("lock").clone();
+                        let local_sp: PersonalSpaceEnvelope =
+                            serde_json::from_value(payload["space"].clone()).unwrap();
+                        let plan =
+                            compute_personal_sync_plan(&BTreeMap::new(), &local_sp, &remote_sp)
+                                .unwrap();
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": {
+                                    "code": "server.sync_conflict",
+                                    "message_zh": "检测到冲突",
+                                    "message_en": "Sync conflict detected"
+                                },
+                                "conflict_count": plan.conflict_count,
+                                "pull_count": plan.pull_count,
+                                "plan": plan
+                            }),
+                        );
+                    }
+                    let pushed_space: PersonalSpaceEnvelope =
+                        serde_json::from_value(payload["space"].clone()).unwrap();
+                    *rs.lock().expect("lock") = pushed_space.clone();
+                    let plan =
+                        compute_personal_sync_plan(&BTreeMap::new(), &pushed_space, &pushed_space)
+                            .unwrap();
+                    let mut base_hashes = BTreeMap::new();
+                    for item in plan.items {
+                        if let Some(h) = item.local_hash {
+                            base_hashes.insert(item.entity_key, h);
+                        }
+                    }
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "synced": true,
+                            "space": pushed_space,
+                            "base_hashes": base_hashes,
+                            "revision": "sha256-rev-2"
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        mgr.login_token(
+            &db,
+            &vault,
+            TokenLoginRequest {
+                server_url,
+                token: "smu_personal_tok_1".to_string(),
+                profile_name: Some("Personal Server".to_string()),
+                project_code: None,
+            },
+        )
+        .await
+        .expect("login");
+
+        let bad_req = workspace_store::SavedRequestSpec {
+            id: "req-secret".to_string(),
+            name: "Bad Auth".to_string(),
+            directory_path: String::new(),
+            sort_order: 0,
+            protocol: ProtocolKind::Http,
+            method: "GET".to_string(),
+            url: "https://api.example.com/me".to_string(),
+            params: Vec::new(),
+            path_params: Vec::new(),
+            headers: Vec::new(),
+            disabled_auto_headers: Vec::new(),
+            body_mode: RequestBodyMode::None,
+            body_text: String::new(),
+            multipart_fields: Vec::new(),
+            binary_file_path: "/Users/alice/private/cert.bin".to_string(),
+            auth: RequestAuthSpec {
+                kind: RequestAuthKind::Bearer,
+                token: "raw_hardcoded_bearer_secret".to_string(),
+                ..RequestAuthSpec::default()
+            },
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            graphql_operation_name: String::new(),
+            grpc_service: String::new(),
+            grpc_method: String::new(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: String::new(),
+            grpc_metadata: Vec::new(),
+            ws_send_text: String::new(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            settings: RequestSettingsSpec::default(),
+            description: String::new(),
+        };
+        let bad_path = storage_root.join("requests/bad-auth.req.json");
+        fs::write(&bad_path, serde_json::to_vec_pretty(&bad_req).unwrap()).expect("write bad req");
+        let block_err = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest::default(),
+            )
+            .await
+            .expect_err("plaintext RequestAuthSpec must block personal sync");
+        assert_eq!(block_err.code, "protocol.secret_plaintext_forbidden");
+        assert!(captured_push_body.lock().unwrap().is_none());
+        fs::remove_file(&bad_path).expect("remove bad req");
+
+        let clean_req = workspace_store::SavedRequestSpec {
+            id: "req-upload".to_string(),
+            name: "Upload File".to_string(),
+            auth: RequestAuthSpec {
+                kind: RequestAuthKind::Bearer,
+                token: "${env.API_TOKEN}".to_string(),
+                ..RequestAuthSpec::default()
+            },
+            ..bad_req
+        };
+        workspace_store::save_workspace_requests(&storage_root, &[clean_req], &[], None)
+            .expect("save clean req");
+        crate::personal_domain::save_personal_env(
+            &storage_root,
+            EnvironmentSpec {
+                slug: "my-local".to_string(),
+                name: "My Local".to_string(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: Vec::new(),
+            },
+        )
+        .expect("save local env");
+
+        let plan_resp = mgr
+            .personal_sync_pull_plan(&db, &vault, &storage_root)
+            .await
+            .expect("pull plan");
+        assert_eq!(plan_resp.remote_revision, "sha256-rev-1");
+        assert!(plan_resp
+            .plan
+            .items
+            .iter()
+            .any(|i| i.entity_key == "request:req-upload"));
+        assert!(plan_resp
+            .plan
+            .items
+            .iter()
+            .any(|i| i.entity_key == "env:cloud-staging"));
+
+        *force_conflict.lock().expect("lock") = true;
+        let conflict_out = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest::default(),
+            )
+            .await
+            .expect("409 returns structured outcome");
+        assert!(!conflict_out.synced);
+        assert!(conflict_out.conflict);
+        assert!(conflict_out.plan.is_some());
+
+        let mut resolutions = BTreeMap::new();
+        resolutions.insert("request:req-upload".to_string(), "local".to_string());
+        let ok_out = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: None,
+                    resolutions: Some(resolutions),
+                    expected_revision: Some("sha256-rev-1".to_string()),
+                },
+            )
+            .await
+            .expect("push with resolutions");
+        assert!(ok_out.synced);
+        assert!(!ok_out.conflict);
+
+        let sent = captured_push_body.lock().unwrap().clone().expect("sent");
+        assert!(
+            sent["space"]["requests"][0].get("binary_file_path").is_none()
+                || sent["space"]["requests"][0]["binary_file_path"].is_null()
+        );
+        assert_eq!(sent["space"]["environments"][0]["scope"], "local");
+
+        let local_after = crate::personal_domain::list_personal_requests(&storage_root)
+            .expect("list after sync");
+        assert_eq!(local_after.requests.len(), 1);
+        assert_eq!(
+            local_after.requests[0].binary_file_path,
+            "/Users/alice/private/cert.bin"
+        );
+
+        let capture_count_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM capture_entries")
+                .fetch_one(db.pool())
+                .await
+                .unwrap_or(0);
+        assert_eq!(capture_count_before, capture_count_after);
+
+        server_task.abort();
+    }
+}

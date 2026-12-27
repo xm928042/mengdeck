@@ -19,7 +19,56 @@ use uuid::Uuid;
 
 use crate::error::DesktopHostError;
 
-const SERVICE_PREFIX: &str = "dev.simmock.desktop";
+pub const SERVICE_PREFIX: &str = "dev.mengdeck.desktop";
+
+/// Returns the canonical Keychain secret reference (`server-profile/<id>`) for a server profile.
+pub fn server_profile_secret_ref(profile_id: &str) -> Result<String, DesktopHostError> {
+    let id = validate_slot_segment("profile_id", profile_id)?;
+    Ok(format!("server-profile/{id}"))
+}
+
+/// Returns the `(scope, key)` Keychain slot for a Team Server profile token.
+pub fn server_profile_slot(profile_id: &str) -> Result<(String, String), DesktopHostError> {
+    let id = validate_slot_segment("profile_id", profile_id)?;
+    Ok(("server-profile".to_string(), id))
+}
+
+/// Returns the `(scope, key)` Keychain slot for a Data Bank variable set secret.
+pub fn bank_set_slot(slug: &str, var_name: &str) -> Result<(String, String), DesktopHostError> {
+    let clean_slug = validate_slot_segment("slug", slug)?;
+    let clean_var = validate_slot_segment("var_name", var_name)?;
+    Ok((format!("bank-set/{clean_slug}"), clean_var))
+}
+
+/// Returns the `(scope, key)` Keychain slot for a Data Bank datasource password.
+pub fn bank_ds_slot(key: &str) -> Result<(String, String), DesktopHostError> {
+    let clean_key = validate_slot_segment("key", key)?;
+    Ok((format!("bank-ds/{clean_key}"), "password".to_string()))
+}
+
+/// Returns the `(scope, key)` Keychain slot for an environment secret variable.
+pub fn env_slot(slug: &str, var_name: &str) -> Result<(String, String), DesktopHostError> {
+    let clean_slug = validate_slot_segment("slug", slug)?;
+    let clean_var = validate_slot_segment("var_name", var_name)?;
+    Ok((format!("env/{clean_slug}"), clean_var))
+}
+
+fn validate_slot_segment(label: &str, raw: &str) -> Result<String, DesktopHostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(DesktopHostError::invalid_input(
+            format!("凭据槽位 `{label}` 包含非法字符或为空"),
+            format!("Credential slot `{label}` is empty or contains invalid characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
 const VAULT_CIPHER: &str = "aes-256-gcm";
 const VAULT_FILE_NAME: &str = "vault.enc";
 const VAULT_KEY_NAME: &str = "vault.key";
@@ -224,6 +273,31 @@ impl KeyringVault {
             .lock()
             .ok()
             .and_then(|g| g.index.scopes.get(scope).map(|set| set.contains(key)))
+            .unwrap_or(false)
+    }
+
+    /// Stores a Team Server auth token under `server-profile/<profile_id>`.
+    pub fn set_server_profile_token(
+        &self,
+        profile_id: &str,
+        token: &str,
+    ) -> Result<String, DesktopHostError> {
+        let (scope, key) = server_profile_slot(profile_id)?;
+        let _ = self.set_secret(&scope, &key, token)?;
+        server_profile_secret_ref(profile_id)
+    }
+
+    /// Deletes a Team Server auth token from `server-profile/<profile_id>`.
+    pub fn delete_server_profile_token(&self, profile_id: &str) -> Result<(), DesktopHostError> {
+        let (scope, key) = server_profile_slot(profile_id)?;
+        self.delete_secret(&scope, &key)
+    }
+
+    /// Returns whether a Team Server auth token exists for `profile_id` (never returns plaintext).
+    #[must_use]
+    pub fn has_server_profile_token(&self, profile_id: &str) -> bool {
+        server_profile_slot(profile_id)
+            .map(|(scope, key)| self.has_secret(&scope, &key))
             .unwrap_or(false)
     }
 
@@ -1018,5 +1092,30 @@ mod tests {
                 .expect_err("invalid input must fail");
             assert_eq!(err.code, "desktop.invalid_input");
         }
+    }
+
+    #[test]
+    fn service_prefix_uses_mengdeck_and_slot_helpers_match_spec() {
+        assert_eq!(SERVICE_PREFIX, "dev.mengdeck.desktop");
+        assert_eq!(
+            server_profile_secret_ref("prof-1").expect("ref"),
+            "server-profile/prof-1"
+        );
+        assert_eq!(
+            server_profile_slot("prof-1").expect("profile slot"),
+            ("server-profile".to_string(), "prof-1".to_string())
+        );
+        assert_eq!(
+            bank_set_slot("global", "API_TOKEN").expect("bank set slot"),
+            ("bank-set/global".to_string(), "API_TOKEN".to_string())
+        );
+        assert_eq!(
+            bank_ds_slot("orders-pg").expect("bank ds slot"),
+            ("bank-ds/orders-pg".to_string(), "password".to_string())
+        );
+        assert_eq!(
+            env_slot("staging", "SECRET_KEY").expect("env slot"),
+            ("env/staging".to_string(), "SECRET_KEY".to_string())
+        );
     }
 }

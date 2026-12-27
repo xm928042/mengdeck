@@ -994,9 +994,10 @@ async fn collect_worker_secret_injection(
     let mut secret_values = Vec::new();
     let mut secret_var_names = HashSet::new();
 
-    // 1. Global Data Bank secret variables
-    if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
-        for bank_var in &global_set.variables {
+    // 1. Data Bank secret variables across all sets (`bank-set/<set_slug>/<symbol>`)
+    for bank_set in &project.bank.sets {
+        let is_global = bank_set.slug == "global";
+        for bank_var in &bank_set.variables {
             if !bank_var.is_secret {
                 continue;
             }
@@ -1004,20 +1005,39 @@ async fn collect_worker_secret_injection(
             secret_var_names.insert(bank_var.key.clone());
             secret_var_names.insert(symbol.to_string());
 
-            let candidates = [
-                format!("bank-set/global/{symbol}"),
-                format!("bank/{}", bank_var.key),
-                format!("bank/{symbol}"),
-                format!("{}/{}", project.project.code, bank_var.key),
-            ];
+            let candidates = if is_global {
+                vec![
+                    format!("bank-set/global/{symbol}"),
+                    format!("bank/{}", bank_var.key),
+                    format!("bank/{symbol}"),
+                    format!("{}/{}", project.project.code, bank_var.key),
+                ]
+            } else {
+                vec![
+                    format!("bank-set/{}/{symbol}", bank_set.slug),
+                    format!("bank/{}/{}", bank_set.slug, bank_var.key),
+                ]
+            };
             if let Some(val) = resolve_first_secret(vault, &candidates).await? {
                 if !val.is_empty() {
                     secret_values.push(val.clone());
-                    let primary_ref = format!("bank/{}", bank_var.key);
-                    insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
-                    if symbol != bank_var.key {
-                        let fallback_ref = format!("bank/{symbol}");
-                        insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
+                    let scoped_ref = format!("bank-set/{}/{symbol}", bank_set.slug);
+                    let scoped_keys = worker_secret_env_keys(&scoped_ref);
+                    if is_global {
+                        let primary_ref = format!("bank/{}", bank_var.key);
+                        insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
+                        if symbol != bank_var.key {
+                            let fallback_ref = format!("bank/{symbol}");
+                            insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
+                        }
+                        for key in scoped_keys {
+                            env_vars.entry(key).or_insert_with(|| val.clone());
+                        }
+                    } else if let Some(first) = scoped_keys.first() {
+                        env_vars.insert(first.clone(), val.clone());
+                        for tail_key in scoped_keys.iter().skip(1) {
+                            env_vars.entry(tail_key.clone()).or_insert_with(|| val.clone());
+                        }
                     }
                 }
             }
