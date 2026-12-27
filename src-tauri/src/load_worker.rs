@@ -994,9 +994,9 @@ async fn collect_worker_secret_injection(
     let mut secret_values = Vec::new();
     let mut secret_var_names = HashSet::new();
 
-    // 1. Data Bank secret variables across all sets (`bank-set/<set_slug>/<symbol>`)
-    for bank_set in &project.bank.sets {
-        let is_global = bank_set.slug == "global";
+    // 1a. Process built-in `global` Data Bank secret variables FIRST so its tail keys
+    //     (`SIMMOCK_SECRET_<SYMBOL>`) always win over non-global sets.
+    for bank_set in project.bank.sets.iter().filter(|s| s.slug == "global") {
         for bank_var in &bank_set.variables {
             if !bank_var.is_secret {
                 continue;
@@ -1005,35 +1005,51 @@ async fn collect_worker_secret_injection(
             secret_var_names.insert(bank_var.key.clone());
             secret_var_names.insert(symbol.to_string());
 
-            let candidates = if is_global {
-                vec![
-                    format!("bank-set/global/{symbol}"),
-                    format!("bank/{}", bank_var.key),
-                    format!("bank/{symbol}"),
-                    format!("{}/{}", project.project.code, bank_var.key),
-                ]
-            } else {
-                vec![
-                    format!("bank-set/{}/{symbol}", bank_set.slug),
-                    format!("bank/{}/{}", bank_set.slug, bank_var.key),
-                ]
-            };
+            let candidates = [
+                format!("bank-set/global/{symbol}"),
+                format!("bank/{}", bank_var.key),
+                format!("bank/{symbol}"),
+                format!("{}/{}", project.project.code, bank_var.key),
+            ];
+            if let Some(val) = resolve_first_secret(vault, &candidates).await? {
+                if !val.is_empty() {
+                    secret_values.push(val.clone());
+                    let primary_ref = format!("bank/{}", bank_var.key);
+                    insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
+                    if symbol != bank_var.key {
+                        let fallback_ref = format!("bank/{symbol}");
+                        insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
+                    }
+                    let scoped_ref = format!("bank-set/global/{symbol}");
+                    for key in worker_secret_env_keys(&scoped_ref) {
+                        env_vars.entry(key).or_insert_with(|| val.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b. Non-global Data Bank sets (`bank-set/<set_slug>/<symbol>`): scoped key is inserted
+    //     unconditionally while tail keys use `or_insert_with` so `global` is never shadowed.
+    for bank_set in project.bank.sets.iter().filter(|s| s.slug != "global") {
+        for bank_var in &bank_set.variables {
+            if !bank_var.is_secret {
+                continue;
+            }
+            let symbol = bank_var_symbol(bank_var);
+            secret_var_names.insert(bank_var.key.clone());
+            secret_var_names.insert(symbol.to_string());
+
+            let candidates = [
+                format!("bank-set/{}/{symbol}", bank_set.slug),
+                format!("bank/{}/{}", bank_set.slug, bank_var.key),
+            ];
             if let Some(val) = resolve_first_secret(vault, &candidates).await? {
                 if !val.is_empty() {
                     secret_values.push(val.clone());
                     let scoped_ref = format!("bank-set/{}/{symbol}", bank_set.slug);
                     let scoped_keys = worker_secret_env_keys(&scoped_ref);
-                    if is_global {
-                        let primary_ref = format!("bank/{}", bank_var.key);
-                        insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
-                        if symbol != bank_var.key {
-                            let fallback_ref = format!("bank/{symbol}");
-                            insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
-                        }
-                        for key in scoped_keys {
-                            env_vars.entry(key).or_insert_with(|| val.clone());
-                        }
-                    } else if let Some(first) = scoped_keys.first() {
+                    if let Some(first) = scoped_keys.first() {
                         env_vars.insert(first.clone(), val.clone());
                         for tail_key in scoped_keys.iter().skip(1) {
                             env_vars.entry(tail_key.clone()).or_insert_with(|| val.clone());
@@ -4295,6 +4311,114 @@ mod tests {
         let stripped = strip_secret_vars(&vars, &HashSet::new(), &injection.secret_values);
         assert_eq!(stripped.len(), 1);
         assert_eq!(stripped.get("safe_key"), Some(&json!("safe_value")));
+    }
+
+    #[tokio::test]
+    async fn bank_global_secret_beats_non_global_set_even_when_listed_after() {
+        use simmock_protocol::{BankVariableSetSpec, BankVariableSpec};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
+        vault
+            .set_secret("bank-set/orders", "SHARED_TOKEN", "orders-secret-val")
+            .expect("set orders secret");
+        vault
+            .set_secret("bank-set/global", "SHARED_TOKEN", "global-secret-val")
+            .expect("set global secret");
+
+        let mut project = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            2,
+            1,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        // Intentionally place non-global set BEFORE `global`.
+        project.bank.sets = vec![
+            BankVariableSetSpec {
+                slug: "orders".to_string(),
+                name: "Orders".to_string(),
+                description: String::new(),
+                is_builtin: false,
+                variables: vec![BankVariableSpec {
+                    key: "SHARED_TOKEN".to_string(),
+                    name: "SHARED_TOKEN".to_string(),
+                    value: None,
+                    is_secret: true,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            },
+            BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![BankVariableSpec {
+                    key: "SHARED_TOKEN".to_string(),
+                    name: "SHARED_TOKEN".to_string(),
+                    value: None,
+                    is_secret: true,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            },
+        ];
+
+        let injection = collect_worker_secret_injection(
+            &vault,
+            &project,
+            &project.scenarios[0],
+            Some("local-mock"),
+        )
+        .await
+        .expect("collect secrets");
+
+        assert_eq!(
+            injection.env_vars.get("SIMMOCK_SECRET_SHARED_TOKEN").map(String::as_str),
+            Some("global-secret-val")
+        );
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_BANK_SET_ORDERS_SHARED_TOKEN")
+                .map(String::as_str),
+            Some("orders-secret-val")
+        );
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_BANK_SET_GLOBAL_SHARED_TOKEN")
+                .map(String::as_str),
+            Some("global-secret-val")
+        );
+
+        // Environment secret still overrides both `global` and non-global sets.
+        vault
+            .set_secret("env/local-mock", "SHARED_TOKEN", "env-override-val")
+            .expect("set env secret");
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "SHARED_TOKEN".to_string(),
+            default_value: None,
+            is_secret: true,
+            description: String::new(),
+        });
+        let env_injection = collect_worker_secret_injection(
+            &vault,
+            &project,
+            &project.scenarios[0],
+            Some("local-mock"),
+        )
+        .await
+        .expect("collect secrets with env override");
+        assert_eq!(
+            env_injection
+                .env_vars
+                .get("SIMMOCK_SECRET_SHARED_TOKEN")
+                .map(String::as_str),
+            Some("env-override-val")
+        );
     }
 
     #[cfg(unix)]

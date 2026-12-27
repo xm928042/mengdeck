@@ -219,8 +219,30 @@ impl KeyringVault {
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            if let Ok(entry) = keyring::Entry::new(&service, key) {
-                let _ = entry.delete_credential();
+            match keyring::Entry::new(&service, key) {
+                Ok(entry) => match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(err) => {
+                        if !guard.fallback_active {
+                            return Err(DesktopHostError::new(
+                                "desktop.keyring_delete_failed",
+                                format!("从系统钥匙串删除凭据失败：{err}"),
+                                format!(
+                                    "Failed to delete credential from OS keychain: {err}"
+                                ),
+                            ));
+                        }
+                    }
+                },
+                Err(err) => {
+                    if !guard.fallback_active {
+                        return Err(DesktopHostError::new(
+                            "desktop.keyring_delete_failed",
+                            format!("初始化系统钥匙串条目失败：{err}"),
+                            format!("Failed to access OS keychain entry: {err}"),
+                        ));
+                    }
+                }
             }
         }
 

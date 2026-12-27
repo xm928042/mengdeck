@@ -1,9 +1,10 @@
 //! Team Server authentication (PKCE loopback, password, manual token), multi-Server profiles,
 //! cloud project pull/publish with cross-Server collision isolation, and Personal Space 3-way sync.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,10 @@ pub const DEFAULT_AUTH_TOKEN_NAME: &str = "MengDeck Desktop";
 pub const DEFAULT_TOKEN_EXPIRES_DAYS: i64 = 90;
 
 const MAX_CALLBACK_HEAD_BYTES: usize = 16 * 1024;
+const MAX_CALLBACK_CONCURRENCY: usize = 8;
+const MAX_PKCE_CODE_LEN: usize = 256;
+const MAX_PKCE_ERROR_LEN: usize = 128;
+const MAX_PKCE_ERROR_DESC_LEN: usize = 256;
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AUTH_RESPONSE_BYTES: usize = 1_048_576;
 const MAX_SYNC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -122,6 +127,7 @@ pub struct PkceStartRequest {
     pub profile_name: Option<String>,
     pub token_name: Option<String>,
     pub expires_in_days: Option<i64>,
+    pub allow_insecure_http: bool,
 }
 
 /// Request payload for `server_auth_login_password`.
@@ -136,6 +142,8 @@ pub struct PasswordLoginRequest {
     pub token_name: Option<String>,
     #[serde(default)]
     pub expires_in_days: Option<i64>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 /// Request payload for `server_auth_login_token`.
@@ -147,6 +155,8 @@ pub struct TokenLoginRequest {
     pub profile_name: Option<String>,
     #[serde(default)]
     pub project_code: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 /// Summary row for a cloud project returned by `GET /api/projects`.
@@ -279,7 +289,7 @@ impl ServerAuthManager {
         vault: KeyringVault,
         req: PkceStartRequest,
     ) -> Result<PkceStartResult, DesktopHostError> {
-        let server_url = normalize_server_url(&req.server_url)?;
+        let server_url = normalize_server_url_with_policy(&req.server_url, req.allow_insecure_http)?;
         let token_name = normalize_token_name(req.token_name.as_deref())?;
         let expires_in_days = normalize_expires_in_days(req.expires_in_days)?;
         let profile_name = req
@@ -447,7 +457,7 @@ impl ServerAuthManager {
         vault: &KeyringVault,
         req: PasswordLoginRequest,
     ) -> Result<ServerProfileSummary, DesktopHostError> {
-        let server_url = normalize_server_url(&req.server_url)?;
+        let server_url = normalize_server_url_with_policy(&req.server_url, req.allow_insecure_http)?;
         let username = req.username.trim();
         if username.is_empty() || req.password.is_empty() {
             return Err(DesktopHostError::invalid_input(
@@ -510,7 +520,7 @@ impl ServerAuthManager {
         vault: &KeyringVault,
         req: TokenLoginRequest,
     ) -> Result<ServerProfileSummary, DesktopHostError> {
-        let server_url = normalize_server_url(&req.server_url)?;
+        let server_url = normalize_server_url_with_policy(&req.server_url, req.allow_insecure_http)?;
         let token = req.token.trim().to_string();
         if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(DesktopHostError::invalid_input(
@@ -644,13 +654,13 @@ impl ServerAuthManager {
         if trimmed.is_empty() {
             return Ok(false);
         }
-        let _ = vault.delete_server_profile_token(trimmed);
-        let _ = db
-            .delete_app_setting(&personal_sync_revision_key(trimmed))
-            .await;
+        vault.delete_server_profile_token(trimmed)?;
+        db.delete_app_setting(&personal_sync_revision_key(trimmed))
+            .await?;
         let deleted = db.delete_server_profile(trimmed).await?;
         if get_active_profile_id(db).await?.as_deref() == Some(trimmed) {
-            let _ = db.delete_app_setting(SETTING_ACTIVE_SERVER_PROFILE_ID).await?;
+            db.delete_app_setting(SETTING_ACTIVE_SERVER_PROFILE_ID)
+                .await?;
         }
         Ok(deleted)
     }
@@ -717,7 +727,7 @@ impl ServerAuthManager {
     ) -> Result<CloudPulledProject, DesktopHostError> {
         let clean_code = validate_path_segment("project_code", project_code)?;
         let (profile, token) = require_active_profile_and_token(db, vault).await?;
-        let active_url = normalize_server_url(&profile.server_url)?;
+        let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
         let profile_slug = compute_profile_slug(&profile.name, &active_url, &profile.id);
         let mut secrets = vec![token.clone()];
 
@@ -739,13 +749,31 @@ impl ServerAuthManager {
         let (remote_project, server_base_hashes, project_revision, remote_project_id) =
             extract_project_pull_payload(payload)?;
         validate_project_secrets(&remote_project).map_err(DesktopHostError::from)?;
+        let pulled_code = validate_path_segment("project.code", &remote_project.project.code)?;
+        if !pulled_code.eq_ignore_ascii_case(&clean_code) {
+            return Err(DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                format!(
+                    "远端返回的项目编码 `{pulled_code}` 与请求的项目 `{clean_code}` 不一致"
+                ),
+                format!(
+                    "Remote returned project code `{}` which does not match requested `{}`",
+                    sanitize_ascii(&pulled_code),
+                    sanitize_ascii(&clean_code)
+                ),
+            ));
+        }
+        let validated_remote_id = match remote_project_id {
+            Some(ref id) => Some(validate_path_segment("project_id", id)?),
+            None => None,
+        };
 
         let existing_projects = db.list_mock_projects().await?;
         let same_binding = existing_projects.iter().find(|p| {
             p.project_code.eq_ignore_ascii_case(&clean_code)
                 && p.remote_server_url
                     .as_deref()
-                    .and_then(|u| normalize_server_url(u).ok())
+                    .and_then(|u| normalize_server_url_with_policy(u, true).ok())
                     .as_deref()
                     == Some(active_url.as_str())
         });
@@ -820,7 +848,7 @@ impl ServerAuthManager {
             standalone_port,
             standalone_keep_prefix,
             remote_server_url: Some(active_url),
-            remote_project_id: remote_project_id.or(existing_remote_id),
+            remote_project_id: validated_remote_id.or(existing_remote_id),
             last_sync_hashes_json: hashes_json,
             updated_at: now_utc_rfc3339(),
         };
@@ -853,12 +881,12 @@ impl ServerAuthManager {
         })?;
 
         let (profile, token) = require_active_profile_and_token(db, vault).await?;
-        let active_url = normalize_server_url(&profile.server_url)?;
+        let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
         let mut secrets = vec![token.clone()];
 
         // Strict cross-Server guard BEFORE any network call!
         if let Some(ref bound_raw) = record.remote_server_url {
-            let bound_url = normalize_server_url(bound_raw)?;
+            let bound_url = normalize_server_url_with_policy(bound_raw, true)?;
             if bound_url != active_url {
                 return Err(DesktopHostError::new(
                     "desktop.sync_server_mismatch",
@@ -884,21 +912,13 @@ impl ServerAuthManager {
                     format!("Local project load task panicked: {err}"),
                 )
             })??;
-        for parse_err in &loaded.parse_errors {
-            if matches!(
-                parse_err.error.code.as_str(),
-                "protocol.secret_plaintext_forbidden"
-                    | "protocol.secret_leak_detected"
-                    | "desktop.request_secret_plaintext_forbidden"
-                    | "desktop.invalid_json"
-            ) {
-                return Err(parse_err.error.clone());
-            }
+        if let Some(first_err) = loaded.parse_errors.first() {
+            return Err(first_err.error.clone());
         }
         let envelope = loaded.project;
         validate_project_secrets(&envelope).map_err(DesktopHostError::from)?;
 
-        let (target_ref, remote_project_id, is_initial_publish) =
+        let (target_ref, remote_project_id, is_initial_publish, mut working_record) =
             if record.remote_server_url.is_none() {
                 let create_url = build_api_url(&active_url, &["api", "projects"])?;
                 let create_body = json!({
@@ -926,7 +946,8 @@ impl ServerAuthManager {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                    .map(|s| validate_path_segment("project.id", s))
+                    .transpose()?;
                 let created_code = created
                     .get("project")
                     .and_then(|p| p.get("code"))
@@ -934,22 +955,34 @@ impl ServerAuthManager {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| envelope.project.code.clone());
-                let target = created_id
-                    .clone()
-                    .unwrap_or(created_code);
-                (target, created_id, true)
+                    .map(|s| validate_path_segment("project.code", s))
+                    .transpose()?
+                    .unwrap_or(validate_path_segment("project.code", &envelope.project.code)?);
+                let target = created_id.clone().unwrap_or(created_code);
+                let target = validate_path_segment("target_ref", &target)?;
+
+                // Persist binding immediately after remote creation so retrying a failed push
+                // updates the bound project instead of colliding with duplicate `project_code`.
+                let bound_record = db
+                    .upsert_mock_project(&MockProjectRecord {
+                        remote_server_url: Some(active_url.clone()),
+                        remote_project_id: created_id.clone(),
+                        updated_at: now_utc_rfc3339(),
+                        ..record.clone()
+                    })
+                    .await?;
+                (target, created_id, true, bound_record)
             } else {
-                let target = record
+                let raw_target = record
                     .remote_project_id
                     .clone()
                     .unwrap_or_else(|| record.project_code.clone());
-                (target, record.remote_project_id.clone(), false)
+                let target = validate_path_segment("target_ref", &raw_target)?;
+                (target, record.remote_project_id.clone(), false, record)
             };
 
         let base_hashes: BTreeMap<String, String> =
-            serde_json::from_str(&record.last_sync_hashes_json).unwrap_or_default();
+            serde_json::from_str(&working_record.last_sync_hashes_json).unwrap_or_default();
         let mut push_body = json!({
             "project": envelope,
             "base_hashes": base_hashes,
@@ -957,8 +990,9 @@ impl ServerAuthManager {
         });
         if is_initial_publish {
             if let Some(obj) = push_body.as_object_mut() {
-                // Initial publish onto a freshly-created remote project overrides the auto-seeded empty global bank set.
-                obj.insert("conflict_strategy".to_string(), json!("prefer_local"));
+                // `simmock-server` accepts only `"fail" | "local" | "force_local"`; initial publish
+                // overrides the auto-seeded empty `global` bank set created by `POST /api/projects`.
+                obj.insert("conflict_strategy".to_string(), json!("force_local"));
             }
         }
 
@@ -989,14 +1023,11 @@ impl ServerAuthManager {
             )
         })?;
 
-        let updated_record = MockProjectRecord {
-            remote_server_url: Some(active_url),
-            remote_project_id,
-            last_sync_hashes_json: hashes_json,
-            updated_at: now_utc_rfc3339(),
-            ..record
-        };
-        db.upsert_mock_project(&updated_record).await
+        working_record.remote_server_url = Some(active_url);
+        working_record.remote_project_id = remote_project_id;
+        working_record.last_sync_hashes_json = hashes_json;
+        working_record.updated_at = now_utc_rfc3339();
+        db.upsert_mock_project(&working_record).await
     }
 
     /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against local disk.
@@ -1007,7 +1038,7 @@ impl ServerAuthManager {
         storage_root: &Path,
     ) -> Result<PersonalSyncPlanResponse, DesktopHostError> {
         let (profile, token) = require_active_profile_and_token(db, vault).await?;
-        let active_url = normalize_server_url(&profile.server_url)?;
+        let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
         let mut secrets = vec![token.clone()];
 
         let root = storage_root.to_path_buf();
@@ -1064,7 +1095,7 @@ impl ServerAuthManager {
         req: PersonalSyncPushRequest,
     ) -> Result<PersonalSyncPushOutcome, DesktopHostError> {
         let (profile, token) = require_active_profile_and_token(db, vault).await?;
-        let active_url = normalize_server_url(&profile.server_url)?;
+        let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
         let mut secrets = vec![token.clone()];
 
         let root = storage_root.to_path_buf();
@@ -1389,6 +1420,12 @@ async fn run_pkce_loopback_task(
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
 
+    let ctx = Arc::new(ctx);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CALLBACK_CONCURRENCY));
+    let completed = Arc::new(AtomicBool::new(false));
+    let (terminal_tx, mut terminal_rx) = tokio::sync::mpsc::channel::<PkceSessionStatus>(4);
+    let mut conns = tokio::task::JoinSet::new();
+
     let terminal_status = loop {
         tokio::select! {
             biased;
@@ -1398,183 +1435,330 @@ async fn run_pkce_loopback_task(
             () = &mut sleep => {
                 break PkceSessionStatus::TimedOut { session_id: ctx.session_id.clone() };
             }
+            Some(status) = terminal_rx.recv() => {
+                break status;
+            }
             accepted = listener.accept() => {
                 let Ok((mut stream, _)) = accepted else {
                     continue;
                 };
-                let head = tokio::select! {
-                    biased;
-                    _ = &mut cancel_rx => {
-                        break PkceSessionStatus::Cancelled { session_id: ctx.session_id.clone() };
-                    }
-                    () = &mut sleep => {
-                        break PkceSessionStatus::TimedOut { session_id: ctx.session_id.clone() };
-                    }
-                    res = tokio::time::timeout(CALLBACK_READ_TIMEOUT, read_http_request_head(&mut stream)) => {
-                        match res {
-                            Ok(Ok(Some(raw))) => raw,
-                            _ => continue,
-                        }
-                    }
-                };
-
-                let Some((method, target)) = parse_request_line(&head) else {
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
                     let _ = write_http_response(
                         &mut stream,
-                        400,
-                        "Bad Request",
+                        503,
+                        "Service Unavailable",
                         "text/plain; charset=utf-8",
-                        "Invalid HTTP request",
+                        "Too many concurrent callback requests",
                     ).await;
                     continue;
                 };
-
-                let Ok(parsed_target) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "text/plain; charset=utf-8",
-                        "Invalid request URI",
-                    ).await;
-                    continue;
-                };
-
-                if parsed_target.path() != "/callback" {
-                    let _ = write_http_response(
-                        &mut stream,
-                        404,
-                        "Not Found",
-                        "text/plain; charset=utf-8",
-                        "Not Found",
-                    ).await;
-                    continue;
-                }
-
-                if method != "GET" {
-                    let _ = write_http_response(
-                        &mut stream,
-                        405,
-                        "Method Not Allowed",
-                        "text/plain; charset=utf-8",
-                        "Method Not Allowed",
-                    ).await;
-                    continue;
-                }
-
-                let params: BTreeMap<String, String> =
-                    parsed_target.query_pairs().into_owned().collect();
-                let received_state = params.get("state").map(String::as_str).unwrap_or("");
-                if !constant_time_eq(received_state.as_bytes(), ctx.expected_state.as_bytes()) {
-                    let body = render_callback_html(
-                        false,
-                        "Authorization rejected",
-                        "State verification failed. You may return to MengDeck and try again.",
-                    );
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "text/html; charset=utf-8",
-                        &body,
-                    ).await;
-                    // Reject wrong state WITHOUT closing or consuming the valid session!
-                    continue;
-                }
-
-                if let Some(err_code) = params.get("error").filter(|s| !s.trim().is_empty()) {
-                    let desc = params
-                        .get("error_description")
-                        .map(String::as_str)
-                        .unwrap_or("Authorization denied");
-                    let host_err = DesktopHostError::new(
-                        "desktop.pkce_denied",
-                        format!("浏览器授权被拒绝：{err_code}"),
-                        format!("Browser authorization denied: {err_code} - {desc}"),
-                    );
-                    let html = render_callback_html(
-                        false,
-                        "Authorization cancelled",
-                        &host_err.message_en,
-                    );
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "text/html; charset=utf-8",
-                        &html,
-                    ).await;
-                    break PkceSessionStatus::Failed {
-                        session_id: ctx.session_id.clone(),
-                        error: host_err,
-                    };
-                }
-
-                let Some(code) = params.get("code").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-                    let html = render_callback_html(
-                        false,
-                        "Missing authorization code",
-                        "No authorization code was supplied in the callback.",
-                    );
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "text/html; charset=utf-8",
-                        &html,
-                    ).await;
-                    continue;
-                };
-
-                // Valid state + code: perform PKCE exchange and close listener immediately afterward.
-                let exchange_res = exchange_pkce_code(&ctx, code).await;
-                match exchange_res {
-                    Ok(profile) => {
-                        let html = render_callback_html(
-                            true,
-                            "MengDeck Sign-In Complete",
-                            "Your desktop app is now connected. You may close this browser tab and return to MengDeck.",
-                        );
-                        let _ = write_http_response(
-                            &mut stream,
-                            200,
-                            "OK",
-                            "text/html; charset=utf-8",
-                            &html,
-                        ).await;
-                        break PkceSessionStatus::Completed {
-                            session_id: ctx.session_id.clone(),
-                            profile,
-                        };
-                    }
-                    Err(err) => {
-                        let html = render_callback_html(
-                            false,
-                            "Sign-In Failed",
-                            &err.message_en,
-                        );
-                        let _ = write_http_response(
-                            &mut stream,
-                            502,
-                            "Bad Gateway",
-                            "text/html; charset=utf-8",
-                            &html,
-                        ).await;
-                        break PkceSessionStatus::Failed {
-                            session_id: ctx.session_id.clone(),
-                            error: err,
-                        };
-                    }
-                }
+                let conn_ctx = Arc::clone(&ctx);
+                let conn_completed = Arc::clone(&completed);
+                let conn_tx = terminal_tx.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    handle_pkce_connection(stream, conn_ctx, conn_completed, conn_tx).await;
+                });
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
     };
 
     drop(listener);
+    if !matches!(terminal_status, PkceSessionStatus::Completed { .. }) {
+        conns.abort_all();
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
     set_session_status(&ctx.statuses, &ctx.session_id, terminal_status);
     if let Ok(mut guard) = ctx.sessions.lock() {
         guard.remove(&ctx.session_id);
+    };
+}
+
+async fn handle_pkce_connection(
+    mut stream: TcpStream,
+    ctx: Arc<PkceLoopContext>,
+    completed: Arc<AtomicBool>,
+    terminal_tx: tokio::sync::mpsc::Sender<PkceSessionStatus>,
+) {
+    let head = match tokio::time::timeout(
+        CALLBACK_READ_TIMEOUT,
+        read_http_request_head_checked(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(Some(raw))) => raw,
+        Ok(Err(HeadReadError::TooLarge)) => {
+            let _ = write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "Callback request headers exceed maximum allowed size",
+            )
+            .await;
+            return;
+        }
+        Ok(Ok(None)) | Ok(Err(HeadReadError::Io)) | Err(_) => return,
+    };
+
+    let Some((method, target)) = parse_request_line(&head) else {
+        let _ = write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/plain; charset=utf-8",
+            "Invalid HTTP request",
+        )
+        .await;
+        return;
+    };
+
+    let Ok(parsed_target) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        let _ = write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/plain; charset=utf-8",
+            "Invalid request URI",
+        )
+        .await;
+        return;
+    };
+
+    if parsed_target.path() != "/callback" {
+        let _ = write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            "Not Found",
+        )
+        .await;
+        return;
     }
+
+    if method != "GET" {
+        let _ = write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "Method Not Allowed",
+        )
+        .await;
+        return;
+    }
+
+    let query = match parse_pkce_callback_query(&parsed_target) {
+        Ok(q) => q,
+        Err(msg) => {
+            let body = render_callback_html(false, "Authorization rejected", msg);
+            let _ = write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/html; charset=utf-8",
+                &body,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let received_state = query.state.as_deref().unwrap_or("");
+    if !constant_time_eq(received_state.as_bytes(), ctx.expected_state.as_bytes()) {
+        let body = render_callback_html(
+            false,
+            "Authorization rejected",
+            "State verification failed. You may return to MengDeck and try again.",
+        );
+        let _ = write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/html; charset=utf-8",
+            &body,
+        )
+        .await;
+        // Reject wrong state WITHOUT closing or consuming the valid session!
+        return;
+    }
+
+    if let Some(raw_err) = query.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        if completed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let _ = write_http_response(
+                &mut stream,
+                409,
+                "Conflict",
+                "text/plain; charset=utf-8",
+                "Authorization session already handled",
+            )
+            .await;
+            return;
+        }
+        let clean_code = truncate_chars(&scrub_sensitive_text(raw_err.trim()), MAX_PKCE_ERROR_LEN);
+        let raw_desc = query
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Authorization denied");
+        let clean_desc = truncate_chars(
+            &scrub_sensitive_text(raw_desc.trim()),
+            MAX_PKCE_ERROR_DESC_LEN,
+        );
+        let host_err = DesktopHostError::new(
+            "desktop.pkce_denied",
+            format!("浏览器授权被拒绝：{clean_code}"),
+            format!("Browser authorization denied: {clean_code} - {clean_desc}"),
+        );
+        let html = render_callback_html(false, "Authorization cancelled", &host_err.message_en);
+        let _ = write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/html; charset=utf-8",
+            &html,
+        )
+        .await;
+        let _ = terminal_tx
+            .send(PkceSessionStatus::Failed {
+                session_id: ctx.session_id.clone(),
+                error: host_err,
+            })
+            .await;
+        return;
+    }
+
+    let Some(code) = query.code.as_deref().map(str::trim) else {
+        let html = render_callback_html(
+            false,
+            "Missing authorization code",
+            "No authorization code was supplied in the callback.",
+        );
+        let _ = write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/html; charset=utf-8",
+            &html,
+        )
+        .await;
+        return;
+    };
+    if code.is_empty()
+        || code.len() > MAX_PKCE_CODE_LEN
+        || code.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        let html = render_callback_html(
+            false,
+            "Invalid authorization code",
+            "Authorization code length or characters are invalid.",
+        );
+        let _ = write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/html; charset=utf-8",
+            &html,
+        )
+        .await;
+        return;
+    }
+
+    if completed
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        let _ = write_http_response(
+            &mut stream,
+            409,
+            "Conflict",
+            "text/plain; charset=utf-8",
+            "Authorization session already handled",
+        )
+        .await;
+        return;
+    }
+
+    // Valid state + code: perform PKCE exchange and signal loop to close listener immediately.
+    let exchange_res = exchange_pkce_code(&ctx, code).await;
+    match exchange_res {
+        Ok(profile) => {
+            let html = render_callback_html(
+                true,
+                "MengDeck Sign-In Complete",
+                "Your desktop app is now connected. You may close this browser tab and return to MengDeck.",
+            );
+            let _ = write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                &html,
+            )
+            .await;
+            let _ = terminal_tx
+                .send(PkceSessionStatus::Completed {
+                    session_id: ctx.session_id.clone(),
+                    profile,
+                })
+                .await;
+        }
+        Err(err) => {
+            let html = render_callback_html(false, "Sign-In Failed", &err.message_en);
+            let _ = write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "text/html; charset=utf-8",
+                &html,
+            )
+            .await;
+            let _ = terminal_tx
+                .send(PkceSessionStatus::Failed {
+                    session_id: ctx.session_id.clone(),
+                    error: err,
+                })
+                .await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PkceCallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn parse_pkce_callback_query(url: &Url) -> Result<PkceCallbackQuery, &'static str> {
+    let mut out = PkceCallbackQuery::default();
+    for (k, v) in url.query_pairs() {
+        let slot = match k.as_ref() {
+            "state" => &mut out.state,
+            "code" => &mut out.code,
+            "error" => &mut out.error,
+            "error_description" => &mut out.error_description,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err("Duplicate callback query parameter rejected.");
+        }
+        *slot = Some(v.into_owned());
+    }
+    Ok(out)
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
 }
 
 async fn exchange_pkce_code(
@@ -1665,14 +1849,24 @@ async fn persist_authenticated_profile(
 ) -> Result<ServerProfileRecord, DesktopHostError> {
     let existing = db.list_server_profiles().await?;
     let reuse_id = existing.iter().find_map(|p| {
-        let same_url = normalize_server_url(&p.server_url).ok().as_deref() == Some(server_url);
+        let same_url =
+            normalize_server_url_with_policy(&p.server_url, true).ok().as_deref()
+                == Some(server_url);
         let same_user = match (user.id.as_deref(), p.user_id.as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => false,
         };
         (same_url && same_user).then(|| p.id.clone())
     });
+    let is_reuse = reuse_id.is_some();
     let profile_id = reuse_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let prev_token = if is_reuse {
+        keyring::server_profile_secret_ref(&profile_id)
+            .ok()
+            .and_then(|r| vault.resolve_secret_ref(&r).ok().flatten())
+    } else {
+        None
+    };
     let token_secret_ref = vault.set_server_profile_token(&profile_id, token)?;
 
     let fallback_name = Url::parse(server_url)
@@ -1713,7 +1907,11 @@ async fn persist_authenticated_profile(
     let persisted = match db.upsert_server_profile(&record).await {
         Ok(p) => p,
         Err(err) => {
-            let _ = vault.delete_server_profile_token(&profile_id);
+            if let Some(old_tok) = prev_token {
+                let _ = vault.set_server_profile_token(&profile_id, &old_tok);
+            } else if !is_reuse {
+                let _ = vault.delete_server_profile_token(&profile_id);
+            }
             return Err(err);
         }
     };
@@ -1851,8 +2049,18 @@ fn build_profile_summary(
     }
 }
 
-/// Normalizes and validates a Team Server base URL (http/https only, no userinfo/query/fragment/tokens).
+/// Normalizes and validates a Team Server base URL (http/https only, no userinfo/query/fragment/tokens;
+/// requires `https://` for non-local public hosts).
 pub fn normalize_server_url(raw: &str) -> Result<String, DesktopHostError> {
+    normalize_server_url_with_policy(raw, false)
+}
+
+/// Normalizes and validates a Team Server base URL, optionally permitting plaintext `http://`
+/// on non-local public hosts when explicitly opted in by the caller.
+pub fn normalize_server_url_with_policy(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<String, DesktopHostError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DesktopHostError::invalid_input(
@@ -1872,12 +2080,12 @@ pub fn normalize_server_url(raw: &str) -> Result<String, DesktopHostError> {
             "Team Server URL must use http or https scheme",
         ));
     }
-    if parsed.host_str().is_none() {
+    let Some(host) = parsed.host() else {
         return Err(DesktopHostError::invalid_input(
             "Team Server 地址缺少主机名",
             "Team Server URL is missing a host",
         ));
-    }
+    };
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
@@ -1898,11 +2106,35 @@ pub fn normalize_server_url(raw: &str) -> Result<String, DesktopHostError> {
             "Team Server URL must not contain plaintext tokens",
         ));
     }
+    if parsed.scheme() == "http" && !allow_insecure_http && !is_local_or_private_host(&host) {
+        return Err(DesktopHostError::new(
+            "desktop.insecure_http_forbidden",
+            "公网 Team Server 必须使用 HTTPS（若确需明文 HTTP，请显式开启 allow_insecure_http）",
+            "Public Team Server URL must use https:// unless allow_insecure_http is explicitly enabled",
+        ));
+    }
     let mut normalized = parsed.as_str().to_string();
     while normalized.ends_with('/') {
         normalized.pop();
     }
     Ok(normalized)
+}
+
+fn is_local_or_private_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private(),
+        url::Host::Ipv6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                mapped.is_loopback() || mapped.is_private()
+            } else {
+                ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
+            }
+        }
+    }
 }
 
 /// Computes a safe lowercase ASCII slug for cross-Server project collision directories.
@@ -2100,11 +2332,18 @@ fn set_session_status(
     }
 }
 
-async fn read_http_request_head(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+enum HeadReadError {
+    TooLarge,
+    Io,
+}
+
+async fn read_http_request_head_checked(
+    stream: &mut TcpStream,
+) -> Result<Option<String>, HeadReadError> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = stream.read(&mut chunk).await.map_err(|_| HeadReadError::Io)?;
         if n == 0 {
             return Ok(None);
         }
@@ -2113,10 +2352,7 @@ async fn read_http_request_head(stream: &mut TcpStream) -> std::io::Result<Optio
             return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
         }
         if buf.len() >= MAX_CALLBACK_HEAD_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "callback header exceeded limit",
-            ));
+            return Err(HeadReadError::TooLarge);
         }
     }
 }
@@ -2623,7 +2859,16 @@ fn desktop_saved_request_from_protocol(
 ) -> SavedRequestSpec {
     let body_mode = match proto.body_mode.as_str() {
         "json" => RequestBodyMode::Json,
-        "raw" => RequestBodyMode::Raw,
+        "raw" => match existing.map(|r| r.body_mode) {
+            Some(
+                prev @ (RequestBodyMode::Text
+                | RequestBodyMode::Xml
+                | RequestBodyMode::Html
+                | RequestBodyMode::Javascript
+                | RequestBodyMode::Raw),
+            ) => prev,
+            _ => RequestBodyMode::Raw,
+        },
         "multipart" => RequestBodyMode::Multipart,
         "form" => RequestBodyMode::Urlencoded,
         "binary" => RequestBodyMode::Binary,
@@ -2639,26 +2884,14 @@ fn desktop_saved_request_from_protocol(
         Some("query") => ApiKeyLocation::Query,
         _ => ApiKeyLocation::Header,
     };
-    let headers = proto
-        .headers
-        .iter()
-        .map(|(k, v)| RequestKvItem {
-            key: k.clone(),
-            value: v.clone(),
-            enabled: true,
-            description: String::new(),
-        })
-        .collect();
-    let params = proto
-        .query
-        .iter()
-        .map(|(k, v)| RequestKvItem {
-            key: k.clone(),
-            value: v.clone(),
-            enabled: true,
-            description: String::new(),
-        })
-        .collect();
+    let headers = merge_request_kv_items(
+        &proto.headers,
+        existing.map(|r| r.headers.as_slice()).unwrap_or(&[]),
+    );
+    let params = merge_request_kv_items(
+        &proto.query,
+        existing.map(|r| r.params.as_slice()).unwrap_or(&[]),
+    );
 
     SavedRequestSpec {
         id: proto.id.clone(),
@@ -2732,6 +2965,41 @@ fn desktop_saved_request_from_protocol(
         settings: existing.map(|r| r.settings.clone()).unwrap_or_default(),
         description: proto.description.clone(),
     }
+}
+
+fn merge_request_kv_items(
+    proto_map: &BTreeMap<String, String>,
+    existing: &[RequestKvItem],
+) -> Vec<RequestKvItem> {
+    let mut existing_enabled: HashMap<&str, VecDeque<&RequestKvItem>> = HashMap::new();
+    let mut disabled = Vec::new();
+    for item in existing {
+        if item.enabled {
+            existing_enabled
+                .entry(item.key.as_str())
+                .or_default()
+                .push_back(item);
+        } else {
+            disabled.push(item.clone());
+        }
+    }
+
+    let mut out = Vec::with_capacity(proto_map.len() + disabled.len());
+    for (k, v) in proto_map {
+        let description = existing_enabled
+            .get_mut(k.as_str())
+            .and_then(VecDeque::pop_front)
+            .map(|prev| prev.description.clone())
+            .unwrap_or_default();
+        out.push(RequestKvItem {
+            key: k.clone(),
+            value: v.clone(),
+            enabled: true,
+            description,
+        });
+    }
+    out.extend(disabled);
+    out
 }
 
 fn default_auth_http_client() -> reqwest::Client {
@@ -2889,6 +3157,27 @@ mod tests {
             normalize_server_url("https://team.example.com/sub/").expect("ok"),
             "https://team.example.com/sub"
         );
+        // Loopback & RFC1918 / .local allow plaintext http://.
+        for ok_http in [
+            "http://127.0.0.1:8080/",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://10.0.0.5:8080",
+            "http://172.16.1.2:8080",
+            "http://192.168.1.10:8080",
+            "http://devbox.local:8080",
+        ] {
+            assert!(
+                normalize_server_url(ok_http).is_ok(),
+                "expected local/LAN http URL allowed: {ok_http}"
+            );
+        }
+        // Public hosts (and 172.32.x outside RFC1918) require https:// unless opted in.
+        for blocked_http in ["http://team.example.com", "http://172.32.0.1:8080"] {
+            let err = normalize_server_url(blocked_http).expect_err("public http must fail");
+            assert_eq!(err.code, "desktop.insecure_http_forbidden");
+            assert!(normalize_server_url_with_policy(blocked_http, true).is_ok());
+        }
         assert!(normalize_server_url("ftp://team.example.com").is_err());
         assert!(normalize_server_url("https://user:pass@team.example.com").is_err());
         assert!(normalize_server_url("https://team.example.com?token=abc").is_err());
@@ -2959,6 +3248,7 @@ mod tests {
                     profile_name: Some("Team Alpha".to_string()),
                     token_name: Some("My MacBook".to_string()),
                     expires_in_days: Some(30),
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3082,6 +3372,66 @@ mod tests {
             .await
             .expect("bad state");
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Duplicate `state` / `code` params rejected with 400 without closing session.
+        let dup_state = http
+            .get(format!(
+                "{}?code=ok&state={real_state}&state=evil",
+                started.redirect_uri
+            ))
+            .send()
+            .await
+            .expect("dup state");
+        assert_eq!(dup_state.status(), StatusCode::BAD_REQUEST);
+        let dup_code = http
+            .get(format!(
+                "{}?code=ok&code=evil&state={real_state}",
+                started.redirect_uri
+            ))
+            .send()
+            .await
+            .expect("dup code");
+        assert_eq!(dup_code.status(), StatusCode::BAD_REQUEST);
+
+        // Oversized `code` rejected with 400 without closing session.
+        let long_code = "a".repeat(300);
+        let too_long_code = http
+            .get(format!(
+                "{}?code={long_code}&state={real_state}",
+                started.redirect_uri
+            ))
+            .send()
+            .await
+            .expect("oversized code");
+        assert_eq!(too_long_code.status(), StatusCode::BAD_REQUEST);
+
+        // Oversized headers return 431 without closing session.
+        let port = Url::parse(&started.redirect_uri)
+            .expect("url")
+            .port()
+            .expect("port");
+        {
+            let mut raw_sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect oversized");
+            let giant_hdr = format!(
+                "GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {}\r\n\r\n",
+                "x".repeat(MAX_CALLBACK_HEAD_BYTES + 128)
+            );
+            let _ = raw_sock.write_all(giant_hdr.as_bytes()).await;
+            let mut resp_buf = [0u8; 256];
+            let n = raw_sock.read(&mut resp_buf).await.unwrap_or(0);
+            let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+            assert!(
+                resp_head.starts_with("HTTP/1.1 431"),
+                "expected 431 for oversized headers, got {resp_head:?}"
+            );
+        }
+
+        // A stalled slow client socket must NOT block the real callback.
+        let stalled_sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect stalled");
         assert!(matches!(
             mgr.pkce_status(&started.session_id),
             Some(PkceSessionStatus::Pending { .. })
@@ -3096,6 +3446,7 @@ mod tests {
             .await
             .expect("good state");
         assert_eq!(ok_resp.status(), StatusCode::OK);
+        drop(stalled_sock);
 
         let completed = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -3230,6 +3581,7 @@ mod tests {
                     profile_name: None,
                     token_name: None,
                     expires_in_days: None,
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3249,6 +3601,7 @@ mod tests {
                     profile_name: Some("Prod Server".to_string()),
                     token_name: Some("Desktop".to_string()),
                     expires_in_days: Some(30),
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3312,6 +3665,7 @@ mod tests {
                     token: smu_tok.to_string(),
                     profile_name: Some("Token User".to_string()),
                     project_code: None,
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3329,6 +3683,7 @@ mod tests {
                     token: smp_tok.to_string(),
                     profile_name: Some("Orders Bot".to_string()),
                     project_code: Some("orders".to_string()),
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3411,6 +3766,21 @@ mod tests {
                     );
                 }
                 if method == Method::POST && uri.contains("/sync/push") {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    if let Some(strategy) = v.get("conflict_strategy").and_then(Value::as_str) {
+                        if !matches!(strategy, "fail" | "local" | "force_local") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                json!({
+                                    "error": {
+                                        "code": "server.validation_failed",
+                                        "message_zh": "conflict_strategy 仅支持 fail、local 或 force_local",
+                                        "message_en": "`conflict_strategy` must be one of fail, local, or force_local"
+                                    }
+                                }),
+                            );
+                        }
+                    }
                     hits.fetch_add(1, Ordering::SeqCst);
                     return (
                         StatusCode::OK,
@@ -3432,6 +3802,7 @@ mod tests {
                     token: "smu_server_a_token".to_string(),
                     profile_name: Some("Server Alpha".to_string()),
                     project_code: None,
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3455,6 +3826,7 @@ mod tests {
                     token: "smu_server_b_token".to_string(),
                     profile_name: Some("Server Beta".to_string()),
                     project_code: None,
+                    allow_insecure_http: false,
                 },
             )
             .await
@@ -3669,6 +4041,7 @@ mod tests {
                 token: "smu_personal_tok_1".to_string(),
                 profile_name: Some("Personal Server".to_string()),
                 project_code: None,
+                allow_insecure_http: false,
             },
         )
         .await
@@ -3730,6 +4103,36 @@ mod tests {
         let clean_req = workspace_store::SavedRequestSpec {
             id: "req-upload".to_string(),
             name: "Upload File".to_string(),
+            body_mode: RequestBodyMode::Xml,
+            body_text: "<root/>".to_string(),
+            headers: vec![
+                RequestKvItem {
+                    key: "X-Custom".to_string(),
+                    value: "v1".to_string(),
+                    enabled: true,
+                    description: "Custom header note".to_string(),
+                },
+                RequestKvItem {
+                    key: "X-Debug-Disabled".to_string(),
+                    value: "off".to_string(),
+                    enabled: false,
+                    description: "Keep disabled".to_string(),
+                },
+            ],
+            params: vec![
+                RequestKvItem {
+                    key: "page".to_string(),
+                    value: "1".to_string(),
+                    enabled: true,
+                    description: "Page number".to_string(),
+                },
+                RequestKvItem {
+                    key: "dry_run".to_string(),
+                    value: "true".to_string(),
+                    enabled: false,
+                    description: "Disabled flag".to_string(),
+                },
+            ],
             auth: RequestAuthSpec {
                 kind: RequestAuthKind::Bearer,
                 token: "${env.API_TOKEN}".to_string(),
@@ -3809,10 +4212,37 @@ mod tests {
         let local_after = crate::personal_domain::list_personal_requests(&storage_root)
             .expect("list after sync");
         assert_eq!(local_after.requests.len(), 1);
-        assert_eq!(
-            local_after.requests[0].binary_file_path,
-            "/Users/alice/private/cert.bin"
-        );
+        let merged_req = &local_after.requests[0];
+        assert_eq!(merged_req.binary_file_path, "/Users/alice/private/cert.bin");
+        assert_eq!(merged_req.body_mode, RequestBodyMode::Xml);
+        let hdr_enabled = merged_req
+            .headers
+            .iter()
+            .find(|h| h.key == "X-Custom")
+            .expect("enabled header preserved");
+        assert!(hdr_enabled.enabled);
+        assert_eq!(hdr_enabled.description, "Custom header note");
+        let hdr_disabled = merged_req
+            .headers
+            .iter()
+            .find(|h| h.key == "X-Debug-Disabled")
+            .expect("disabled header preserved");
+        assert!(!hdr_disabled.enabled);
+        assert_eq!(hdr_disabled.description, "Keep disabled");
+        let prm_enabled = merged_req
+            .params
+            .iter()
+            .find(|p| p.key == "page")
+            .expect("enabled param preserved");
+        assert!(prm_enabled.enabled);
+        assert_eq!(prm_enabled.description, "Page number");
+        let prm_disabled = merged_req
+            .params
+            .iter()
+            .find(|p| p.key == "dry_run")
+            .expect("disabled param preserved");
+        assert!(!prm_disabled.enabled);
+        assert_eq!(prm_disabled.description, "Disabled flag");
 
         let capture_count_after: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM capture_entries")
