@@ -281,7 +281,7 @@ function handleSwitchToConflictRoute(): void {
 
 function handleOpenCreateWorkspace(): void {
   emit('close')
-  workbench.setCreateWorkspaceModalOpen(true)
+  workbench.setCreateProjectModalOpen(true)
 }
 
 const canSubmit = computed<boolean>(() => {

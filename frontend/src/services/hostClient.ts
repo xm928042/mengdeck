@@ -3,6 +3,7 @@ import {
   PROJECT_FORMAT,
   type ApiSpec,
   type AssetManifestEntry,
+  type EnvironmentSpec,
   type ExampleStub,
   type ImportFormat,
   type ImportReport,
@@ -51,6 +52,9 @@ import {
   type ActiveLoadRunSummary,
   type BankOperationExecuteRequest,
   type BankOperationResult,
+  type BankVariableSetSpec,
+  type CloudProjectItem,
+  type CloudProjectListResponse,
   type CsvAssetPreview,
   type DataSourceHealthReport,
   type DebugGraphQlRequest,
@@ -81,7 +85,17 @@ import {
   type LoadStartRequest,
   type LoadStreamEvent,
   type MetricDelta,
+  type MockProjectCreateParams,
+  type MockProjectSummary,
   type MockServerStatus,
+  type PasswordLoginRequest,
+  type PersonalRequestsSnapshot,
+  type PersonalSyncPlanResponse,
+  type PersonalSyncPushOutcome,
+  type PersonalSyncPushRequest,
+  type PkceSessionStatus,
+  type PkceStartRequest,
+  type PkceStartResult,
   type PlatformInfo,
   type PlatformOs,
   type ProtoInspectResult,
@@ -94,8 +108,10 @@ import {
   type SchemaDiffRequest,
   type SchemaDiffResult,
   type SearchIndexEntry,
+  type ServerProfileSummary,
   type SseReceivedEvent,
   type SseStreamResult,
+  type StorageStatus,
   type SyncPushOutcome,
   type SyncResolutionRequest,
   type TemplateFunctionMeta,
@@ -103,7 +119,9 @@ import {
   type TemplatePreviewResult,
   type TemplatizeRequest,
   type TemplatizeResult,
+  type TokenLoginRequest,
   type TrayServiceSummary,
+  type UnifiedGatewayStatus,
   type UnlistenFn,
   type WorkspaceFolderInspection,
   type WorkspaceRecord,
@@ -116,7 +134,7 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (117 canonical commands in Rust)
+// Canonical IPC Command Registry (153 canonical commands in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
@@ -248,6 +266,42 @@ export const HOST_IPC_COMMANDS = {
   captureSaveRewriteRule: 'capture_save_rewrite_rule',
   captureDeleteRewriteRule: 'capture_delete_rewrite_rule',
   captureGetLanInfo: 'capture_get_lan_info',
+  // Storage Root, Unified Multi-Project Gateway & Personal Domain (21)
+  storageGetStatus: 'storage_get_status',
+  storageChangeRoot: 'storage_change_root',
+  gatewayStart: 'gateway_start',
+  gatewayStop: 'gateway_stop',
+  gatewayStatus: 'gateway_status',
+  gatewaySetPort: 'gateway_set_port',
+  mockProjectList: 'mock_project_list',
+  mockProjectCreate: 'mock_project_create',
+  mockProjectToggleGateway: 'mock_project_toggle_gateway',
+  mockProjectSetStandalone: 'mock_project_set_standalone',
+  mockProjectImportLegacy: 'mock_project_import_legacy',
+  personalEnvList: 'personal_env_list',
+  personalEnvSave: 'personal_env_save',
+  personalEnvDelete: 'personal_env_delete',
+  personalBankSetList: 'personal_bank_set_list',
+  personalBankSetSave: 'personal_bank_set_save',
+  personalBankSetDelete: 'personal_bank_set_delete',
+  personalBankOpRun: 'personal_bank_op_run',
+  personalRequestList: 'personal_request_list',
+  personalRequestSave: 'personal_request_save',
+  personalRequestDelete: 'personal_request_delete',
+  // Team Server Profiles, PKCE Auth, Cloud Projects & Personal Sync (13)
+  serverProfileList: 'server_profile_list',
+  serverProfileActivate: 'server_profile_activate',
+  serverProfileLogout: 'server_profile_logout',
+  serverAuthStartPkce: 'server_auth_start_pkce',
+  serverAuthCancelPkce: 'server_auth_cancel_pkce',
+  serverAuthPkceStatus: 'server_auth_pkce_status',
+  serverAuthLoginPassword: 'server_auth_login_password',
+  serverAuthLoginToken: 'server_auth_login_token',
+  cloudProjectList: 'cloud_project_list',
+  cloudProjectPull: 'cloud_project_pull',
+  localProjectPublish: 'local_project_publish',
+  personalSyncPullPlan: 'personal_sync_pull_plan',
+  personalSyncCommitPush: 'personal_sync_commit_push',
 } as const
 
 export interface HostChannelHandle<T> {
@@ -1274,6 +1328,90 @@ export function createBrowserDemoTransport(): HostTransport {
   const listeners = new Map<string, Set<(payload: unknown) => void>>()
   const demoWsSessions = new Map<string, { onEvent: unknown }>()
   let demoDebugHistory: DebugHistoryRecord[] = []
+  let demoStorageStatus: StorageStatus = {
+    root: '/demo/MengDeck',
+    initialized: true,
+    used_fallback: false,
+    notice: null,
+  }
+  const demoGateway: {
+    running: boolean
+    port: number
+    bound_port: number | null
+    project_errors: Record<string, DesktopHostError>
+  } = {
+    running: false,
+    port: 9000,
+    bound_port: null,
+    project_errors: {},
+  }
+  const demoMockProjects = new Map<string, MockProjectSummary>()
+  const demoPersonalEnvs = new Map<string, EnvironmentSpec>([
+    [
+      'local-default',
+      {
+        slug: 'local-default',
+        name: 'Local Default',
+        scope: 'local',
+        is_default: true,
+        variables: [
+          {
+            key: 'BASE_URL',
+            default_value: 'http://127.0.0.1:9000',
+            is_secret: false,
+            description: 'Unified Mock gateway URL',
+          },
+        ],
+      },
+    ],
+  ])
+  const demoPersonalBankSets = new Map<string, BankVariableSetSpec>([
+    [
+      'global',
+      {
+        slug: 'global',
+        name: 'Global Variables',
+        description: 'Built-in personal variable set',
+        is_builtin: true,
+        variables: [],
+        operations: [],
+      },
+    ],
+  ])
+  const demoPersonalRequests = new Map<string, SavedRequestSpec>()
+  const demoPersonalDirectories: string[] = []
+  const demoServerProfiles = new Map<string, ServerProfileSummary>()
+  const demoPkceSessions = new Map<string, PkceSessionStatus>()
+  const demoCloudProjects: CloudProjectItem[] = []
+  const demoGatewayStatus = (): UnifiedGatewayStatus => {
+    const mounted: string[] = []
+    for (const item of demoMockProjects.values()) {
+      if (demoGateway.running && item.record.enabled) {
+        mounted.push(item.record.project_code)
+      }
+    }
+    mounted.sort()
+    return {
+      running: demoGateway.running,
+      port: demoGateway.port,
+      bound_port: demoGateway.running ? demoGateway.bound_port : null,
+      mounted_projects: mounted,
+      project_errors: cloneDeep(demoGateway.project_errors),
+    }
+  }
+  const refreshDemoMockSummary = (entry: MockProjectSummary): MockProjectSummary => {
+    const mounted = demoGateway.running && entry.record.enabled
+    const next: MockProjectSummary = {
+      record: cloneDeep(entry.record),
+      mounted_on_gateway: mounted,
+      gateway_port: mounted ? demoGateway.bound_port : null,
+      standalone_bound_port:
+        entry.record.enabled && entry.record.standalone_port ? entry.record.standalone_port : null,
+      last_error: demoGateway.project_errors[entry.record.id] ?? null,
+    }
+    demoMockProjects.set(entry.record.id, next)
+    return cloneDeep(next)
+  }
   const emitDemo = (eventName: string, payload: unknown): void => {
     const set = listeners.get(eventName)
     if (!set) return
@@ -3870,6 +4008,469 @@ export function createBrowserDemoTransport(): HostTransport {
         }
       }
 
+      case HOST_IPC_COMMANDS.storageGetStatus: {
+        if (demoMockProjects.size === 0) {
+          const seeded: MockProjectSummary = {
+            record: {
+              id: demoRecord.id,
+              project_code: demoRecord.project_code,
+              name: demoRecord.name,
+              relative_path: `projects/${demoRecord.project_code}`,
+              enabled: true,
+              standalone_port: null,
+              standalone_keep_prefix: true,
+              remote_server_url: null,
+              remote_project_id: null,
+              last_sync_hashes_json: '{}',
+              updated_at: demoUpdatedAt,
+            },
+            mounted_on_gateway: demoGateway.running,
+            gateway_port: demoGateway.running ? demoGateway.bound_port : null,
+            standalone_bound_port: null,
+            last_error: null,
+          }
+          demoMockProjects.set(seeded.record.id, seeded)
+        }
+        return cloneDeep(demoStorageStatus)
+      }
+      case HOST_IPC_COMMANDS.storageChangeRoot: {
+        const targetPath = String(args.targetPath ?? '').trim()
+        if (!targetPath) {
+          throw hostError('desktop.invalid_input', '目标存储目录不能为空', 'Target storage root must not be empty')
+        }
+        demoStorageStatus = {
+          root: targetPath,
+          initialized: true,
+          used_fallback: false,
+          notice: null,
+        }
+        return cloneDeep(demoStorageStatus)
+      }
+      case HOST_IPC_COMMANDS.gatewayStart: {
+        const portOverride = args.portOverride
+        const nextPort =
+          typeof portOverride === 'number' && portOverride > 0 && portOverride <= 65535
+            ? Math.round(portOverride)
+            : demoGateway.port
+        demoGateway.running = true
+        demoGateway.bound_port = nextPort
+        if (typeof portOverride === 'number' && portOverride > 0) {
+          demoGateway.port = nextPort
+        }
+        return demoGatewayStatus()
+      }
+      case HOST_IPC_COMMANDS.gatewayStop: {
+        demoGateway.running = false
+        demoGateway.bound_port = null
+        return demoGatewayStatus()
+      }
+      case HOST_IPC_COMMANDS.gatewayStatus: {
+        return demoGatewayStatus()
+      }
+      case HOST_IPC_COMMANDS.gatewaySetPort: {
+        const port = Number(args.port)
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+          throw hostError('desktop.invalid_input', '统一网关端口必须在 1–65535 之间', 'Unified gateway port must be between 1 and 65535')
+        }
+        demoGateway.port = port
+        if (demoGateway.running) {
+          demoGateway.bound_port = port
+        }
+        return demoGatewayStatus()
+      }
+      case HOST_IPC_COMMANDS.mockProjectList: {
+        return Array.from(demoMockProjects.values())
+          .map((item) => refreshDemoMockSummary(item))
+          .sort((a, b) => a.record.project_code.localeCompare(b.record.project_code))
+      }
+      case HOST_IPC_COMMANDS.mockProjectCreate: {
+        const code = String(args.code ?? '').trim()
+        const name = String(args.name ?? '').trim() || code
+        if (!code || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(code)) {
+          throw hostError('desktop.invalid_input', '项目编码仅支持字母、数字、下划线和连字符', 'Project code must contain only ASCII letters, digits, underscores, or hyphens')
+        }
+        const standalonePort =
+          typeof args.standalonePort === 'number' && Number.isInteger(args.standalonePort)
+            ? args.standalonePort
+            : null
+        if (standalonePort !== null && (standalonePort <= 0 || standalonePort > 65535)) {
+          throw hostError('desktop.invalid_input', '独立端口必须在 1–65535 之间', 'Standalone port must be between 1 and 65535')
+        }
+        const keepPrefix =
+          typeof args.standaloneKeepPrefix === 'boolean' ? args.standaloneKeepPrefix : true
+        const id = `mock-proj-${wsSeq++}`
+        const relativePath = `projects/${code}`
+        const project = buildDemoProject()
+        project.project.code = code
+        project.project.name = name
+        project.project.base_path = typeof args.basePath === 'string' ? args.basePath.trim() : ''
+        project.apis = []
+        const now = nowUtcIso()
+        const rec: WorkspaceRecord = {
+          id,
+          root_path: `${demoStorageStatus.root}/${relativePath}`,
+          project_code: code,
+          name,
+          local_port_override: null,
+          active_env_slug: project.environments[0]?.slug ?? null,
+          last_sync_hashes_json: '{}',
+          remote_server_url: null,
+          remote_project_id: null,
+          updated_at: now,
+        }
+        workspaces.set(id, {
+          snapshot: {
+            record: rec,
+            project,
+            parse_errors: [],
+            proto_sources: {},
+            layout: 'split_directory',
+            mock_status: null,
+            requests: [],
+            request_directories: [],
+          },
+          isOpen: true,
+          logs: [],
+          versions: [],
+          reports: [],
+          csvAssets: new Map(),
+        })
+        const summary: MockProjectSummary = {
+          record: {
+            id,
+            project_code: code,
+            name,
+            relative_path: relativePath,
+            enabled: true,
+            standalone_port: standalonePort,
+            standalone_keep_prefix: keepPrefix,
+            remote_server_url: null,
+            remote_project_id: null,
+            last_sync_hashes_json: '{}',
+            updated_at: now,
+          },
+          mounted_on_gateway: demoGateway.running,
+          gateway_port: demoGateway.running ? demoGateway.bound_port : null,
+          standalone_bound_port: standalonePort,
+          last_error: null,
+        }
+        demoMockProjects.set(id, summary)
+        return refreshDemoMockSummary(summary)
+      }
+      case HOST_IPC_COMMANDS.mockProjectToggleGateway: {
+        const id = String(args.id ?? '').trim()
+        const enabled = Boolean(args.enabled)
+        const existing = demoMockProjects.get(id)
+        if (!existing) {
+          throw hostError('desktop.not_found', `未找到 Mock 项目：\`${id}\``, `Mock project not found: \`${id}\``)
+        }
+        existing.record.enabled = enabled
+        existing.record.updated_at = nowUtcIso()
+        return refreshDemoMockSummary(existing)
+      }
+      case HOST_IPC_COMMANDS.mockProjectSetStandalone: {
+        const id = String(args.id ?? '').trim()
+        const port =
+          args.port === null || args.port === undefined ? null : Number(args.port)
+        const keepPrefix = Boolean(args.keepPrefix)
+        const existing = demoMockProjects.get(id)
+        if (!existing) {
+          throw hostError('desktop.not_found', `未找到 Mock 项目：\`${id}\``, `Mock project not found: \`${id}\``)
+        }
+        if (port !== null && (!Number.isInteger(port) || port <= 0 || port > 65535)) {
+          throw hostError('desktop.invalid_input', '独立端口必须在 1–65535 之间', 'Standalone port must be between 1 and 65535')
+        }
+        existing.record.standalone_port = port
+        existing.record.standalone_keep_prefix = keepPrefix
+        existing.record.updated_at = nowUtcIso()
+        return refreshDemoMockSummary(existing)
+      }
+      case HOST_IPC_COMMANDS.mockProjectImportLegacy: {
+        const sourceDir = String(args.sourceDir ?? '').trim()
+        if (!sourceDir) {
+          throw hostError('desktop.invalid_input', '源项目目录不能为空', 'Source directory must not be empty')
+        }
+        const rawCode = sourceDir.split(/[\\/]/).filter(Boolean).pop() ?? `imported-${wsSeq}`
+        const code = rawCode.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+/, '') || `imported-${wsSeq}`
+        const id = `mock-proj-${wsSeq++}`
+        const summary: MockProjectSummary = {
+          record: {
+            id,
+            project_code: code,
+            name: rawCode,
+            relative_path: `projects/${code}`,
+            enabled: true,
+            standalone_port: null,
+            standalone_keep_prefix: true,
+            remote_server_url: null,
+            remote_project_id: null,
+            last_sync_hashes_json: '{}',
+            updated_at: nowUtcIso(),
+          },
+          mounted_on_gateway: demoGateway.running,
+          gateway_port: demoGateway.running ? demoGateway.bound_port : null,
+          standalone_bound_port: null,
+          last_error: null,
+        }
+        demoMockProjects.set(id, summary)
+        return refreshDemoMockSummary(summary)
+      }
+      case HOST_IPC_COMMANDS.personalEnvList: {
+        return Array.from(demoPersonalEnvs.values()).map((env) => cloneDeep(env))
+      }
+      case HOST_IPC_COMMANDS.personalEnvSave: {
+        const env = cloneDeep(args.env as EnvironmentSpec)
+        if (!env?.slug?.trim()) {
+          throw hostError('desktop.invalid_input', '环境 slug 不能为空', 'Environment slug must not be empty')
+        }
+        demoPersonalEnvs.set(env.slug, env)
+        return cloneDeep(env)
+      }
+      case HOST_IPC_COMMANDS.personalEnvDelete: {
+        const slug = String(args.slug ?? '').trim()
+        return demoPersonalEnvs.delete(slug)
+      }
+      case HOST_IPC_COMMANDS.personalBankSetList: {
+        return Array.from(demoPersonalBankSets.values()).map((set) => cloneDeep(set))
+      }
+      case HOST_IPC_COMMANDS.personalBankSetSave: {
+        const set = cloneDeep(args.set as BankVariableSetSpec)
+        if (!set?.slug?.trim()) {
+          throw hostError('desktop.invalid_input', '变量集 slug 不能为空', 'Variable set slug must not be empty')
+        }
+        demoPersonalBankSets.set(set.slug, set)
+        return cloneDeep(set)
+      }
+      case HOST_IPC_COMMANDS.personalBankSetDelete: {
+        const slug = String(args.slug ?? '').trim()
+        if (slug === 'global') {
+          throw hostError('desktop.invalid_input', '内置 global 变量集不可删除', 'Built-in global variable set cannot be deleted')
+        }
+        return demoPersonalBankSets.delete(slug)
+      }
+      case HOST_IPC_COMMANDS.personalBankOpRun: {
+        return {
+          operation_key: String(args.operationKey ?? ''),
+          datasource_key: 'demo',
+          op_type: 'db_query',
+          sql: null,
+          redis: null,
+          result_json: {},
+          captured_vars: {},
+          duration_ms: 1,
+        } satisfies BankOperationResult
+      }
+      case HOST_IPC_COMMANDS.personalRequestList: {
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((req) => cloneDeep(req)),
+          directories: [...demoPersonalDirectories],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestSave: {
+        const req = cloneDeep(args.request as SavedRequestSpec)
+        if (!req?.id?.trim()) {
+          throw hostError('desktop.invalid_input', '请求 ID 不能为空', 'Request ID must not be empty')
+        }
+        demoPersonalRequests.set(req.id, req)
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestDelete: {
+        const id = String(args.id ?? '').trim()
+        return demoPersonalRequests.delete(id)
+      }
+      case HOST_IPC_COMMANDS.serverProfileList: {
+        return Array.from(demoServerProfiles.values()).map((p) => cloneDeep(p))
+      }
+      case HOST_IPC_COMMANDS.serverProfileActivate: {
+        const profileId = String(args.profileId ?? '').trim()
+        const target = demoServerProfiles.get(profileId)
+        if (!target) {
+          throw hostError('desktop.not_found', `未找到服务端账号配置：\`${profileId}\``, `Server profile not found: \`${profileId}\``)
+        }
+        for (const item of demoServerProfiles.values()) {
+          item.is_active = item.id === profileId
+        }
+        return cloneDeep(target)
+      }
+      case HOST_IPC_COMMANDS.serverProfileLogout: {
+        const profileId = String(args.profileId ?? '').trim()
+        return demoServerProfiles.delete(profileId)
+      }
+      case HOST_IPC_COMMANDS.serverAuthStartPkce: {
+        const req = args.request as PkceStartRequest
+        const sessionId = `pkce-${wsSeq++}`
+        const result: PkceStartResult = {
+          session_id: sessionId,
+          authorize_url: `${String(req.server_url ?? '').replace(/\/+$/, '')}/authorize?session=${sessionId}`,
+          redirect_uri: 'http://127.0.0.1:0/callback',
+          expires_at: nowUtcIso(),
+        }
+        demoPkceSessions.set(sessionId, { status: 'pending', ...result })
+        return result
+      }
+      case HOST_IPC_COMMANDS.serverAuthCancelPkce: {
+        const sessionId = String(args.sessionId ?? '').trim()
+        if (!demoPkceSessions.has(sessionId)) return false
+        demoPkceSessions.set(sessionId, { status: 'cancelled', session_id: sessionId })
+        return true
+      }
+      case HOST_IPC_COMMANDS.serverAuthPkceStatus: {
+        const sessionId = String(args.sessionId ?? '').trim()
+        return cloneDeep(demoPkceSessions.get(sessionId) ?? null)
+      }
+      case HOST_IPC_COMMANDS.serverAuthLoginPassword: {
+        const req = args.request as PasswordLoginRequest
+        const id = `srv-${wsSeq++}`
+        for (const item of demoServerProfiles.values()) item.is_active = false
+        const profile: ServerProfileSummary = {
+          id,
+          name: req.profile_name?.trim() || req.username,
+          server_url: req.server_url.trim().replace(/\/+$/, ''),
+          profile_slug: req.username.trim().toLowerCase(),
+          user_id: id,
+          username: req.username.trim(),
+          display_name: req.username.trim(),
+          avatar_url: null,
+          auth_kind: 'password',
+          token_secret_ref: `server-profile/${id}`,
+          has_token: true,
+          is_active: true,
+          last_verified_at: nowUtcIso(),
+          updated_at: nowUtcIso(),
+        }
+        demoServerProfiles.set(id, profile)
+        return cloneDeep(profile)
+      }
+      case HOST_IPC_COMMANDS.serverAuthLoginToken: {
+        const req = args.request as TokenLoginRequest
+        const id = `srv-${wsSeq++}`
+        for (const item of demoServerProfiles.values()) item.is_active = false
+        const profile: ServerProfileSummary = {
+          id,
+          name: req.profile_name?.trim() || 'Token Profile',
+          server_url: req.server_url.trim().replace(/\/+$/, ''),
+          profile_slug: `token-${wsSeq}`,
+          user_id: null,
+          username: null,
+          display_name: req.profile_name?.trim() || 'Token Profile',
+          avatar_url: null,
+          auth_kind: 'token',
+          token_secret_ref: `server-profile/${id}`,
+          has_token: true,
+          is_active: true,
+          last_verified_at: nowUtcIso(),
+          updated_at: nowUtcIso(),
+        }
+        demoServerProfiles.set(id, profile)
+        return cloneDeep(profile)
+      }
+      case HOST_IPC_COMMANDS.cloudProjectList: {
+        return {
+          items: cloneDeep(demoCloudProjects),
+          total: demoCloudProjects.length,
+          page: 1,
+          page_size: 50,
+        } satisfies CloudProjectListResponse
+      }
+      case HOST_IPC_COMMANDS.cloudProjectPull: {
+        const code = String(args.projectCode ?? '').trim()
+        const active = Array.from(demoServerProfiles.values()).find((p) => p.is_active)
+        if (!active) {
+          throw hostError('desktop.unauthorized', '请先登录服务端账号', 'Please sign in to a server account first')
+        }
+        const remote = demoCloudProjects.find((p) => p.code === code)
+        if (!remote) {
+          throw hostError('desktop.not_found', `未找到云端项目：\`${code}\``, `Cloud project not found: \`${code}\``)
+        }
+        const id = `mock-proj-${wsSeq++}`
+        const summary: MockProjectSummary = {
+          record: {
+            id,
+            project_code: remote.code,
+            name: remote.name,
+            relative_path: `projects/${remote.code}`,
+            enabled: true,
+            standalone_port: null,
+            standalone_keep_prefix: true,
+            remote_server_url: active.server_url,
+            remote_project_id: remote.id,
+            last_sync_hashes_json: '{}',
+            updated_at: nowUtcIso(),
+          },
+          mounted_on_gateway: demoGateway.running,
+          gateway_port: demoGateway.running ? demoGateway.bound_port : null,
+          standalone_bound_port: null,
+          last_error: null,
+        }
+        demoMockProjects.set(id, summary)
+        return refreshDemoMockSummary(summary)
+      }
+      case HOST_IPC_COMMANDS.localProjectPublish: {
+        const projectId = String(args.projectId ?? '').trim()
+        const active = Array.from(demoServerProfiles.values()).find((p) => p.is_active)
+        if (!active) {
+          throw hostError('desktop.unauthorized', '请先登录服务端账号', 'Please sign in to a server account first')
+        }
+        const existing = demoMockProjects.get(projectId)
+        if (!existing) {
+          throw hostError('desktop.not_found', `未找到 Mock 项目：\`${projectId}\``, `Mock project not found: \`${projectId}\``)
+        }
+        existing.record.remote_server_url = active.server_url
+        existing.record.remote_project_id = existing.record.remote_project_id ?? `cloud-${existing.record.project_code}`
+        existing.record.updated_at = nowUtcIso()
+        return refreshDemoMockSummary(existing)
+      }
+      case HOST_IPC_COMMANDS.personalSyncPullPlan: {
+        const active = Array.from(demoServerProfiles.values()).find((p) => p.is_active)
+        if (!active) {
+          throw hostError('desktop.unauthorized', '请先登录服务端账号', 'Please sign in to a server account first')
+        }
+        const localSpace = {
+          requests: Array.from(demoPersonalRequests.values()).map((r) => cloneDeep(r)),
+          environments: Array.from(demoPersonalEnvs.values()).map((e) => cloneDeep(e)),
+          bank: { datasources: [], variables: [], operations: [] },
+          updated_at: nowUtcIso(),
+        }
+        return {
+          profile_id: active.id,
+          server_url: active.server_url,
+          plan: {
+            items: [],
+            push_count: 0,
+            pull_count: 0,
+            conflict_count: 0,
+            converged_count: 0,
+            unchanged_count: 0,
+            skipped_local_envs: [],
+          },
+          local_space: localSpace,
+          remote_space: cloneDeep(localSpace),
+          base_hashes: {},
+          remote_base_hashes: {},
+          remote_revision: 'demo-rev-0',
+        } satisfies PersonalSyncPlanResponse
+      }
+      case HOST_IPC_COMMANDS.personalSyncCommitPush: {
+        const active = Array.from(demoServerProfiles.values()).find((p) => p.is_active)
+        if (!active) {
+          throw hostError('desktop.unauthorized', '请先登录服务端账号', 'Please sign in to a server account first')
+        }
+        return {
+          synced: true,
+          conflict: false,
+          conflict_count: 0,
+          pull_count: 0,
+          plan: null,
+          space: null,
+          base_hashes: {},
+          revision: 'demo-rev-1',
+          error: null,
+        } satisfies PersonalSyncPushOutcome
+      }
+
       default:
         throw hostError(
           'desktop.not_found',
@@ -4783,6 +5384,203 @@ export class HostClient {
       return () => {}
     }
     return transport.listen<InterceptPendingEvent>(EVENT_CAPTURE_INTERCEPT_PENDING, handler)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Storage Root, Unified Multi-Project Gateway & Personal Domain (21 commands)
+  // ---------------------------------------------------------------------------
+
+  storageGetStatus(): Promise<StorageStatus> {
+    return this.invoke<StorageStatus>(HOST_IPC_COMMANDS.storageGetStatus)
+  }
+
+  storageChangeRoot(targetPath: string, migrate: boolean): Promise<StorageStatus> {
+    return this.invoke<StorageStatus>(HOST_IPC_COMMANDS.storageChangeRoot, {
+      targetPath,
+      migrate,
+    })
+  }
+
+  gatewayStart(portOverride?: number | null): Promise<UnifiedGatewayStatus> {
+    return this.invoke<UnifiedGatewayStatus>(HOST_IPC_COMMANDS.gatewayStart, {
+      portOverride: portOverride ?? null,
+    })
+  }
+
+  gatewayStop(): Promise<UnifiedGatewayStatus> {
+    return this.invoke<UnifiedGatewayStatus>(HOST_IPC_COMMANDS.gatewayStop)
+  }
+
+  gatewayStatus(): Promise<UnifiedGatewayStatus> {
+    return this.invoke<UnifiedGatewayStatus>(HOST_IPC_COMMANDS.gatewayStatus)
+  }
+
+  gatewaySetPort(port: number): Promise<UnifiedGatewayStatus> {
+    return this.invoke<UnifiedGatewayStatus>(HOST_IPC_COMMANDS.gatewaySetPort, { port })
+  }
+
+  mockProjectList(): Promise<MockProjectSummary[]> {
+    return this.invoke<MockProjectSummary[]>(HOST_IPC_COMMANDS.mockProjectList)
+  }
+
+  mockProjectCreate(params: MockProjectCreateParams): Promise<MockProjectSummary> {
+    return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.mockProjectCreate, {
+      code: params.code,
+      name: params.name,
+      basePath: params.basePath ?? null,
+      defaultPort: params.defaultPort ?? null,
+      standalonePort: params.standalonePort ?? null,
+      standaloneKeepPrefix: params.standaloneKeepPrefix ?? null,
+    })
+  }
+
+  mockProjectToggleGateway(id: string, enabled: boolean): Promise<MockProjectSummary> {
+    return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.mockProjectToggleGateway, {
+      id,
+      enabled,
+    })
+  }
+
+  mockProjectSetStandalone(
+    id: string,
+    port: number | null,
+    keepPrefix: boolean,
+  ): Promise<MockProjectSummary> {
+    return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.mockProjectSetStandalone, {
+      id,
+      port,
+      keepPrefix,
+    })
+  }
+
+  mockProjectImportLegacy(sourceDir: string): Promise<MockProjectSummary> {
+    return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.mockProjectImportLegacy, {
+      sourceDir,
+    })
+  }
+
+  personalEnvList(): Promise<EnvironmentSpec[]> {
+    return this.invoke<EnvironmentSpec[]>(HOST_IPC_COMMANDS.personalEnvList)
+  }
+
+  personalEnvSave(env: EnvironmentSpec): Promise<EnvironmentSpec> {
+    return this.invoke<EnvironmentSpec>(HOST_IPC_COMMANDS.personalEnvSave, { env })
+  }
+
+  personalEnvDelete(slug: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.personalEnvDelete, { slug })
+  }
+
+  personalBankSetList(): Promise<BankVariableSetSpec[]> {
+    return this.invoke<BankVariableSetSpec[]>(HOST_IPC_COMMANDS.personalBankSetList)
+  }
+
+  personalBankSetSave(set: BankVariableSetSpec): Promise<BankVariableSetSpec> {
+    return this.invoke<BankVariableSetSpec>(HOST_IPC_COMMANDS.personalBankSetSave, { set })
+  }
+
+  personalBankSetDelete(slug: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.personalBankSetDelete, { slug })
+  }
+
+  personalBankOpRun(
+    setSlug: string,
+    operationKey: string,
+    envSlug?: string | null,
+    extraVars?: Record<string, JsonValue> | null,
+  ): Promise<BankOperationResult> {
+    return this.invoke<BankOperationResult>(HOST_IPC_COMMANDS.personalBankOpRun, {
+      setSlug,
+      operationKey,
+      envSlug: envSlug ?? null,
+      extraVars: extraVars ?? null,
+    })
+  }
+
+  personalRequestList(): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestList)
+  }
+
+  personalRequestSave(request: SavedRequestSpec): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestSave, {
+      request,
+    })
+  }
+
+  personalRequestDelete(id: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.personalRequestDelete, { id })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Team Server Profiles, PKCE Auth, Cloud Projects & Personal Sync (13 commands)
+  // ---------------------------------------------------------------------------
+
+  serverProfileList(): Promise<ServerProfileSummary[]> {
+    return this.invoke<ServerProfileSummary[]>(HOST_IPC_COMMANDS.serverProfileList)
+  }
+
+  serverProfileActivate(profileId: string): Promise<ServerProfileSummary> {
+    return this.invoke<ServerProfileSummary>(HOST_IPC_COMMANDS.serverProfileActivate, {
+      profileId,
+    })
+  }
+
+  serverProfileLogout(profileId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.serverProfileLogout, { profileId })
+  }
+
+  serverAuthStartPkce(request: PkceStartRequest): Promise<PkceStartResult> {
+    return this.invoke<PkceStartResult>(HOST_IPC_COMMANDS.serverAuthStartPkce, { request })
+  }
+
+  serverAuthCancelPkce(sessionId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.serverAuthCancelPkce, { sessionId })
+  }
+
+  serverAuthPkceStatus(sessionId: string): Promise<PkceSessionStatus | null> {
+    return this.invoke<PkceSessionStatus | null>(HOST_IPC_COMMANDS.serverAuthPkceStatus, {
+      sessionId,
+    })
+  }
+
+  serverAuthLoginPassword(request: PasswordLoginRequest): Promise<ServerProfileSummary> {
+    return this.invoke<ServerProfileSummary>(HOST_IPC_COMMANDS.serverAuthLoginPassword, {
+      request,
+    })
+  }
+
+  serverAuthLoginToken(request: TokenLoginRequest): Promise<ServerProfileSummary> {
+    return this.invoke<ServerProfileSummary>(HOST_IPC_COMMANDS.serverAuthLoginToken, {
+      request,
+    })
+  }
+
+  cloudProjectList(): Promise<CloudProjectListResponse> {
+    return this.invoke<CloudProjectListResponse>(HOST_IPC_COMMANDS.cloudProjectList)
+  }
+
+  cloudProjectPull(projectCode: string): Promise<MockProjectSummary> {
+    return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.cloudProjectPull, {
+      projectCode,
+    })
+  }
+
+  localProjectPublish(projectId: string): Promise<MockProjectSummary> {
+    return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.localProjectPublish, {
+      projectId,
+    })
+  }
+
+  personalSyncPullPlan(): Promise<PersonalSyncPlanResponse> {
+    return this.invoke<PersonalSyncPlanResponse>(HOST_IPC_COMMANDS.personalSyncPullPlan)
+  }
+
+  personalSyncCommitPush(
+    request?: PersonalSyncPushRequest | null,
+  ): Promise<PersonalSyncPushOutcome> {
+    return this.invoke<PersonalSyncPushOutcome>(HOST_IPC_COMMANDS.personalSyncCommitPush, {
+      request: request ?? null,
+    })
   }
 }
 

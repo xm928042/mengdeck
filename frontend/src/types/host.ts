@@ -3,10 +3,14 @@
 
 import type {
   AssertionSpec,
+  BankOperationSpec,
   BankOperationType,
+  BankSpec,
+  BankVariableSpec,
   BilingualError,
   DataSourceType,
   EnvironmentScope,
+  EnvironmentSpec,
   ExampleStub,
   GrpcCallType,
   ImportFormat,
@@ -1344,4 +1348,208 @@ export interface ReplayAdvancedReport {
 export interface InterceptPendingEvent {
   added: PendingIntercept | null
   pending_count: number
+}
+
+// =============================================================================
+// Storage Root, Unified Multi-Project Gateway & Personal Domain
+// (`src-tauri/src/{personal_domain,gateway_manager,runtime_db}.rs`)
+// =============================================================================
+
+export interface StorageStatus {
+  root: string
+  initialized: boolean
+  used_fallback: boolean
+  notice?: DesktopHostError | null
+}
+
+export interface UnifiedGatewayStatus {
+  running: boolean
+  port: number
+  bound_port: number | null
+  mounted_projects: string[]
+  project_errors: Record<string, DesktopHostError>
+}
+
+export interface MockProjectRecord {
+  id: string
+  project_code: string
+  name: string
+  relative_path: string
+  enabled: boolean
+  standalone_port: number | null
+  standalone_keep_prefix: boolean
+  remote_server_url: string | null
+  remote_project_id: string | null
+  last_sync_hashes_json: string
+  updated_at: string
+}
+
+export interface MockProjectSummary {
+  record: MockProjectRecord
+  mounted_on_gateway: boolean
+  gateway_port: number | null
+  standalone_bound_port: number | null
+  last_error?: DesktopHostError | null
+}
+
+export interface MockProjectCreateParams {
+  code: string
+  name: string
+  basePath?: string | null
+  defaultPort?: number | null
+  standalonePort?: number | null
+  standaloneKeepPrefix?: boolean | null
+}
+
+export interface BankVariableSetSpec {
+  slug: string
+  name: string
+  description: string
+  is_builtin: boolean
+  variables: BankVariableSpec[]
+  operations: BankOperationSpec[]
+}
+
+export interface PersonalRequestsSnapshot {
+  requests: SavedRequestSpec[]
+  directories: string[]
+}
+
+export interface PersonalSpaceEnvelope {
+  requests: SavedRequestSpec[]
+  environments: EnvironmentSpec[]
+  bank: BankSpec
+  updated_at: string
+}
+
+// =============================================================================
+// Team Server Profiles, PKCE Auth, Cloud Projects & Personal Sync
+// (`src-tauri/src/server_auth.rs`)
+// =============================================================================
+
+export type ServerProfileAuthKind = 'browser_pkce' | 'password' | 'token'
+
+export interface ServerProfileSummary {
+  id: string
+  name: string
+  server_url: string
+  profile_slug: string
+  user_id: string | null
+  username: string | null
+  display_name: string | null
+  avatar_url: string | null
+  auth_kind: ServerProfileAuthKind | string
+  token_secret_ref: string
+  has_token: boolean
+  is_active: boolean
+  last_verified_at: string | null
+  updated_at: string
+}
+
+export interface PkceStartResult {
+  session_id: string
+  authorize_url: string
+  redirect_uri: string
+  expires_at: string
+}
+
+export type PkceSessionStatus =
+  | {
+      status: 'pending'
+      session_id: string
+      authorize_url: string
+      redirect_uri: string
+      expires_at: string
+    }
+  | {
+      status: 'completed'
+      session_id: string
+      profile: ServerProfileSummary
+    }
+  | {
+      status: 'cancelled'
+      session_id: string
+    }
+  | {
+      status: 'timed_out'
+      session_id: string
+    }
+  | {
+      status: 'failed'
+      session_id: string
+      error: DesktopHostError
+    }
+
+export interface PkceStartRequest {
+  server_url: string
+  profile_name?: string | null
+  token_name?: string | null
+  expires_in_days?: number | null
+  allow_insecure_http?: boolean
+}
+
+export interface PasswordLoginRequest {
+  server_url: string
+  username: string
+  password: string
+  profile_name?: string | null
+  token_name?: string | null
+  expires_in_days?: number | null
+  allow_insecure_http?: boolean
+}
+
+export interface TokenLoginRequest {
+  server_url: string
+  token: string
+  profile_name?: string | null
+  project_code?: string | null
+  allow_insecure_http?: boolean
+}
+
+export interface CloudProjectItem {
+  id: string
+  code: string
+  name: string
+  description: string
+  base_path: string
+  default_port: number | null
+  is_public: boolean
+  my_role: string | null
+  updated_at: string | null
+}
+
+export interface CloudProjectListResponse {
+  items: CloudProjectItem[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface PersonalSyncPlanResponse {
+  profile_id: string
+  server_url: string
+  plan: SyncPlan
+  local_space: PersonalSpaceEnvelope
+  remote_space: PersonalSpaceEnvelope
+  base_hashes: Record<string, string>
+  remote_base_hashes: Record<string, string>
+  remote_revision: string
+}
+
+export interface PersonalSyncPushRequest {
+  conflict_strategy?: string | null
+  resolutions?: Record<string, string> | null
+  expected_revision?: string | null
+}
+
+export interface PersonalSyncPushOutcome {
+  synced: boolean
+  conflict: boolean
+  conflict_count: number
+  pull_count: number
+  plan?: SyncPlan | null
+  space?: PersonalSpaceEnvelope | null
+  base_hashes: Record<string, string>
+  revision?: string | null
+  error?: DesktopHostError | null
 }

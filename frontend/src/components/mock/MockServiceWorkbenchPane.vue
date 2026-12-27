@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Activity,
+  ArrowLeft,
   ArrowLeftRight,
   Check,
   ChevronDown,
@@ -16,15 +17,19 @@ import {
   Sliders,
   Square,
 } from 'lucide-vue-next'
+import MockProjectListView from './MockProjectListView.vue'
 import MockRulesEditor from '../api/MockRulesEditor.vue'
 import StepPipelineEditor from '../api/StepPipelineEditor.vue'
 import SmSelect from '../common/SmSelect.vue'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
   ApiSpec,
   ExampleStub,
   MatchType,
+  MockProjectSummary,
   ProtocolKind,
   ScenarioStepSpec,
   UpstreamProxySpec,
@@ -45,6 +50,27 @@ import { httpMethodTone, type SmSelectOption } from '../../utils/selectMenu.ts'
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
+const mockProjects = useMockProjectsStore()
+
+const showProjectHub = computed(
+  () => !mockProjects.editingProjectId || !workspace.activeWorkspaceId,
+)
+
+async function handleOpenProjectFromHub(project: MockProjectSummary): Promise<void> {
+  const snap = await workspace.openMockProjectFolder(storage.root, project.record.relative_path)
+  if (!snap) {
+    if (workspace.lastError) {
+      showToast('danger', formatHostError(workspace.lastError, workbench.locale))
+    }
+    return
+  }
+  mockProjects.enterProjectEditor(project.record.id)
+}
+
+function handleBackToHub(): void {
+  mockProjects.backToHub()
+}
 
 const busyMock = ref(false)
 const portPopoverOpen = ref(false)
@@ -371,14 +397,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="mock-service-workbench" data-testid="mock-service-workbench">
+  <MockProjectListView
+    v-if="showProjectHub"
+    @open-project="handleOpenProjectFromHub"
+  />
+  <section v-else class="mock-service-workbench" data-testid="mock-service-workbench">
     <!-- Top Mock Service Control Bar -->
     <header class="mock-service-header">
       <div class="service-header-main">
         <div class="service-status-group">
+          <button
+            type="button"
+            class="sm-btn sm-btn--sm sm-btn--ghost"
+            data-testid="mock-back-to-hub-btn"
+            @click="handleBackToHub"
+          >
+            <ArrowLeft :size="13" />
+            <span>{{ t('mockHub.backToHub') }}</span>
+          </button>
+
           <div class="service-title-pill">
             <Server :size="14" />
-            <span>{{ t('workbench.moduleMockService') }}</span>
+            <span>{{ mockProjects.activeEditingProject?.record.name || workspace.snapshot?.record.name || t('workbench.moduleMockService') }}</span>
           </div>
 
           <span

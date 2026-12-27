@@ -162,7 +162,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const parseErrorDrawerOpen = ref<boolean>(false)
   const settingsModalOpen = ref<boolean>(false)
   const settingsModalTab = ref<SettingsModalTab>('general')
-  const createWorkspaceModalOpen = ref<boolean>(false)
+  const createProjectModalOpen = ref<boolean>(false)
   const envManagerModalOpen = ref<boolean>(false)
   const saveToMockModalOpen = ref<boolean>(false)
   const aboutModalOpen = ref<boolean>(false)
@@ -175,7 +175,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       importExportModalOpen.value ||
       parseErrorDrawerOpen.value ||
       settingsModalOpen.value ||
-      createWorkspaceModalOpen.value ||
+      createProjectModalOpen.value ||
       envManagerModalOpen.value ||
       saveToMockModalOpen.value ||
       aboutModalOpen.value ||
@@ -286,16 +286,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     settingsModalTab.value = tab
   }
 
-  function setCreateWorkspaceModalOpen(open: boolean): void {
-    createWorkspaceModalOpen.value = open
+  function setCreateProjectModalOpen(open: boolean): void {
+    createProjectModalOpen.value = open
   }
 
-  function openCreateWorkspaceModal(): void {
-    createWorkspaceModalOpen.value = true
+  function openCreateProjectModal(): void {
+    createProjectModalOpen.value = true
   }
 
-  function closeCreateWorkspaceModal(): void {
-    createWorkspaceModalOpen.value = false
+  function closeCreateProjectModal(): void {
+    createProjectModalOpen.value = false
   }
 
   function setEnvManagerModalOpen(open: boolean): void {
@@ -441,7 +441,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     parseErrorDrawerOpen,
     settingsModalOpen,
     settingsModalTab,
-    createWorkspaceModalOpen,
+    createProjectModalOpen,
     envManagerModalOpen,
     saveToMockModalOpen,
     aboutModalOpen,
@@ -471,9 +471,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setSettingsModalOpen,
     openSettingsModal,
     setSettingsModalTab,
-    setCreateWorkspaceModalOpen,
-    openCreateWorkspaceModal,
-    closeCreateWorkspaceModal,
+    setCreateProjectModalOpen,
+    openCreateProjectModal,
+    closeCreateProjectModal,
     setEnvManagerModalOpen,
     setSaveToMockModalOpen,
     setAboutModalOpen,

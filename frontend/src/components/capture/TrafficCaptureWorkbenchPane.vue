@@ -4919,7 +4919,7 @@ onBeforeUnmount(() => {
           <div class="sm-modal-body need-ws-body">
             <p>{{ t('capture.empty.needWorkspaceDesc') }}</p>
             <div class="need-ws-actions">
-              <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" @click="needWorkspaceModalOpen = false; workbench.openCreateWorkspaceModal()">
+              <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" @click="needWorkspaceModalOpen = false; workbench.openCreateProjectModal()">
                 {{ t('workbench.workspaceCreate') }}
               </button>
               <button type="button" class="sm-btn sm-btn--sm" @click="needWorkspaceModalOpen = false">

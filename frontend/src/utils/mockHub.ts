@@ -1,0 +1,155 @@
+import type { CloudProjectItem, MockProjectSummary } from '../types/host.ts'
+
+export type MockHubSyncStatus = 'local_only' | 'synced' | 'cloud_only'
+
+export interface MockHubEntry {
+  key: string
+  code: string
+  name: string
+  syncStatus: MockHubSyncStatus
+  local: MockProjectSummary | null
+  cloud: CloudProjectItem | null
+  remoteServerUrl: string | null
+  standalonePort: number | null
+  standaloneKeepPrefix: boolean
+}
+
+export const MOCK_PROJECT_CODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/
+
+export function normalizeServerOrigin(rawUrl: string | null | undefined): string {
+  return (rawUrl ?? '').trim().replace(/\/+$/, '').toLowerCase()
+}
+
+export function validateMockProjectCode(rawCode: string): boolean {
+  const trimmed = rawCode.trim()
+  return trimmed.length > 0 && MOCK_PROJECT_CODE_RE.test(trimmed)
+}
+
+export function validateOptionalStandalonePort(raw: string | number | null | undefined): {
+  valid: boolean
+  port: number | null
+} {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) {
+    return { valid: true, port: null }
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { valid: false, port: null }
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return { valid: false, port: null }
+  }
+  return { valid: true, port: parsed }
+}
+
+export function joinStoragePath(root: string, relativePath: string): string {
+  const cleanRoot = root.trim().replace(/[\\/]+$/, '')
+  const cleanRel = relativePath.trim().replace(/^[\\/]+/, '')
+  if (!cleanRoot) return cleanRel
+  if (!cleanRel) return cleanRoot
+  const sep = cleanRoot.includes('\\') && !cleanRoot.includes('/') ? '\\' : '/'
+  const normalizedRel = sep === '\\' ? cleanRel.replace(/\//g, '\\') : cleanRel.replace(/\\/g, '/')
+  return `${cleanRoot}${sep}${normalizedRel}`
+}
+
+export function classifyLocalProjectSyncStatus(project: MockProjectSummary): MockHubSyncStatus {
+  const hasRemoteUrl = Boolean(project.record.remote_server_url?.trim())
+  const hasRemoteId = Boolean(project.record.remote_project_id?.trim())
+  return hasRemoteUrl || hasRemoteId ? 'synced' : 'local_only'
+}
+
+export function standalonePrefixMode(keepPrefix: boolean): 'prefix_only' | 'dual_match' {
+  return keepPrefix ? 'prefix_only' : 'dual_match'
+}
+
+export function buildMockHubEntries(
+  localProjects: MockProjectSummary[],
+  cloudProjects: CloudProjectItem[],
+  activeServerUrl: string | null | undefined,
+  searchQuery = '',
+): MockHubEntry[] {
+  const activeOrigin = normalizeServerOrigin(activeServerUrl)
+  const matchedCloudIds = new Set<string>()
+  const cloudById = new Map<string, CloudProjectItem>()
+  const cloudByCode = new Map<string, CloudProjectItem>()
+
+  for (const item of cloudProjects) {
+    cloudById.set(item.id, item)
+    cloudByCode.set(item.code.toLowerCase(), item)
+  }
+
+  const entries: MockHubEntry[] = []
+
+  for (const local of localProjects) {
+    const rec = local.record
+    const recOrigin = normalizeServerOrigin(rec.remote_server_url)
+    let matchedCloud: CloudProjectItem | null = null
+    if (activeOrigin && recOrigin === activeOrigin) {
+      if (rec.remote_project_id && cloudById.has(rec.remote_project_id)) {
+        matchedCloud = cloudById.get(rec.remote_project_id) ?? null
+      } else if (cloudByCode.has(rec.project_code.toLowerCase())) {
+        matchedCloud = cloudByCode.get(rec.project_code.toLowerCase()) ?? null
+      }
+      if (matchedCloud) {
+        matchedCloudIds.add(matchedCloud.id)
+      }
+    }
+
+    entries.push({
+      key: `local:${rec.id}`,
+      code: rec.project_code,
+      name: rec.name || rec.project_code,
+      syncStatus: classifyLocalProjectSyncStatus(local),
+      local,
+      cloud: matchedCloud,
+      remoteServerUrl: rec.remote_server_url,
+      standalonePort: rec.standalone_port,
+      standaloneKeepPrefix: rec.standalone_keep_prefix,
+    })
+  }
+
+  for (const cloud of cloudProjects) {
+    if (matchedCloudIds.has(cloud.id)) continue
+    entries.push({
+      key: `cloud:${cloud.id}`,
+      code: cloud.code,
+      name: cloud.name || cloud.code,
+      syncStatus: 'cloud_only',
+      local: null,
+      cloud,
+      remoteServerUrl: activeServerUrl?.trim() || null,
+      standalonePort: null,
+      standaloneKeepPrefix: true,
+    })
+  }
+
+  const query = searchQuery.trim().toLowerCase()
+  const filtered = query
+    ? entries.filter((entry) => {
+        const hay = [
+          entry.code,
+          entry.name,
+          entry.local?.record.relative_path ?? '',
+          entry.cloud?.base_path ?? '',
+          entry.cloud?.description ?? '',
+          entry.standalonePort !== null ? String(entry.standalonePort) : '',
+        ]
+          .join(' ')
+          .toLowerCase()
+        return hay.includes(query)
+      })
+    : entries
+
+  const statusRank: Record<MockHubSyncStatus, number> = {
+    synced: 0,
+    local_only: 1,
+    cloud_only: 2,
+  }
+
+  return filtered.sort((a, b) => {
+    const rankDiff = statusRank[a.syncStatus] - statusRank[b.syncStatus]
+    if (rankDiff !== 0) return rankDiff
+    return a.code.localeCompare(b.code)
+  })
+}

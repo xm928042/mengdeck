@@ -118,11 +118,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 119 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 153 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 119)
+  assert.equal(commands.length, 153)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -131,7 +131,44 @@ test('all 119 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs
   }
 })
 
-test('HostClient maps all 119 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+const PLAN3_HOST_COMMANDS = new Set<string>([
+  'storage_get_status',
+  'storage_change_root',
+  'gateway_start',
+  'gateway_stop',
+  'gateway_status',
+  'gateway_set_port',
+  'mock_project_list',
+  'mock_project_create',
+  'mock_project_toggle_gateway',
+  'mock_project_set_standalone',
+  'mock_project_import_legacy',
+  'personal_env_list',
+  'personal_env_save',
+  'personal_env_delete',
+  'personal_bank_set_list',
+  'personal_bank_set_save',
+  'personal_bank_set_delete',
+  'personal_bank_op_run',
+  'personal_request_list',
+  'personal_request_save',
+  'personal_request_delete',
+  'server_profile_list',
+  'server_profile_activate',
+  'server_profile_logout',
+  'server_auth_start_pkce',
+  'server_auth_cancel_pkce',
+  'server_auth_pkce_status',
+  'server_auth_login_password',
+  'server_auth_login_token',
+  'cloud_project_list',
+  'cloud_project_pull',
+  'local_project_publish',
+  'personal_sync_pull_plan',
+  'personal_sync_commit_push',
+])
+
+test('HostClient maps all 119 baseline IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -400,6 +437,7 @@ test('HostClient maps all 119 IPC commands, camelCase Tauri arguments, Channels,
   assert.equal(recorded.length, 119)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
+    if (PLAN3_HOST_COMMANDS.has(expectedCmd)) continue
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
   }
 
@@ -1057,4 +1095,162 @@ test('demo transport workspaceRemove deletes entry from workspaceList and worksp
   assert.equal(runningMocks.some((m) => m.workspace_id === created.record.id), false)
 
   await assert.rejects(() => client.workspaceOpenInFileManager(created.record.id))
+})
+
+test('HostClient maps all 34 storage, gateway, mock hub, personal domain, auth, and cloud sync IPC wrappers', async () => {
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
+  const transport: HostTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      recorded.push({ cmd, args })
+      return {} as T
+    },
+  }
+  const client = new HostClient(transport)
+  const sampleEnv = {
+    slug: 'local-dev',
+    name: 'Local Dev',
+    scope: 'local' as const,
+    is_default: false,
+    variables: [],
+  }
+  const sampleSet = {
+    slug: 'orders',
+    name: 'Orders Vars',
+    description: '',
+    is_builtin: false,
+    variables: [],
+    operations: [],
+  }
+  const sampleReq = {
+    id: 'req-1',
+    name: 'Ping',
+    directory_path: '',
+    sort_order: 0,
+    protocol: 'http' as const,
+    method: 'GET',
+    url: 'http://127.0.0.1:9000/mock/orders/ping',
+    params: [],
+    path_params: [],
+    headers: [],
+    disabled_auto_headers: [],
+    body_mode: 'none' as const,
+    body_text: '',
+    multipart_fields: [],
+    binary_file_path: '',
+    auth: {
+      kind: 'none' as const,
+      bearer_token: '',
+      basic_username: '',
+      basic_password: '',
+      api_key_name: '',
+      api_key_value: '',
+      api_key_in: 'header' as const,
+    },
+    graphql_query: '',
+    graphql_variables: '{}',
+    graphql_operation_name: '',
+    grpc_service: '',
+    grpc_method: '',
+    grpc_call_type: 'unary' as const,
+    grpc_message_json: '{}',
+    grpc_metadata: [],
+    ws_send_text: '',
+    ws_frame_type: 'text' as const,
+    assertions: [],
+    extract_rules: [],
+    pre_steps: [],
+    post_steps: [],
+    settings: {
+      timeout_ms: 15000,
+      follow_redirects: true,
+      max_redirects: 5,
+      verify_tls: true,
+      send_default_user_agent: true,
+      proxy_url: null,
+    },
+  }
+
+  await client.storageGetStatus()
+  await client.storageChangeRoot('/data/MengDeck', true)
+  await client.gatewayStart(9100)
+  await client.gatewayStop()
+  await client.gatewayStatus()
+  await client.gatewaySetPort(9200)
+  await client.mockProjectList()
+  await client.mockProjectCreate({
+    code: 'orders',
+    name: 'Orders',
+    basePath: '/api',
+    defaultPort: 9000,
+    standalonePort: 9500,
+    standaloneKeepPrefix: false,
+  })
+  await client.mockProjectToggleGateway('proj-1', true)
+  await client.mockProjectSetStandalone('proj-1', 9600, false)
+  await client.mockProjectImportLegacy('/legacy/orders')
+  await client.personalEnvList()
+  await client.personalEnvSave(sampleEnv)
+  await client.personalEnvDelete('local-dev')
+  await client.personalBankSetList()
+  await client.personalBankSetSave(sampleSet)
+  await client.personalBankSetDelete('orders')
+  await client.personalBankOpRun('orders', 'seed_user', 'local-dev', { role: 'qa' })
+  await client.personalRequestList()
+  await client.personalRequestSave(sampleReq)
+  await client.personalRequestDelete('req-1')
+  await client.serverProfileList()
+  await client.serverProfileActivate('srv-1')
+  await client.serverProfileLogout('srv-1')
+  await client.serverAuthStartPkce({ server_url: 'https://team.example.com' })
+  await client.serverAuthCancelPkce('pkce-1')
+  await client.serverAuthPkceStatus('pkce-1')
+  await client.serverAuthLoginPassword({
+    server_url: 'https://team.example.com',
+    username: 'alice',
+    password: 'pw',
+  })
+  await client.serverAuthLoginToken({
+    server_url: 'https://team.example.com',
+    token: 'smu_demo',
+  })
+  await client.cloudProjectList()
+  await client.cloudProjectPull('orders')
+  await client.localProjectPublish('proj-1')
+  await client.personalSyncPullPlan()
+  await client.personalSyncCommitPush({ conflict_strategy: 'prefer_local' })
+
+  const byCmd = (cmd: string) => recorded.find((item) => item.cmd === cmd)?.args
+  const calledNewCmds = new Set(recorded.map((item) => item.cmd))
+  assert.equal(recorded.length, PLAN3_HOST_COMMANDS.size)
+  for (const expectedCmd of PLAN3_HOST_COMMANDS) {
+    assert.ok(calledNewCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
+  }
+  assert.deepEqual(byCmd('storage_change_root'), { targetPath: '/data/MengDeck', migrate: true })
+  assert.deepEqual(byCmd('gateway_start'), { portOverride: 9100 })
+  assert.deepEqual(byCmd('gateway_set_port'), { port: 9200 })
+  assert.deepEqual(byCmd('mock_project_create'), {
+    code: 'orders',
+    name: 'Orders',
+    basePath: '/api',
+    defaultPort: 9000,
+    standalonePort: 9500,
+    standaloneKeepPrefix: false,
+  })
+  assert.deepEqual(byCmd('mock_project_toggle_gateway'), { id: 'proj-1', enabled: true })
+  assert.deepEqual(byCmd('mock_project_set_standalone'), {
+    id: 'proj-1',
+    port: 9600,
+    keepPrefix: false,
+  })
+  assert.deepEqual(byCmd('mock_project_import_legacy'), { sourceDir: '/legacy/orders' })
+  assert.deepEqual(byCmd('personal_bank_op_run'), {
+    setSlug: 'orders',
+    operationKey: 'seed_user',
+    envSlug: 'local-dev',
+    extraVars: { role: 'qa' },
+  })
+  assert.deepEqual(byCmd('server_profile_activate'), { profileId: 'srv-1' })
+  assert.deepEqual(byCmd('server_auth_pkce_status'), { sessionId: 'pkce-1' })
+  assert.deepEqual(byCmd('cloud_project_pull'), { projectCode: 'orders' })
+  assert.deepEqual(byCmd('local_project_publish'), { projectId: 'proj-1' })
 })

@@ -125,19 +125,31 @@ test('workspacePath: extractExistingWorkspacePath extracts path on already-exist
   )
   assert.equal(extractExistingWorkspacePath(null, '/fallback/dir'), '')
 
-  const modalPath = path.resolve(
+  const removedModalPath = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     '../src/components/modals/CreateWorkspaceModal.vue',
   )
-  const modalSource = fs.readFileSync(modalPath, 'utf8')
-  assert.ok(modalSource.includes('data-testid="create-ws-open-existing-btn"'))
-  assert.ok(!modalSource.includes('data-testid="create-ws-open-folder-btn"'))
-  assert.ok(modalSource.includes('data-testid="create-ws-autofill-notice"'))
-  assert.ok(modalSource.includes('data-testid="create-ws-target-conflict"'))
-  assert.ok(modalSource.includes('data-testid="create-ws-open-conflict-btn"'))
-  assert.ok(modalSource.includes('data-testid="create-ws-submit-btn"'))
-  assert.ok(modalSource.includes('workspaceInspectFolder'))
-  assert.ok(modalSource.includes('extractExistingWorkspacePath'))
+  assert.equal(fs.existsSync(removedModalPath), false)
+
+  const createProjectModalPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../src/components/mock/CreateMockProjectModal.vue',
+  )
+  const createModalSource = fs.readFileSync(createProjectModalPath, 'utf8')
+  assert.ok(createModalSource.includes('data-testid="create-proj-code-input"'))
+  assert.ok(createModalSource.includes('data-testid="create-proj-standalone-port-input"'))
+  assert.ok(createModalSource.includes('data-testid="create-proj-keep-prefix-checkbox"'))
+  assert.ok(createModalSource.includes('data-testid="create-proj-standalone-hint"'))
+  assert.ok(createModalSource.includes('data-testid="create-proj-submit-btn"'))
+
+  const hubPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../src/components/mock/MockProjectListView.vue',
+  )
+  const hubSource = fs.readFileSync(hubPath, 'utf8')
+  assert.ok(hubSource.includes('data-testid="mock-hub-view"'))
+  assert.ok(hubSource.includes('data-testid="mock-hub-import-modal"'))
+  assert.ok(hubSource.includes('mockProjects.importLegacyProject'))
 })
 
 test('workspacePath: formatDisplayPath strips Windows verbatim prefixes cleanly', () => {

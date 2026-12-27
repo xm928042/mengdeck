@@ -25,6 +25,7 @@ import type {
 import { cloneValue, computeApiKey, defaultMethodForProtocol } from '../utils/apiDraft.ts'
 import { isValidEntityKey, isValidEnvSlug } from '../utils/envBankDraft.ts'
 import { formatHostError, isPortInUseError, parseHostError } from '../utils/hostError.ts'
+import { joinStoragePath } from '../utils/mockHub.ts'
 import { duplicateLoadPlanSpec } from '../utils/loadDraft.ts'
 import { duplicateScenarioSpec } from '../utils/scenarioDraft.ts'
 
@@ -395,6 +396,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } finally {
       endLoad()
     }
+  }
+
+  /**
+   * Opens a Mock Hub project directory located under the unified `MengDeck` storage root.
+   * Storage root metadata and unified gateway lifecycle live in `useStorageStore` and
+   * `useMockProjectsStore`; this store retains single-project document editing state.
+   */
+  async function openMockProjectFolder(
+    storageRoot: string,
+    relativePath: string,
+  ): Promise<WorkspaceSnapshot | null> {
+    const resolvedPath = joinStoragePath(storageRoot, relativePath)
+    if (!resolvedPath) {
+      lastError.value = {
+        code: 'desktop.invalid_input',
+        message_zh: 'Mock 项目目录路径不能为空',
+        message_en: 'Mock project directory path must not be empty',
+      }
+      return null
+    }
+    return openWorkspace(resolvedPath)
   }
 
   async function createWorkspace(
@@ -1454,6 +1476,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     dismissPortConflict,
     refreshWorkspaces,
     openWorkspace,
+    openMockProjectFolder,
     createWorkspace,
     selectWorkspace,
     closeWorkspace,

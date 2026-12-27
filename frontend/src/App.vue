@@ -19,10 +19,10 @@ import LoadNonLoopbackConfirmModal from './components/load/LoadNonLoopbackConfir
 import LoadRunnerWorkbenchPane from './components/load/LoadRunnerWorkbenchPane.vue'
 import MockRoutesSidebar from './components/mock/MockRoutesSidebar.vue'
 import MockServiceWorkbenchPane from './components/mock/MockServiceWorkbenchPane.vue'
+import CreateMockProjectModal from './components/mock/CreateMockProjectModal.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
 import AboutModal from './components/modals/AboutModal.vue'
 import ConfirmDialogModal from './components/modals/ConfirmDialogModal.vue'
-import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
 import ImportExportModal from './components/modals/ImportExportModal.vue'
 import ParseErrorDrawer from './components/modals/ParseErrorDrawer.vue'
@@ -42,8 +42,10 @@ import { useBankStore } from './stores/bank.ts'
 import { useCaptureStore } from './stores/capture.ts'
 import { useDebugStore } from './stores/debug.ts'
 import { useLoadStore } from './stores/load.ts'
+import { useMockProjectsStore } from './stores/mockProjects.ts'
 import { useRequestsStore } from './stores/requests.ts'
 import { useScenariosStore } from './stores/scenarios.ts'
+import { useStorageStore } from './stores/storage.ts'
 import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
 import { useTrafficStore } from './stores/traffic.ts'
@@ -77,6 +79,8 @@ const TrafficCaptureWorkbenchPane = defineAsyncComponent(
 )
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
+const mockProjects = useMockProjectsStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
@@ -138,7 +142,8 @@ const commandShortcut = computed(() => formatShortcut('K'))
 const hasWorkbenchSidebar = computed(
   () =>
     Boolean(workspace.activeWorkspaceId) &&
-    (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service'),
+    (workbench.activeModule === 'api_caller' ||
+      (workbench.activeModule === 'mock_service' && Boolean(mockProjects.editingProjectId))),
 )
 
 const hasSidebar = computed(
@@ -213,7 +218,7 @@ function handleToggleActiveSidebar(): void {
 
 const showWelcome = computed(
   () =>
-    (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service') &&
+    workbench.activeModule === 'api_caller' &&
     !workspace.activeWorkspaceId &&
     tabs.tabs.length === 0,
 )
@@ -876,6 +881,12 @@ onMounted(async () => {
   void capture.hydrate()
   void capture.subscribeEvents()
 
+  await storage.initialize()
+  await mockProjects.refreshProjects()
+  if (!unmounted && storage.isServerSignedIn) {
+    void mockProjects.refreshCloudProjects()
+  }
+
   const list = await workspace.refreshWorkspaces()
   await workspace.refreshMockStatuses()
   if (!unmounted && !workspace.activeWorkspaceId && list.length > 0) {
@@ -1049,11 +1060,20 @@ function badgeForRequest(req: SavedRequestSpec) {
               <button
                 type="button"
                 class="sm-btn sm-btn--primary"
-                data-testid="welcome-create-workspace"
-                @click="workbench.openCreateWorkspaceModal()"
+                data-testid="welcome-open-mock-hub"
+                @click="mockProjects.backToHub(); workbench.setActiveModule('mock_service')"
+              >
+                <Layers :size="14" />
+                <span>{{ t('mockHub.openHubBtn') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
+                data-testid="welcome-create-project"
+                @click="workbench.openCreateProjectModal()"
               >
                 <FolderPlus :size="14" />
-                <span>{{ t('workbench.workspaceCreate') }}</span>
+                <span>{{ t('mockHub.createProject') }}</span>
               </button>
               <button
                 v-if="workspace.workspaces.length > 0"
@@ -1090,9 +1110,9 @@ function badgeForRequest(req: SavedRequestSpec) {
           </div>
         </section>
 
-        <!-- Standalone Mock Service Workbench -->
+        <!-- Mock Service Workbench (Hub list view by default, route editor when a project is selected) -->
         <MockServiceWorkbenchPane
-          v-else-if="workbench.activeModule === 'mock_service' && workspace.activeWorkspaceId"
+          v-else-if="workbench.activeModule === 'mock_service'"
         />
 
         <!-- Active Workspace or Open Request Tabs (API Caller) -->
@@ -1180,7 +1200,7 @@ function badgeForRequest(req: SavedRequestSpec) {
     <StatusBar />
 
     <!-- Global Modals & Drawers -->
-    <CreateWorkspaceModal />
+    <CreateMockProjectModal />
     <PortConflictDialog />
     <ParseErrorDrawer />
     <CommandPaletteModal />

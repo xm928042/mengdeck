@@ -1478,17 +1478,17 @@ test('regression [Final P1-2]: reconcileWorkspaceApis closes removed API tabs an
   off()
 })
 
-test('regression [Final P2-3]: workbench.hasOpenModal aggregates createWorkspaceModalOpen and all modal states', () => {
+test('regression [Final P2-3]: workbench.hasOpenModal aggregates createProjectModalOpen and all modal states', () => {
   setActivePinia(createPinia())
   const wb = useWorkbenchStore()
 
   assert.equal(wb.hasOpenModal, false)
-  wb.openCreateWorkspaceModal()
-  assert.equal(wb.createWorkspaceModalOpen, true)
+  wb.openCreateProjectModal()
+  assert.equal(wb.createProjectModalOpen, true)
   assert.equal(wb.hasOpenModal, true)
 
-  wb.closeCreateWorkspaceModal()
-  assert.equal(wb.createWorkspaceModalOpen, false)
+  wb.closeCreateProjectModal()
+  assert.equal(wb.createProjectModalOpen, false)
   assert.equal(wb.hasOpenModal, false)
 
   wb.setCommandPaletteOpen(true)
@@ -2034,20 +2034,24 @@ test('workspace store removeWorkspace removes inactive and active workspaces and
   assert.ok(store.workspaces.some((w) => w.record.id === demoId))
 })
 
-test('TopWorkbenchBar removes standalone open-folder button and exposes reveal-dir, remove, and path tooltip in dropdown', () => {
+test('TopWorkbenchBar removes workspace switcher dropdown and exposes streamlined 3-zone gateway/search/env/account controls', () => {
   const thisDir = dirname(fileURLToPath(import.meta.url))
   const topbarSource = readFileSync(
     resolve(thisDir, '../src/components/workbench/TopWorkbenchBar.vue'),
     'utf8',
   )
+  assert.equal(topbarSource.includes('wsMenuOpen'), false)
+  assert.equal(topbarSource.includes('handleRemoveWorkspace'), false)
+  assert.equal(topbarSource.includes('openCreateWorkspaceModal'), false)
   assert.equal(topbarSource.includes('handleOpenFolder'), false)
-  assert.equal(topbarSource.includes('handleCloseWorkspace'), false)
-  assert.ok(topbarSource.includes('data-testid="ws-reveal-dir-btn"'))
-  assert.ok(topbarSource.includes('data-testid="ws-remove-btn"'))
-  assert.ok(topbarSource.includes('handleRemoveWorkspace'))
-  assert.ok(topbarSource.includes('handleRevealWorkspaceDir'))
-  assert.ok(topbarSource.includes('ws-path-tooltip'))
-  assert.ok(topbarSource.includes('item.record.root_path'))
+  assert.ok(topbarSource.includes('data-testid="topbar-gateway-toggle"'))
+  assert.ok(topbarSource.includes('data-testid="topbar-gateway-port-btn"'))
+  assert.ok(topbarSource.includes('data-testid="gateway-popover"'))
+  assert.ok(topbarSource.includes('data-testid="topbar-command-trigger"'))
+  assert.ok(topbarSource.includes('data-testid="topbar-env-trigger"'))
+  assert.ok(topbarSource.includes('data-testid="topbar-server-account-pill"'))
+  assert.ok(topbarSource.includes('sm-env-pill--local'))
+  assert.ok(topbarSource.includes('sm-env-pill--server'))
 })
 
 test('workbench requestConfirm resolves accept/cancel, supersedes stale prompts, and wires all destructive actions', async () => {
@@ -2103,9 +2107,9 @@ test('workbench requestConfirm resolves accept/cancel, supersedes stale prompts,
     'utf8',
   )
   assert.ok(appSource.includes('<ConfirmDialogModal />'))
-  assert.ok(topbarSource.includes('workbench.requestConfirm('))
   assert.ok(reqSidebarSource.includes('workbench.requestConfirm('))
   assert.ok(reqSidebarSource.includes("formatShortcut('Z')"))
   assert.ok(mockSidebarSource.includes('workbench.requestConfirm('))
   assert.equal(reqSidebarSource.includes('window.confirm('), false)
+  assert.equal(topbarSource.includes('handleRemoveWorkspace'), false)
 })

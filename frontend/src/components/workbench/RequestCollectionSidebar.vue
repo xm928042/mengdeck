@@ -2336,7 +2336,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="sm-btn sm-btn--primary sm-btn--sm"
-            @click="workbench.openCreateWorkspaceModal()"
+            @click="workbench.openCreateProjectModal()"
           >
             <Plus :size="13" />
             <span>{{ t('workbench.workspaceCreate') }}</span>

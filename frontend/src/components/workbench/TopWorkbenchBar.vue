@@ -1,118 +1,97 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
-  ArrowLeftRight,
   Check,
   ChevronDown,
   Cloud,
-  FolderOpen,
+  CloudUpload,
   Play,
-  Plus,
   RefreshCw,
   Search,
-  Settings2,
   Square,
+  User,
   X,
 } from 'lucide-vue-next'
-import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
-import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvironmentSpec } from '../../types/host.ts'
-import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
-import { formatShortcut, detectClientPlatform } from '../../utils/shortcut.ts'
-import { formatDisplayPath } from '../../utils/workspacePath.ts'
-
-interface HoveredWorkspaceTooltip {
-  id: string
-  rootPath: string
-  top: number
-  left: number
-}
-
-const WS_PATH_TOOLTIP_WIDTH = 300
-const WS_PATH_TOOLTIP_HEIGHT = 64
-const WS_PATH_TOOLTIP_GAP = 8
-const WS_PATH_TOOLTIP_MARGIN = 10
+import { validateOptionalStandalonePort } from '../../utils/mockHub.ts'
+import { formatShortcut } from '../../utils/shortcut.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
-const tabs = useTabsStore()
+const storage = useStorageStore()
+const mockProjects = useMockProjectsStore()
 const sync = useSyncStore()
 
-const wsMenuOpen = ref(false)
+const gatewayPopoverOpen = ref(false)
 const envMenuOpen = ref(false)
-const portPopoverOpen = ref(false)
-const portInput = ref('')
+const portInput = ref<string | number>('')
 const portError = ref('')
-const busyMock = ref(false)
 const actionError = ref('')
 
-const wsDropdownRef = ref<HTMLElement | null>(null)
-const wsMenuRef = ref<HTMLElement | null>(null)
+const gatewayDropdownRef = ref<HTMLElement | null>(null)
 const envDropdownRef = ref<HTMLElement | null>(null)
-const portDropdownRef = ref<HTMLElement | null>(null)
-const hoveredWorkspace = ref<HoveredWorkspaceTooltip | null>(null)
 
 const searchShortcut = computed(() => formatShortcut('K'))
 
-const revealDirLabel = computed(() => {
-  const os = detectClientPlatform()
-  if (os === 'macos') return t('workbench.workspaceRevealInFinder')
-  if (os === 'windows') return t('workbench.workspaceRevealInExplorer')
-  return t('workbench.workspaceRevealInFileManager')
-})
+const isGatewayRunning = computed(() => storage.isGatewayRunning)
+const displayGatewayPort = computed(() => storage.gatewayPort)
+const mountedProjects = computed(() => mockProjects.mountedProjects)
+const standaloneProjects = computed(() => mockProjects.standaloneProjects)
+const gatewayErrors = computed(() => Object.entries(storage.gatewayStatus?.project_errors ?? {}))
 
-const activeWorkspaceLabel = computed(() => {
-  if (workspace.snapshot) {
-    return workspace.snapshot.record.name || workspace.snapshot.record.project_code
-  }
-  return t('workbench.workspaceSelect')
-})
+const runtimeEnvs = computed<EnvironmentSpec[]>(() =>
+  workspace.activeWorkspaceId ? workspace.activeEnvironments : storage.personalEnvs,
+)
 
-const isMockRunning = computed(() => Boolean(workspace.activeMockStatus?.running))
-
-const displayMockPort = computed(() => {
-  if (workspace.activeMockStatus?.running) {
-    return workspace.activeMockStatus.port
-  }
-  return workspace.effectivePort
-})
+const activeEnvSlug = computed<string | null>(() =>
+  workspace.activeWorkspaceId ? workspace.activeEnvSlug : storage.activePersonalEnvSlug,
+)
 
 const activeEnv = computed<EnvironmentSpec | null>(() => {
-  const slug = workspace.activeEnvSlug
+  const slug = activeEnvSlug.value
   if (!slug) return null
-  return workspace.activeEnvironments.find((env) => env.slug === slug) ?? null
+  return runtimeEnvs.value.find((env) => env.slug === slug) ?? null
 })
 
-const localEnvs = computed(() =>
-  workspace.activeEnvironments.filter((env) => env.scope === 'local'),
-)
+const localEnvs = computed(() => runtimeEnvs.value.filter((env) => env.scope === 'local'))
+const serverEnvs = computed(() => runtimeEnvs.value.filter((env) => env.scope === 'server'))
 
-const serverEnvs = computed(() =>
-  workspace.activeEnvironments.filter((env) => env.scope === 'server'),
-)
-
-const syncPillState = computed(() => {
+const accountPillState = computed(() => {
+  const profile = storage.activeServerProfile
+  if (!profile) {
+    return {
+      tone: 'neutral' as const,
+      icon: 'signed_out' as const,
+      label: t('topbar.accountSignedOut'),
+      tooltip: t('topbar.accountSignedOutTooltip'),
+    }
+  }
+  const accountLabel = profile.display_name || profile.username || profile.name || profile.server_url
   const plan = sync.syncPlan
   if (plan) {
     if (!sync.isPlanCurrent) {
       return {
         tone: 'warning' as const,
-        icon: 'stale' as const,
-        label: t('sync.topbarStale'),
+        icon: 'warning' as const,
+        label: `${accountLabel} · ${t('sync.topbarStale')}`,
+        tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
       }
     }
     if (plan.conflict_count > 0) {
       return {
         tone: 'danger' as const,
-        icon: 'conflict' as const,
-        label: t('sync.topbarConflicts', { n: plan.conflict_count }),
+        icon: 'warning' as const,
+        label: `${accountLabel} · ${t('sync.topbarConflicts', { n: plan.conflict_count })}`,
+        tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
       }
     }
     const pending = plan.pull_count + plan.push_count
@@ -120,93 +99,36 @@ const syncPillState = computed(() => {
       return {
         tone: 'accent' as const,
         icon: 'pending' as const,
-        label: t('sync.topbarPending', { n: pending }),
+        label: `${accountLabel} · ${t('sync.topbarPending', { n: pending })}`,
+        tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
       }
     }
-    return {
-      tone: 'success' as const,
-      icon: 'clean' as const,
-      label: t('sync.topbarClean'),
-    }
   }
-  const hasRemote = Boolean(
-    workspace.snapshot?.record.remote_server_url?.trim() || sync.serverUrl.trim(),
-  )
   return {
-    tone: 'neutral' as const,
-    icon: hasRemote ? ('bound' as const) : ('unbound' as const),
-    label: hasRemote ? t('sync.topbarBound') : t('sync.topbarUnbound'),
+    tone: 'success' as const,
+    icon: 'cloud' as const,
+    label: accountLabel,
+    tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
   }
 })
-
-watch(
-  () => workspace.activeWorkspaceId,
-  () => {
-    sync.syncFromActiveWorkspace()
-  },
-  { immediate: true },
-)
-
-function clearHoveredWorkspace(): void {
-  hoveredWorkspace.value = null
-}
-
-function showWorkspacePathTooltip(event: MouseEvent | FocusEvent, workspaceId: string, rootPath: string): void {
-  const itemEl = event.currentTarget as HTMLElement | null
-  if (!itemEl || !rootPath) {
-    clearHoveredWorkspace()
-    return
-  }
-  const itemRect = itemEl.getBoundingClientRect()
-  const menuRect = wsMenuRef.value?.getBoundingClientRect()
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-  const anchorRight = menuRect ? menuRect.right : itemRect.right
-  const anchorLeft = menuRect ? menuRect.left : itemRect.left
-  const left =
-    anchorRight + WS_PATH_TOOLTIP_GAP + WS_PATH_TOOLTIP_WIDTH <= vw - WS_PATH_TOOLTIP_MARGIN
-      ? anchorRight + WS_PATH_TOOLTIP_GAP
-      : Math.max(WS_PATH_TOOLTIP_MARGIN, anchorLeft - WS_PATH_TOOLTIP_WIDTH - WS_PATH_TOOLTIP_GAP)
-  const top = Math.max(
-    WS_PATH_TOOLTIP_MARGIN,
-    Math.min(vh - WS_PATH_TOOLTIP_HEIGHT - WS_PATH_TOOLTIP_MARGIN, itemRect.top),
-  )
-  hoveredWorkspace.value = { id: workspaceId, rootPath: formatDisplayPath(rootPath), top, left }
-}
-
-function handleWorkspaceFocusOut(event: FocusEvent): void {
-  const itemEl = event.currentTarget as HTMLElement | null
-  const nextTarget = event.relatedTarget as Node | null
-  if (itemEl && nextTarget && itemEl.contains(nextTarget)) {
-    return
-  }
-  clearHoveredWorkspace()
-}
 
 function closeAllMenus(): void {
-  wsMenuOpen.value = false
+  gatewayPopoverOpen.value = false
   envMenuOpen.value = false
-  portPopoverOpen.value = false
-  clearHoveredWorkspace()
 }
-
-watch(wsMenuOpen, (open) => {
-  if (!open) {
-    clearHoveredWorkspace()
-  }
-})
 
 function handleDocumentClick(event: MouseEvent): void {
   const target = event.target as Node | null
   if (!target) return
-  if (wsMenuOpen.value && wsDropdownRef.value && !wsDropdownRef.value.contains(target)) {
-    wsMenuOpen.value = false
+  if (
+    gatewayPopoverOpen.value &&
+    gatewayDropdownRef.value &&
+    !gatewayDropdownRef.value.contains(target)
+  ) {
+    gatewayPopoverOpen.value = false
   }
   if (envMenuOpen.value && envDropdownRef.value && !envDropdownRef.value.contains(target)) {
     envMenuOpen.value = false
-  }
-  if (portPopoverOpen.value && portDropdownRef.value && !portDropdownRef.value.contains(target)) {
-    portPopoverOpen.value = false
   }
 }
 
@@ -216,359 +138,248 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', handleDocumentClick)
-  clearHoveredWorkspace()
 })
 
-function toggleWsMenu(): void {
-  const next = !wsMenuOpen.value
+function toggleGatewayPopover(): void {
+  const next = !gatewayPopoverOpen.value
   closeAllMenus()
-  wsMenuOpen.value = next
+  if (next) {
+    portInput.value = String(displayGatewayPort.value)
+    portError.value = ''
+  }
+  gatewayPopoverOpen.value = next
 }
 
 function toggleEnvMenu(): void {
-  if (!workspace.activeWorkspaceId) return
   const next = !envMenuOpen.value
   closeAllMenus()
   envMenuOpen.value = next
 }
 
-function togglePortPopover(): void {
-  if (!workspace.activeWorkspaceId) return
-  const next = !portPopoverOpen.value
-  closeAllMenus()
-  if (next) {
-    portInput.value = String(workspace.effectivePort)
-    portError.value = ''
-  }
-  portPopoverOpen.value = next
-}
-
-async function handleSelectWorkspace(workspaceId: string): Promise<void> {
-  wsMenuOpen.value = false
-  clearHoveredWorkspace()
+async function handleToggleGateway(): Promise<void> {
+  if (storage.gatewayBusy) return
   actionError.value = ''
-  if (workspaceId === workspace.activeWorkspaceId) {
+  const result = isGatewayRunning.value
+    ? await storage.stopGateway()
+    : await storage.startGateway()
+  if (!result && storage.gatewayError) {
+    actionError.value = formatHostError(storage.gatewayError, workbench.locale)
     return
   }
-  if (
-    workspace.hasUnsavedChanges &&
-    typeof window !== 'undefined' &&
-    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
-  ) {
-    return
-  }
-  const prevWorkspaceId = workspace.activeWorkspaceId
-  const snap = await workspace.selectWorkspace(workspaceId)
-  if (snap) {
-    if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
-      tabs.closeWorkspaceTabs(prevWorkspaceId)
-    }
-  } else if (workspace.lastError) {
-    actionError.value = formatHostError(workspace.lastError, workbench.locale)
-  }
+  await mockProjects.refreshProjects()
 }
 
-async function handleRemoveWorkspace(workspaceId: string): Promise<void> {
-  actionError.value = ''
-  const target = workspace.workspaces.find((w) => w.record.id === workspaceId)
-  const wsName = target?.record.name || target?.record.project_code || workspaceId
-  const wsPath = target?.record.root_path || ''
-  const wasActive = workspaceId === workspace.activeWorkspaceId
-  clearHoveredWorkspace()
-  wsMenuOpen.value = false
-  const accepted = await workbench.requestConfirm({
-    title: t('confirm.removeWorkspaceTitle'),
-    message:
-      wasActive && workspace.hasUnsavedChanges
-        ? t('confirm.removeWorkspaceUnsavedMessage', { name: wsName })
-        : t('confirm.removeWorkspaceMessage', { name: wsName }),
-    detail: wsPath || undefined,
-    confirmText: t('confirm.removeAction'),
-    tone: 'danger',
-  })
-  if (!accepted) {
-    return
-  }
-  const ok = await workspace.removeWorkspace(workspaceId)
-  if (ok) {
-    tabs.closeWorkspaceTabs(workspaceId)
-    if (wasActive) {
-      if (workspace.workspaces.length > 0) {
-        const nextSnap = await workspace.selectWorkspace(workspace.workspaces[0].record.id)
-        if (!nextSnap && workspace.lastError) {
-          actionError.value = formatHostError(workspace.lastError, workbench.locale)
-        }
-      } else {
-        wsMenuOpen.value = false
-      }
-    }
-  } else if (workspace.lastError) {
-    actionError.value = formatHostError(workspace.lastError, workbench.locale)
-  }
-}
-
-async function handleRevealWorkspaceDir(workspaceId: string): Promise<void> {
-  actionError.value = ''
-  if (!isTauriRuntime()) {
-    actionError.value = t('workbench.browserPreviewRevealDirHint')
-    return
-  }
-  try {
-    await hostClient.workspaceOpenInFileManager(workspaceId)
-  } catch (err: unknown) {
-    actionError.value = formatHostError(err, workbench.locale)
-  }
-}
-
-async function handleToggleMock(): Promise<void> {
-  if (!workspace.activeWorkspaceId || busyMock.value) return
-  busyMock.value = true
-  actionError.value = ''
-  try {
-    if (isMockRunning.value) {
-      const ok = await workspace.stopMock()
-      if (!ok && workspace.lastError) {
-        actionError.value = formatHostError(workspace.lastError, workbench.locale)
-      }
-    } else {
-      const status = await workspace.startMock()
-      if (!status && !workspace.portConflict && workspace.lastError) {
-        actionError.value = formatHostError(workspace.lastError, workbench.locale)
-      }
-    }
-  } finally {
-    busyMock.value = false
-  }
-}
-
-async function handleSavePortOverride(): Promise<void> {
+async function handleSaveGatewayPort(): Promise<void> {
   portError.value = ''
-  const trimmed = portInput.value.trim()
-  const parsed = Number(trimmed)
-  if (!trimmed || !isValidMockPort(parsed)) {
-    portError.value = t('modals.portInvalid')
+  const check = validateOptionalStandalonePort(portInput.value)
+  if (!check.valid || check.port === null) {
+    portError.value = t('topbar.gatewayPortInvalid')
     return
   }
-  const rec = await workspace.setPortOverride(parsed)
-  if (!rec && workspace.lastError) {
-    portError.value = formatHostError(workspace.lastError, workbench.locale)
+  const updated = await storage.setGatewayPort(check.port)
+  if (!updated) {
+    portError.value = storage.gatewayError
+      ? formatHostError(storage.gatewayError, workbench.locale)
+      : t('topbar.gatewayPortInvalid')
     return
   }
-  portPopoverOpen.value = false
+  await mockProjects.refreshProjects()
+  gatewayPopoverOpen.value = false
 }
 
-async function handleResetPortOverride(): Promise<void> {
-  portError.value = ''
-  const rec = await workspace.setPortOverride(null)
-  if (!rec && workspace.lastError) {
-    portError.value = formatHostError(workspace.lastError, workbench.locale)
-    return
-  }
-  portPopoverOpen.value = false
+function handleOpenMockHub(): void {
+  gatewayPopoverOpen.value = false
+  mockProjects.backToHub()
+  workbench.setActiveModule('mock_service')
 }
 
 async function handleSelectEnv(slug: string | null): Promise<void> {
   envMenuOpen.value = false
   actionError.value = ''
-  const rec = await workspace.setActiveEnv(slug)
-  if (!rec && workspace.lastError) {
-    actionError.value = formatHostError(workspace.lastError, workbench.locale)
+  if (workspace.activeWorkspaceId) {
+    const rec = await workspace.setActiveEnv(slug)
+    if (!rec && workspace.lastError) {
+      actionError.value = formatHostError(workspace.lastError, workbench.locale)
+    }
+    return
   }
+  storage.setActivePersonalEnvSlug(slug)
 }
 
 function handleOpenEnvManager(): void {
   envMenuOpen.value = false
   workbench.setEnvManagerModalOpen(true)
 }
+
+function handleOpenAccountOrSync(): void {
+  closeAllMenus()
+  workbench.setActiveModule('sync')
+}
 </script>
 
 <template>
   <header class="top-workbench-bar" data-tauri-drag-region="deep">
-    <!-- Left: Workspace selector + New / Open -->
+    <!-- Left Zone: Unified Mock Gateway Toggle + Port/Running Projects Popover -->
     <div class="bar-section bar-section--left">
-      <div ref="wsDropdownRef" class="dropdown-anchor">
-        <button
-          type="button"
-          class="ws-trigger"
-          :title="formatDisplayPath(workspace.snapshot?.record.root_path ?? '') || t('workbench.workspaceSelect')"
-          @click="toggleWsMenu"
-        >
-          <span
-            class="sm-status-dot"
-            :class="{ 'sm-status-dot--running': isMockRunning }"
-          />
-          <span class="ws-trigger-name">{{ activeWorkspaceLabel }}</span>
-          <ChevronDown :size="14" class="ws-chevron" />
-        </button>
-
-        <Transition name="sm-popover">
-          <div
-            v-if="wsMenuOpen"
-            ref="wsMenuRef"
-            class="popover-menu popover-menu--ws sm-scroll"
-            role="menu"
-            data-tauri-drag-region="false"
-            @scroll="clearHoveredWorkspace"
-          >
-          <div v-if="workspace.workspaces.length === 0" class="popover-empty">
-            {{ t('workbench.noRegisteredWorkspaces') }}
-          </div>
-          <div
-            v-for="item in workspace.workspaces"
-            :key="item.record.id"
-            class="popover-item"
-            :class="{ 'is-selected': item.record.id === workspace.activeWorkspaceId }"
-            role="menuitem"
-            @click="handleSelectWorkspace(item.record.id)"
-            @mouseenter="showWorkspacePathTooltip($event, item.record.id, item.record.root_path)"
-            @mouseleave="clearHoveredWorkspace"
-            @focusin="showWorkspacePathTooltip($event, item.record.id, item.record.root_path)"
-            @focusout="handleWorkspaceFocusOut"
-          >
-            <span
-              class="sm-status-dot"
-              :class="{ 'sm-status-dot--running': item.mock_running }"
-            />
-            <div class="popover-item-meta" :title="formatDisplayPath(item.record.root_path)">
-              <div class="popover-item-title">
-                <span class="truncate">{{ item.record.name || item.record.project_code }}</span>
-                <span v-if="item.mock_running && item.mock_port !== null" class="port-tag sm-mono">
-                  :{{ item.mock_port }}
-                </span>
-              </div>
-              <div class="popover-item-sub sm-mono truncate">
-                {{ item.record.project_code }}
-              </div>
-            </div>
-            <Check
-              v-if="item.record.id === workspace.activeWorkspaceId"
-              :size="14"
-              class="check-icon"
-            />
-            <div class="popover-item-actions">
-              <button
-                type="button"
-                class="item-action-btn"
-                data-testid="ws-reveal-dir-btn"
-                :title="revealDirLabel"
-                :aria-label="revealDirLabel"
-                @click.stop="handleRevealWorkspaceDir(item.record.id)"
-              >
-                <FolderOpen :size="13" />
-              </button>
-              <button
-                type="button"
-                class="item-close-btn"
-                data-testid="ws-remove-btn"
-                :title="t('workbench.workspaceRemove')"
-                :aria-label="t('workbench.workspaceRemove')"
-                @click.stop="handleRemoveWorkspace(item.record.id)"
-              >
-                <X :size="13" />
-              </button>
-            </div>
-          </div>
-          </div>
-        </Transition>
-
-        <Teleport to="body">
-          <div
-            v-if="wsMenuOpen && hoveredWorkspace"
-            class="ws-path-tooltip"
-            role="tooltip"
-            data-tauri-drag-region="false"
-            :style="{ left: `${hoveredWorkspace.left}px`, top: `${hoveredWorkspace.top}px` }"
-          >
-            <div class="ws-path-tooltip-label">{{ t('workbench.workspacePathLabel') }}</div>
-            <div class="ws-path-tooltip-value sm-mono">{{ hoveredWorkspace.rootPath }}</div>
-          </div>
-        </Teleport>
-      </div>
-
-      <button
-        type="button"
-        class="sm-btn sm-btn--ghost sm-btn--icon"
-        :title="t('workbench.workspaceCreate')"
-        :aria-label="t('workbench.workspaceCreate')"
-        @click="workbench.openCreateWorkspaceModal()"
-      >
-        <Plus :size="15" />
-      </button>
-
-      <span class="bar-divider" aria-hidden="true" />
-
-      <!-- Center-Left: Local Single-Port Mock Start/Stop + Port Badge -->
-      <div ref="portDropdownRef" class="mock-control dropdown-anchor">
+      <div ref="gatewayDropdownRef" class="mock-control dropdown-anchor">
         <button
           type="button"
           class="mock-toggle-btn"
-          :class="{ 'is-running': isMockRunning }"
-          :disabled="!workspace.activeWorkspaceId || busyMock"
-          :title="isMockRunning ? t('mock.stop') : t('mock.start')"
-          @click="handleToggleMock"
+          :class="{ 'is-running': isGatewayRunning }"
+          :disabled="storage.gatewayBusy"
+          :title="isGatewayRunning ? t('topbar.gatewayStop') : t('topbar.gatewayStart')"
+          data-testid="topbar-gateway-toggle"
+          @click="handleToggleGateway"
         >
           <span
             class="sm-status-dot"
-            :class="{ 'sm-status-dot--running': isMockRunning }"
+            :class="{ 'sm-status-dot--running': isGatewayRunning }"
           />
-          <Square v-if="isMockRunning" :size="11" />
+          <Square v-if="isGatewayRunning" :size="11" />
           <Play v-else :size="11" />
-          <span>{{ isMockRunning ? t('topbar.stop') : t('topbar.start') }}</span>
+          <span class="gateway-label">{{ t('topbar.gatewayLabel') }}</span>
         </button>
 
         <button
           type="button"
           class="mock-port-btn sm-mono"
-          :class="{ 'is-running': isMockRunning }"
-          :disabled="!workspace.activeWorkspaceId"
-          :title="t('mock.portOverrideTitle')"
-          @click="togglePortPopover"
+          :class="{ 'is-running': isGatewayRunning }"
+          :title="t('topbar.gatewayPortTitle')"
+          data-testid="topbar-gateway-port-btn"
+          @click="toggleGatewayPopover"
         >
-          :{{ displayMockPort }}
+          <span>:{{ displayGatewayPort }}</span>
+          <span
+            v-if="mountedProjects.length > 0"
+            class="gateway-count-pill"
+          >
+            {{ mountedProjects.length }}
+          </span>
+          <ChevronDown :size="12" class="ws-chevron" />
         </button>
 
         <Transition name="sm-popover">
-          <div v-if="portPopoverOpen" class="popover-menu popover-menu--port" data-tauri-drag-region="false">
-          <div class="popover-section-label">{{ t('mock.portOverrideTitle') }}</div>
-          <p class="popover-hint">{{ t('mock.portOverrideHint') }}</p>
-          <div class="port-edit-row">
-            <input
-              v-model="portInput"
-              type="number"
-              min="0"
-              max="65535"
-              class="sm-input sm-mono port-edit-input"
-              @keydown.enter.prevent="handleSavePortOverride"
-            />
-            <button
-              type="button"
-              class="sm-btn sm-btn--primary sm-btn--sm"
-              @click="handleSavePortOverride"
-            >
-              {{ t('mock.portOverrideSave') }}
-            </button>
-          </div>
-          <div v-if="portError" class="popover-error">{{ portError }}</div>
-          <div class="port-edit-actions">
-            <button
-              type="button"
-              class="sm-btn sm-btn--ghost sm-btn--sm"
-              @click="handleResetPortOverride"
-            >
-              {{ t('mock.portOverrideReset') }}
-            </button>
-          </div>
+          <div
+            v-if="gatewayPopoverOpen"
+            class="popover-menu popover-menu--gateway"
+            data-testid="gateway-popover"
+            data-tauri-drag-region="false"
+          >
+            <div class="popover-section-label">{{ t('topbar.gatewayPortTitle') }}</div>
+            <p class="popover-hint">{{ t('topbar.gatewayPortHint', { code: '{code}' }) }}</p>
+            <div class="port-edit-row">
+              <input
+                v-model="portInput"
+                type="number"
+                min="1"
+                max="65535"
+                class="sm-input sm-mono port-edit-input"
+                data-testid="gateway-port-input"
+                @keydown.enter.prevent="handleSaveGatewayPort"
+              />
+              <button
+                type="button"
+                class="sm-btn sm-btn--primary sm-btn--sm"
+                data-testid="gateway-port-save-btn"
+                :disabled="storage.gatewayBusy"
+                @click="handleSaveGatewayPort"
+              >
+                {{ t('topbar.gatewayPortSave') }}
+              </button>
+            </div>
+            <div v-if="portError" class="popover-error">{{ portError }}</div>
+
+            <div class="popover-divider" />
+
+            <div class="popover-section-label">
+              {{ t('topbar.gatewayMountedTitle', { n: mountedProjects.length }) }}
+            </div>
+            <div v-if="mountedProjects.length === 0" class="popover-empty">
+              {{ t('topbar.gatewayNoMounted') }}
+            </div>
+            <div v-else class="popover-list sm-scroll">
+              <div
+                v-for="proj in mountedProjects"
+                :key="proj.record.id"
+                class="popover-item popover-item--compact"
+                @click="handleOpenMockHub"
+              >
+                <span class="sm-status-dot sm-status-dot--running" />
+                <div class="popover-item-meta">
+                  <div class="popover-item-title truncate">
+                    {{ proj.record.name || proj.record.project_code }}
+                  </div>
+                  <div class="popover-item-sub sm-mono truncate">
+                    /mock/{{ proj.record.project_code }}
+                  </div>
+                </div>
+                <span v-if="proj.gateway_port !== null" class="port-tag sm-mono">
+                  :{{ proj.gateway_port }}
+                </span>
+              </div>
+            </div>
+
+            <template v-if="standaloneProjects.length > 0">
+              <div class="popover-divider" />
+              <div class="popover-section-label">
+                {{ t('topbar.gatewayStandaloneTitle', { n: standaloneProjects.length }) }}
+              </div>
+              <div class="popover-list sm-scroll">
+                <div
+                  v-for="proj in standaloneProjects"
+                  :key="`sa-${proj.record.id}`"
+                  class="popover-item popover-item--compact"
+                  @click="handleOpenMockHub"
+                >
+                  <span class="sm-status-dot sm-status-dot--running" />
+                  <div class="popover-item-meta">
+                    <div class="popover-item-title truncate">
+                      {{ proj.record.project_code }}
+                    </div>
+                    <div class="popover-item-sub truncate">
+                      {{
+                        proj.record.standalone_keep_prefix
+                          ? t('topbar.gatewayPrefixKept')
+                          : t('topbar.gatewayDualMatch')
+                      }}
+                    </div>
+                  </div>
+                  <span class="port-tag sm-mono">:{{ proj.standalone_bound_port }}</span>
+                </div>
+              </div>
+            </template>
+
+            <template v-if="gatewayErrors.length > 0">
+              <div class="popover-divider" />
+              <div class="popover-section-label">{{ t('topbar.gatewayProjectErrorsTitle') }}</div>
+              <div v-for="[code, err] in gatewayErrors" :key="code" class="popover-error">
+                <strong class="sm-mono">{{ code }}:</strong>
+                {{ formatHostError(err, workbench.locale) }}
+              </div>
+            </template>
+
+            <div class="popover-footer">
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--sm popover-footer-btn"
+                data-testid="gateway-open-hub-btn"
+                @click="handleOpenMockHub"
+              >
+                <span>{{ t('topbar.gatewayOpenHub') }}</span>
+              </button>
+            </div>
           </div>
         </Transition>
       </div>
     </div>
 
-    <!-- Center: Global Command / API Search Trigger -->
+    <!-- Center Zone: Global Command / Search Trigger -->
     <div class="bar-section bar-section--center">
       <button
         type="button"
         class="command-trigger"
         :title="t('workbench.commandSearch')"
+        data-testid="topbar-command-trigger"
         @click="workbench.setCommandPaletteOpen(true)"
       >
         <Search :size="13" class="command-trigger-icon" />
@@ -577,14 +388,14 @@ function handleOpenEnvManager(): void {
       </button>
     </div>
 
-    <!-- Right: Dual-Track Env Switcher + Import/Export + Split Toggle -->
+    <!-- Right Zone: Runtime Environment Switcher + Server Account / Sync Pill -->
     <div class="bar-section bar-section--right">
       <div ref="envDropdownRef" class="dropdown-anchor">
         <button
           type="button"
           class="env-trigger"
-          :disabled="!workspace.activeWorkspaceId"
           :title="t('debug.environment')"
+          data-testid="topbar-env-trigger"
           @click="toggleEnvMenu"
         >
           <span
@@ -601,100 +412,92 @@ function handleOpenEnvManager(): void {
         </button>
 
         <Transition name="sm-popover">
-          <div v-if="envMenuOpen" class="popover-menu popover-menu--env sm-scroll" role="menu" data-tauri-drag-region="false">
           <div
-            class="popover-item"
-            :class="{ 'is-selected': workspace.activeEnvSlug === null }"
-            role="menuitem"
-            @click="handleSelectEnv(null)"
+            v-if="envMenuOpen"
+            class="popover-menu popover-menu--env sm-scroll"
+            role="menu"
+            data-testid="topbar-env-menu"
+            data-tauri-drag-region="false"
           >
-            <span class="popover-item-title">{{ t('workbench.noEnvSelected') }}</span>
-            <Check v-if="workspace.activeEnvSlug === null" :size="14" class="check-icon" />
-          </div>
-
-          <template v-if="localEnvs.length > 0">
-            <div class="popover-section-label">{{ t('workbench.syncLocalEnvs') }}</div>
             <div
-              v-for="env in localEnvs"
-              :key="env.slug"
               class="popover-item"
-              :class="{ 'is-selected': workspace.activeEnvSlug === env.slug }"
+              :class="{ 'is-selected': activeEnvSlug === null }"
               role="menuitem"
-              @click="handleSelectEnv(env.slug)"
+              @click="handleSelectEnv(null)"
             >
-              <span class="sm-env-pill sm-env-pill--local">{{ t('workbench.envScopeLocal') }}</span>
-              <div class="popover-item-meta">
-                <div class="popover-item-title truncate">{{ env.name }}</div>
-                <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
-              </div>
-              <Check v-if="workspace.activeEnvSlug === env.slug" :size="14" class="check-icon" />
+              <span class="popover-item-title">{{ t('workbench.noEnvSelected') }}</span>
+              <Check v-if="activeEnvSlug === null" :size="14" class="check-icon" />
             </div>
-          </template>
 
-          <template v-if="serverEnvs.length > 0">
-            <div class="popover-section-label">{{ t('workbench.syncServerEnvs') }}</div>
-            <div
-              v-for="env in serverEnvs"
-              :key="env.slug"
-              class="popover-item"
-              :class="{ 'is-selected': workspace.activeEnvSlug === env.slug }"
-              role="menuitem"
-              @click="handleSelectEnv(env.slug)"
-            >
-              <span class="sm-env-pill sm-env-pill--server">{{ t('workbench.envScopeServer') }}</span>
-              <div class="popover-item-meta">
-                <div class="popover-item-title truncate">{{ env.name }}</div>
-                <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
+            <template v-if="localEnvs.length > 0">
+              <div class="popover-section-label">{{ t('workbench.syncLocalEnvs') }}</div>
+              <div
+                v-for="env in localEnvs"
+                :key="env.slug"
+                class="popover-item"
+                :class="{ 'is-selected': activeEnvSlug === env.slug }"
+                role="menuitem"
+                @click="handleSelectEnv(env.slug)"
+              >
+                <span class="sm-env-pill sm-env-pill--local">{{ t('workbench.envScopeLocal') }}</span>
+                <div class="popover-item-meta">
+                  <div class="popover-item-title truncate">{{ env.name }}</div>
+                  <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
+                </div>
+                <Check v-if="activeEnvSlug === env.slug" :size="14" class="check-icon" />
               </div>
-              <Check v-if="workspace.activeEnvSlug === env.slug" :size="14" class="check-icon" />
-            </div>
-          </template>
+            </template>
 
-          <div v-if="workspace.activeWorkspaceId" class="popover-footer">
-            <button
-              type="button"
-              class="sm-btn sm-btn--ghost sm-btn--sm popover-footer-btn"
-              data-testid="env-manage-btn"
-              @click="handleOpenEnvManager"
-            >
-              <Settings2 :size="13" />
-              <span>{{ t('envManager.manageAction') }}</span>
-            </button>
-          </div>
+            <template v-if="serverEnvs.length > 0">
+              <div class="popover-section-label">{{ t('workbench.syncServerEnvs') }}</div>
+              <div
+                v-for="env in serverEnvs"
+                :key="env.slug"
+                class="popover-item"
+                :class="{ 'is-selected': activeEnvSlug === env.slug }"
+                role="menuitem"
+                @click="handleSelectEnv(env.slug)"
+              >
+                <span class="sm-env-pill sm-env-pill--server">{{ t('workbench.envScopeServer') }}</span>
+                <div class="popover-item-meta">
+                  <div class="popover-item-title truncate">{{ env.name }}</div>
+                  <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
+                </div>
+                <Check v-if="activeEnvSlug === env.slug" :size="14" class="check-icon" />
+              </div>
+            </template>
+
+            <div v-if="workspace.activeWorkspaceId" class="popover-footer">
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--sm popover-footer-btn"
+                data-testid="env-manage-btn"
+                @click="handleOpenEnvManager"
+              >
+                <span>{{ t('envManager.manageAction') }}</span>
+              </button>
+            </div>
           </div>
         </Transition>
       </div>
 
       <button
-        v-if="workspace.activeWorkspaceId"
         type="button"
-        class="sync-status-pill"
+        class="account-sync-pill"
         :class="[
-          `sync-status-pill--${syncPillState.tone}`,
+          `account-sync-pill--${accountPillState.tone}`,
           { 'is-active': workbench.activeModule === 'sync' },
         ]"
-        :title="workspace.snapshot?.record.remote_server_url || t('sync.topbarTooltip')"
-        data-testid="topbar-sync-pill"
-        @click="workbench.setActiveModule('sync')"
+        :title="accountPillState.tooltip"
+        data-testid="topbar-server-account-pill"
+        @click="handleOpenAccountOrSync"
       >
-        <AlertTriangle
-          v-if="syncPillState.icon === 'conflict' || syncPillState.icon === 'stale'"
-          :size="12"
-        />
-        <Cloud v-else-if="syncPillState.icon === 'bound'" :size="12" />
-        <RefreshCw v-else :size="12" />
-        <span class="btn-label">{{ syncPillState.label }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="sm-btn sm-btn--ghost import-export-btn"
-        :disabled="!workspace.activeWorkspaceId"
-        :title="t('topbar.importExport')"
-        @click="workbench.setImportExportModalOpen(true)"
-      >
-        <ArrowLeftRight :size="14" />
-        <span class="btn-label">{{ t('topbar.importExport') }}</span>
+        <AlertTriangle v-if="accountPillState.icon === 'warning'" :size="12" />
+        <Cloud v-else-if="accountPillState.icon === 'cloud'" :size="12" />
+        <CloudUpload v-else-if="accountPillState.icon === 'pending'" :size="12" />
+        <RefreshCw v-else-if="storage.profilesLoading" :size="12" />
+        <User v-else :size="12" />
+        <span class="btn-label truncate">{{ accountPillState.label }}</span>
       </button>
     </div>
 
@@ -726,7 +529,7 @@ function handleOpenEnvManager(): void {
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -735,125 +538,51 @@ function handleOpenEnvManager(): void {
   min-width: 0;
 }
 
-.bar-section--left > .dropdown-anchor:first-child {
-  min-width: 0;
-  max-width: 210px;
-}
-
-.bar-section--left > .sm-btn--icon {
-  flex-shrink: 0;
-}
-
 .bar-section--center {
-  flex: 0 0 260px;
-  min-width: 120px;
+  flex: 0 1 320px;
   justify-content: center;
 }
 
 .bar-section--right {
   flex: 1 1 0;
-  min-width: 0;
   justify-content: flex-end;
-}
-
-.bar-section--right > .dropdown-anchor {
-  min-width: 0;
-  max-width: 210px;
-}
-
-.bar-section--right > .sm-btn {
-  flex-shrink: 0;
-}
-
-.bar-divider {
-  width: 1px;
-  height: 18px;
-  flex-shrink: 0;
-  background: var(--sm-wb-border);
-  margin: 0 2px;
 }
 
 .dropdown-anchor {
   position: relative;
-}
-
-.ws-trigger {
-  height: 30px;
-  max-width: 100%;
-  min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 10px;
-  border-radius: var(--sm-wb-radius-sm);
-  border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-input-bg);
-  color: var(--sm-wb-text);
-  font-size: 12.5px;
-  font-weight: 600;
-  transition:
-    border-color var(--sm-wb-ease),
-    background var(--sm-wb-ease),
-    transform var(--sm-wb-ease);
-}
-
-.ws-trigger:hover {
-  border-color: var(--sm-wb-border-strong);
-  background: var(--sm-wb-hover);
-}
-
-.ws-trigger:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-.ws-trigger-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ws-chevron {
-  color: var(--sm-wb-text-muted);
-  flex-shrink: 0;
 }
 
 .mock-control {
   display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
+  align-items: stretch;
+  height: 28px;
   border-radius: var(--sm-wb-radius-sm);
   border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-input-bg);
+  background: var(--sm-wb-bg);
   overflow: visible;
 }
 
 .mock-toggle-btn {
-  height: 28px;
-  min-width: 82px;
   display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
   gap: 6px;
-  padding: 0 9px;
+  padding: 0 10px;
   border: none;
+  border-right: 1px solid var(--sm-wb-border);
   border-radius: var(--sm-wb-radius-sm) 0 0 var(--sm-wb-radius-sm);
   background: transparent;
   color: var(--sm-wb-text-regular);
   font-size: 12px;
-  font-weight: 500;
-  transition:
-    background var(--sm-wb-ease),
-    color var(--sm-wb-ease),
-    transform var(--sm-wb-ease);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .mock-toggle-btn:hover:not(:disabled) {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
-}
-
-.mock-toggle-btn:active:not(:disabled) {
-  transform: scale(0.97);
 }
 
 .mock-toggle-btn.is-running {
@@ -862,62 +591,63 @@ function handleOpenEnvManager(): void {
 }
 
 .mock-port-btn {
-  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 0 8px;
   border: none;
-  border-left: 1px solid var(--sm-wb-border);
   border-radius: 0 var(--sm-wb-radius-sm) var(--sm-wb-radius-sm) 0;
   background: transparent;
   color: var(--sm-wb-text-secondary);
   font-size: 11.5px;
   font-weight: 600;
-  transition:
-    background var(--sm-wb-ease),
-    color var(--sm-wb-ease),
-    transform var(--sm-wb-ease);
+  cursor: pointer;
 }
 
-.mock-port-btn:hover:not(:disabled) {
+.mock-port-btn:hover {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
-}
-
-.mock-port-btn:active:not(:disabled) {
-  transform: scale(0.97);
 }
 
 .mock-port-btn.is-running {
   color: var(--sm-wb-success);
 }
 
+.gateway-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-success-soft);
+  color: var(--sm-wb-success);
+  font-size: 10px;
+  font-weight: 700;
+}
+
 .command-trigger {
   width: 100%;
-  max-width: 260px;
-  min-width: 0;
-  height: 30px;
-  display: flex;
+  max-width: 300px;
+  height: 28px;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 0 10px;
-  border-radius: var(--sm-wb-radius-md);
+  border-radius: var(--sm-wb-radius-sm);
   border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-input-bg);
+  background: var(--sm-wb-bg);
   color: var(--sm-wb-text-muted);
   font-size: 12px;
-  transition:
-    border-color var(--sm-wb-ease),
-    background var(--sm-wb-ease),
-    transform var(--sm-wb-ease);
+  cursor: pointer;
+  transition: border-color var(--sm-wb-ease), background var(--sm-wb-ease);
 }
 
 .command-trigger:hover {
   border-color: var(--sm-wb-border-strong);
   background: var(--sm-wb-hover);
-  color: var(--sm-wb-text-secondary);
-}
-
-.command-trigger:active:not(:disabled) {
-  transform: scale(0.98);
+  color: var(--sm-wb-text-regular);
 }
 
 .command-trigger-icon {
@@ -930,173 +660,166 @@ function handleOpenEnvManager(): void {
 }
 
 .env-trigger {
-  height: 30px;
-  max-width: 100%;
-  min-width: 0;
+  height: 28px;
+  max-width: 210px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 0 9px;
   border-radius: var(--sm-wb-radius-sm);
   border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-input-bg);
+  background: var(--sm-wb-bg);
   color: var(--sm-wb-text-regular);
   font-size: 12px;
-  font-weight: 500;
-  transition:
-    border-color var(--sm-wb-ease),
-    background var(--sm-wb-ease),
-    transform var(--sm-wb-ease);
+  cursor: pointer;
 }
 
-.env-trigger:hover:not(:disabled) {
+.env-trigger:hover {
+  background: var(--sm-wb-hover);
   border-color: var(--sm-wb-border-strong);
+}
+
+.env-trigger-name {
+  min-width: 0;
+  font-weight: 500;
+}
+
+.ws-chevron {
+  flex-shrink: 0;
+  color: var(--sm-wb-text-muted);
+}
+
+.account-sync-pill {
+  height: 28px;
+  max-width: 220px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-radius: var(--sm-wb-radius-pill);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-bg);
+  color: var(--sm-wb-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.account-sync-pill:hover {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
 }
 
-.env-trigger:active:not(:disabled) {
-  transform: scale(0.97);
+.account-sync-pill.is-active {
+  border-color: var(--sm-wb-accent);
 }
 
-.env-trigger-name {
-  max-width: 118px;
+.account-sync-pill--success {
+  color: var(--sm-wb-success);
+  border-color: var(--sm-wb-success-border);
+  background: var(--sm-wb-success-soft);
+}
+
+.account-sync-pill--accent {
+  color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+}
+
+.account-sync-pill--warning {
+  color: var(--sm-wb-warning);
+  background: var(--sm-wb-warning-soft);
+}
+
+.account-sync-pill--danger {
+  color: var(--sm-wb-danger);
+  background: var(--sm-wb-danger-soft);
 }
 
 .popover-menu {
   position: absolute;
   top: calc(100% + 6px);
-  left: 0;
   z-index: var(--sm-wb-z-popover);
-  min-width: 250px;
-  max-height: 340px;
-  overflow-y: auto;
-  padding: 6px;
   border-radius: var(--sm-wb-radius-md);
   border: 1px solid var(--sm-wb-border);
   background: var(--sm-wb-elevated);
   box-shadow: var(--sm-wb-shadow-popover);
-  transform-origin: top left;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.popover-menu--ws {
-  min-width: 280px;
-  max-width: 340px;
+.popover-menu--gateway {
+  left: 0;
+  width: 320px;
 }
 
 .popover-menu--env {
-  left: auto;
   right: 0;
-  min-width: 260px;
-  transform-origin: top right;
-}
-
-.popover-menu--port {
-  min-width: 260px;
-  padding: 10px;
-  transform-origin: top left;
-}
-
-.popover-footer {
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--sm-wb-border);
-}
-
-.popover-footer-btn {
-  width: 100%;
-  justify-content: flex-start;
-}
-
-.sync-status-pill {
-  height: 28px;
-  min-width: 72px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-start;
-  flex-shrink: 0;
-  gap: 5px;
-  padding: 0 9px;
-  border-radius: var(--sm-wb-radius-pill);
-  border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-input-bg);
-  color: var(--sm-wb-text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  transition:
-    border-color var(--sm-wb-ease),
-    background var(--sm-wb-ease),
-    color var(--sm-wb-ease),
-    transform var(--sm-wb-ease);
-}
-
-.import-export-btn {
-  min-width: 126px;
-  justify-content: flex-start;
-}
-
-.sync-status-pill:hover {
-  border-color: var(--sm-wb-border-strong);
-  background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
-}
-
-.sync-status-pill:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-.sync-status-pill.is-active {
-  border-color: var(--sm-wb-accent-border);
-  box-shadow: 0 0 0 1px var(--sm-wb-accent-border);
-}
-
-.sync-status-pill--danger {
-  color: var(--sm-wb-danger);
-  background: var(--sm-wb-danger-soft);
-  border-color: var(--sm-wb-danger-border);
-}
-
-.sync-status-pill--warning {
-  color: var(--sm-wb-warning);
-  background: var(--sm-wb-warning-soft);
-  border-color: var(--sm-wb-warning-border);
-}
-
-.sync-status-pill--accent {
-  color: var(--sm-wb-accent);
-  background: var(--sm-wb-accent-soft);
-  border-color: var(--sm-wb-accent-border);
-}
-
-.sync-status-pill--success {
-  color: var(--sm-wb-success);
-  background: var(--sm-wb-success-soft);
-  border-color: var(--sm-wb-success-border);
+  width: 260px;
+  max-height: 360px;
+  overflow-y: auto;
 }
 
 .popover-section-label {
-  padding: 6px 8px 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
   color: var(--sm-wb-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 4px;
 }
 
 .popover-hint {
-  margin: 0 0 8px;
-  padding: 0 2px;
+  margin: 0;
+  padding: 0 4px;
   font-size: 11.5px;
+  line-height: 1.4;
   color: var(--sm-wb-text-secondary);
-  line-height: 1.45;
+}
+
+.port-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+.port-edit-input {
+  flex: 1 1 auto;
+  height: 28px;
+  font-size: 12px;
+}
+
+.popover-error {
+  padding: 4px 6px;
+  border-radius: var(--sm-wb-radius-sm);
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.popover-divider {
+  height: 1px;
+  background: var(--sm-wb-border);
+  margin: 2px 0;
 }
 
 .popover-empty {
-  padding: 12px 10px;
+  padding: 8px 6px;
   font-size: 12px;
   color: var(--sm-wb-text-muted);
   text-align: center;
+}
+
+.popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 .popover-item {
@@ -1107,12 +830,15 @@ function handleOpenEnvManager(): void {
   border-radius: var(--sm-wb-radius-sm);
   cursor: pointer;
   color: var(--sm-wb-text-regular);
-  transition: background var(--sm-wb-ease);
+  font-size: 12px;
+}
+
+.popover-item--compact {
+  padding: 5px 8px;
 }
 
 .popover-item:hover {
   background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
 }
 
 .popover-item.is-selected {
@@ -1126,11 +852,8 @@ function handleOpenEnvManager(): void {
 }
 
 .popover-item-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 600;
+  color: var(--sm-wb-text);
 }
 
 .popover-item-sub {
@@ -1141,6 +864,8 @@ function handleOpenEnvManager(): void {
 .port-tag {
   font-size: 11px;
   color: var(--sm-wb-success);
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .check-icon {
@@ -1148,104 +873,48 @@ function handleOpenEnvManager(): void {
   flex-shrink: 0;
 }
 
-.popover-item-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
+.popover-footer {
+  padding-top: 4px;
+  border-top: 1px solid var(--sm-wb-border);
 }
 
-.item-action-btn,
-.item-close-btn {
-  width: 24px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
+.popover-footer-btn {
+  width: 100%;
   justify-content: center;
-  border: none;
-  border-radius: var(--sm-wb-radius-xs);
-  background: transparent;
-  color: var(--sm-wb-text-muted);
-  flex-shrink: 0;
-}
-
-.item-action-btn:hover {
-  background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
-}
-
-.item-close-btn:hover {
-  background: var(--sm-wb-danger-soft);
-  color: var(--sm-wb-danger);
-}
-
-.ws-path-tooltip {
-  position: fixed;
-  z-index: var(--sm-wb-z-popover);
-  width: 300px;
-  max-width: calc(100vw - 24px);
-  padding: 8px 10px;
-  border-radius: var(--sm-wb-radius-md);
-  border: 1px solid var(--sm-wb-border-strong);
-  background: var(--sm-wb-elevated);
-  box-shadow: var(--sm-wb-shadow-popover);
-  color: var(--sm-wb-text);
-  pointer-events: none;
-}
-
-.ws-path-tooltip-label {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--sm-wb-text-muted);
-  margin-bottom: 3px;
-}
-
-.ws-path-tooltip-value {
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--sm-wb-text-regular);
-  word-break: break-all;
-}
-
-.port-edit-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.port-edit-input {
-  flex: 1 1 auto;
-  height: 28px;
-}
-
-.port-edit-actions {
-  margin-top: 8px;
-  display: flex;
-  justify-content: flex-end;
-}
-
-.popover-error {
-  margin-top: 6px;
-  font-size: 11.5px;
-  color: var(--sm-wb-danger);
 }
 
 .bar-error-toast {
   position: absolute;
   top: calc(100% + 6px);
   right: 12px;
-  z-index: var(--sm-wb-z-toast);
+  z-index: var(--sm-wb-z-popover);
   max-width: 420px;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-radius: var(--sm-wb-radius-md);
-  border: 1px solid var(--sm-wb-danger-border);
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-danger);
   background: var(--sm-wb-elevated);
   color: var(--sm-wb-danger);
   font-size: 12px;
   box-shadow: var(--sm-wb-shadow-popover);
+}
+
+.item-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: none;
+  border-radius: var(--sm-wb-radius-sm);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.btn-label {
+  min-width: 0;
 }
 
 .truncate {
@@ -1254,26 +923,12 @@ function handleOpenEnvManager(): void {
   white-space: nowrap;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 900px) {
+  .gateway-label {
+    display: none;
+  }
   .bar-section--center {
-    flex: 0 0 190px;
-    min-width: 108px;
-  }
-}
-
-@media (max-width: 980px) {
-  .btn-label {
-    display: none;
-  }
-
-  .sync-status-pill,
-  .import-export-btn {
-    min-width: 0;
-    justify-content: center;
-  }
-
-  .command-trigger .sm-kbd {
-    display: none;
+    flex: 0 1 200px;
   }
 }
 </style>
