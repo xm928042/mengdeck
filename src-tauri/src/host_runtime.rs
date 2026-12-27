@@ -3927,7 +3927,8 @@ impl DesktopHostRuntime {
         })
     }
 
-    /// Relocates the unified `MengDeck` storage root (optionally migrating all files).
+    /// Relocates the unified `MengDeck` storage root (optionally migrating all files),
+    /// rebinding the unified gateway and all active standalone listeners to the new root.
     pub async fn storage_change_root(
         &self,
         target_path: &Path,
@@ -3945,16 +3946,84 @@ impl DesktopHostRuntime {
             used_fallback: false,
             notice: None,
         };
-        // If unified gateway is running, remount projects cleanly from the new storage root.
+
+        // Drain all active standalone listeners so none keep serving the stale old storage root.
+        let had_standalone = {
+            let mut guard = self.inner.standalone_listeners.lock().await;
+            let drained: Vec<StandaloneListenerEntry> =
+                guard.drain().map(|(_, entry)| entry).collect();
+            let had = !drained.is_empty();
+            drop(guard);
+            for entry in drained {
+                entry.shutdown().await;
+            }
+            had
+        };
+
         let gw_running_port = {
             let guard = self.inner.unified_gateway.lock().await;
             guard.as_ref().map(|gw| gw.port)
         };
         if let Some(port) = gw_running_port {
-            let _ = self.gateway_stop().await;
-            let _ = self.gateway_start(Some(port)).await;
+            self.gateway_stop().await?;
+            self.gateway_start(Some(port)).await?;
+        } else if had_standalone {
+            self.rebind_enabled_standalone_listeners(&new_root).await?;
         }
         Ok(status)
+    }
+
+    async fn rebind_enabled_standalone_listeners(
+        &self,
+        storage_root: &Path,
+    ) -> Result<(), DesktopHostError> {
+        let projects = self.inner.db.list_mock_projects().await?;
+        let mut first_err: Option<DesktopHostError> = None;
+        for rec in projects {
+            if !rec.enabled {
+                continue;
+            }
+            let Some(port) = rec.standalone_port else {
+                continue;
+            };
+            let res = async {
+                self.check_standalone_port_available(&rec.id, port).await?;
+                let (project_root, loaded) = self.load_mock_project_dir(storage_root, &rec).await?;
+                gateway_manager::start_standalone_listener(
+                    rec.project_code.clone(),
+                    project_root,
+                    &loaded,
+                    port,
+                    rec.standalone_keep_prefix,
+                    Arc::clone(&self.inner.outbound_policy),
+                    Arc::new(self.inner.vault.clone()),
+                )
+                .await
+            }
+            .await;
+            match res {
+                Ok(entry) => {
+                    let prev = {
+                        let mut guard = self.inner.standalone_listeners.lock().await;
+                        guard.insert(rec.id.clone(), entry)
+                    };
+                    if let Some(old) = prev {
+                        old.shutdown().await;
+                    }
+                    self.set_project_error(&rec.id, None);
+                }
+                Err(err) => {
+                    self.set_project_error(&rec.id, Some(err.clone()));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn configured_unified_gateway_port(&self) -> Result<u16, DesktopHostError> {
@@ -4139,8 +4208,15 @@ impl DesktopHostRuntime {
 
         {
             let mut gw_guard = self.inner.unified_gateway.lock().await;
-            if let Some(old_gw) = gw_guard.take() {
-                old_gw.handle.shutdown().await;
+            // Only drop the existing gateway upfront if rebinding to the exact same non-zero port;
+            // otherwise bind the new port first so TOCTOU conflicts keep the old gateway alive.
+            let old_same_port = gw_guard.as_ref().is_some_and(|old| {
+                target_port != 0 && old.port == target_port
+            });
+            if old_same_port {
+                if let Some(old_gw) = gw_guard.take() {
+                    old_gw.handle.shutdown().await;
+                }
             }
             let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_port);
             let handle = MultiProjectMockGateway::start(
@@ -4189,7 +4265,9 @@ impl DesktopHostRuntime {
                 }
             }
 
-            *gw_guard = Some(gw_state);
+            if let Some(old_gw) = gw_guard.replace(gw_state) {
+                old_gw.handle.shutdown().await;
+            }
         }
 
         // Start standalone listeners for enabled projects that configure `standalone_port`.
@@ -4280,6 +4358,7 @@ impl DesktopHostRuntime {
     }
 
     /// Persists the unified gateway listen port (rejecting `0`) and rebinds atomically if running.
+    /// Keeps the old gateway and old configured port intact on any bind/TOCTOU failure.
     pub async fn gateway_set_port(
         &self,
         port: u16,
@@ -4297,32 +4376,22 @@ impl DesktopHostRuntime {
         }
 
         if running_port.is_some() {
-            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            let probe = tokio::net::TcpListener::bind(bind_addr)
-                .await
-                .map_err(|io_err| {
-                    if io_err.kind() == std::io::ErrorKind::AddrInUse {
-                        DesktopHostError::port_in_use(port)
-                    } else {
-                        DesktopHostError::io(
-                            format!("无法绑定统一网关端口 `{port}`"),
-                            format!("Failed to bind unified gateway port `{port}`"),
-                            io_err,
-                        )
-                    }
-                })?;
-            drop(probe);
+            // Attempt binding the new gateway BEFORE overwriting `unified_gateway_port`.
+            // `gateway_start` binds the new port before tearing down the existing gateway on a
+            // different port, so TOCTOU conflicts keep the old gateway serving uninterrupted.
+            let status = self.gateway_start(Some(port)).await?;
+            self.inner
+                .db
+                .set_app_setting(SETTING_UNIFIED_GATEWAY_PORT, &port.to_string())
+                .await?;
+            return Ok(status);
         }
 
         self.inner
             .db
             .set_app_setting(SETTING_UNIFIED_GATEWAY_PORT, &port.to_string())
             .await?;
-        if running_port.is_some() {
-            self.gateway_start(Some(port)).await
-        } else {
-            self.gateway_status().await
-        }
+        self.gateway_status().await
     }
 
     /// Lists all registered Mock projects enriched with live gateway/standalone status.
@@ -4434,10 +4503,23 @@ impl DesktopHostRuntime {
             last_sync_hashes_json: "{}".to_string(),
             updated_at: now_utc_rfc3339(),
         };
-        let persisted = self.inner.db.upsert_mock_project(&record).await?;
+        let persisted = match self.inner.db.upsert_mock_project(&record).await {
+            Ok(rec) => rec,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&project_root);
+                return Err(err);
+            }
+        };
 
         if let Some(port) = standalone_port {
-            let loaded = self.load_mock_project_dir(&storage_root, &persisted).await?;
+            let loaded = match self.load_mock_project_dir(&storage_root, &persisted).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = self.inner.db.delete_mock_project(&persisted.id).await;
+                    let _ = fs::remove_dir_all(&project_root);
+                    return Err(err);
+                }
+            };
             match gateway_manager::start_standalone_listener(
                 persisted.project_code.clone(),
                 loaded.0,
@@ -4461,12 +4543,26 @@ impl DesktopHostRuntime {
             }
         }
 
-        {
+        let mount_res = {
             let mut gw_guard = self.inner.unified_gateway.lock().await;
             if let Some(gw) = gw_guard.as_mut() {
                 self.mount_project_on_gateway(gw, &storage_root, &persisted)
-                    .await?;
+                    .await
+            } else {
+                Ok(())
             }
+        };
+        if let Err(err) = mount_res {
+            let removed = {
+                let mut guard = self.inner.standalone_listeners.lock().await;
+                guard.remove(&persisted.id)
+            };
+            if let Some(entry) = removed {
+                entry.shutdown().await;
+            }
+            let _ = self.inner.db.delete_mock_project(&persisted.id).await;
+            let _ = fs::remove_dir_all(&project_root);
+            return Err(err);
         }
         self.set_project_error(&persisted.id, None);
         Ok(self.build_mock_project_summary(persisted).await)
@@ -4611,15 +4707,23 @@ impl DesktopHostRuntime {
         let storage_root = self.ensure_storage_root().await?;
         let (project_root, loaded) = self.load_mock_project_dir(&storage_root, &record).await?;
 
+        let old_port = record.standalone_port;
+        let old_keep_prefix = record.standalone_keep_prefix;
+        let prev_running_spec: Option<(u16, bool, String)> = {
+            let guard = self.inner.standalone_listeners.lock().await;
+            guard
+                .get(&record.id)
+                .map(|e| (e.port, e.keep_prefix, e.project_code.clone()))
+        };
+        let mut started_new_entry = false;
+        let mut displaced_entry: Option<StandaloneListenerEntry> = None;
+
         match port {
             None => {
-                let removed = {
+                displaced_entry = {
                     let mut guard = self.inner.standalone_listeners.lock().await;
                     guard.remove(&record.id)
                 };
-                if let Some(entry) = removed {
-                    entry.shutdown().await;
-                }
             }
             Some(target_port) => {
                 self.check_standalone_port_available(&record.id, target_port)
@@ -4650,24 +4754,40 @@ impl DesktopHostRuntime {
                     {
                         Ok(e) => e,
                         Err(err) => {
+                            if let Some((prev_p, prev_keep, prev_code)) = prev_running_spec.clone() {
+                                if prev_p == target_port {
+                                    if let Ok(restored) = gateway_manager::start_standalone_listener(
+                                        prev_code,
+                                        project_root.clone(),
+                                        &loaded,
+                                        prev_p,
+                                        prev_keep,
+                                        Arc::clone(&self.inner.outbound_policy),
+                                        Arc::new(self.inner.vault.clone()),
+                                    )
+                                    .await
+                                    {
+                                        let mut guard = self.inner.standalone_listeners.lock().await;
+                                        guard.insert(record.id.clone(), restored);
+                                    }
+                                }
+                            }
                             self.set_project_error(&record.id, Some(err.clone()));
                             return Err(err);
                         }
                     };
-                    let prev = {
+                    displaced_entry = {
                         let mut guard = self.inner.standalone_listeners.lock().await;
                         guard.insert(record.id.clone(), entry)
                     };
-                    if let Some(old) = prev {
-                        old.shutdown().await;
-                    }
+                    started_new_entry = true;
                 }
             }
         }
 
         let manifest_root = project_root.clone();
         let tracker = self.inner.watcher.tracker();
-        tokio::task::spawn_blocking(move || {
+        let manifest_res = tokio::task::spawn_blocking(move || {
             workspace_store::update_manifest_standalone_options(
                 &manifest_root,
                 port,
@@ -4681,18 +4801,101 @@ impl DesktopHostRuntime {
                 format!("更新独立端口配置任务异常中断：{err}"),
                 format!("Standalone manifest update task panicked: {err}"),
             )
-        })??;
+        })
+        .and_then(|r| r);
+
+        if let Err(err) = manifest_res {
+            self.rollback_standalone_change(
+                &record.id,
+                started_new_entry,
+                displaced_entry,
+                prev_running_spec,
+                &project_root,
+                &loaded,
+            )
+            .await;
+            return Err(err);
+        }
 
         record.standalone_port = port;
         record.standalone_keep_prefix = keep_prefix;
         record.updated_at = now_utc_rfc3339();
-        let persisted = self.inner.db.upsert_mock_project(&record).await?;
+        let persisted = match self.inner.db.upsert_mock_project(&record).await {
+            Ok(p) => p,
+            Err(err) => {
+                let restore_root = project_root.clone();
+                let restore_tracker = self.inner.watcher.tracker();
+                let _ = tokio::task::spawn_blocking(move || {
+                    workspace_store::update_manifest_standalone_options(
+                        &restore_root,
+                        old_port,
+                        old_keep_prefix,
+                        Some(&restore_tracker),
+                    )
+                })
+                .await;
+                self.rollback_standalone_change(
+                    &record.id,
+                    started_new_entry,
+                    displaced_entry,
+                    prev_running_spec,
+                    &project_root,
+                    &loaded,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        if let Some(old) = displaced_entry {
+            old.shutdown().await;
+        }
         self.set_project_error(&persisted.id, None);
         Ok(self.build_mock_project_summary(persisted).await)
     }
 
+    async fn rollback_standalone_change(
+        &self,
+        project_id: &str,
+        started_new_entry: bool,
+        displaced_entry: Option<StandaloneListenerEntry>,
+        prev_running_spec: Option<(u16, bool, String)>,
+        project_root: &Path,
+        loaded: &WorkspaceLoadResult,
+    ) {
+        if started_new_entry {
+            let new_entry = {
+                let mut guard = self.inner.standalone_listeners.lock().await;
+                guard.remove(project_id)
+            };
+            if let Some(entry) = new_entry {
+                entry.shutdown().await;
+            }
+        }
+        if let Some(old) = displaced_entry {
+            let mut guard = self.inner.standalone_listeners.lock().await;
+            guard.insert(project_id.to_string(), old);
+        } else if let Some((prev_p, prev_keep, prev_code)) = prev_running_spec {
+            if let Ok(restored) = gateway_manager::start_standalone_listener(
+                prev_code,
+                project_root.to_path_buf(),
+                loaded,
+                prev_p,
+                prev_keep,
+                Arc::clone(&self.inner.outbound_policy),
+                Arc::new(self.inner.vault.clone()),
+            )
+            .await
+            {
+                let mut guard = self.inner.standalone_listeners.lock().await;
+                guard.insert(project_id.to_string(), restored);
+            }
+        }
+    }
+
     /// Imports a legacy `simmock.project.json` folder into `<storage_root>/projects/` without
-    /// modifying the source directory. Mount/port conflicts are isolated to `last_error`.
+    /// modifying the source directory. Starts the project's `standalone_port` if configured
+    /// (rolling back the imported copy and DB row on standalone port conflict), and isolates
+    /// unified-gateway duplicate `project_code` conflicts to `last_error`.
     pub async fn mock_project_import_legacy(
         &self,
         source_dir: &Path,
@@ -4704,8 +4907,45 @@ impl DesktopHostRuntime {
             .storage_manager
             .import_legacy_project(&self.inner.db, source_dir)
             .await?;
+        let copied_root = storage_root.join(&persisted.relative_path);
 
         if persisted.enabled {
+            if let Some(port) = persisted.standalone_port {
+                let standalone_res = async {
+                    gateway_manager::validate_nonzero_port(
+                        port,
+                        "独立监听端口",
+                        "Standalone port",
+                    )?;
+                    self.check_standalone_port_available(&persisted.id, port)
+                        .await?;
+                    let (project_root, loaded) =
+                        self.load_mock_project_dir(&storage_root, &persisted).await?;
+                    gateway_manager::start_standalone_listener(
+                        persisted.project_code.clone(),
+                        project_root,
+                        &loaded,
+                        port,
+                        persisted.standalone_keep_prefix,
+                        Arc::clone(&self.inner.outbound_policy),
+                        Arc::new(self.inner.vault.clone()),
+                    )
+                    .await
+                }
+                .await;
+                match standalone_res {
+                    Ok(entry) => {
+                        let mut guard = self.inner.standalone_listeners.lock().await;
+                        guard.insert(persisted.id.clone(), entry);
+                    }
+                    Err(err) => {
+                        let _ = self.inner.db.delete_mock_project(&persisted.id).await;
+                        let _ = fs::remove_dir_all(&copied_root);
+                        return Err(err);
+                    }
+                }
+            }
+
             let mount_res = {
                 let mut gw_guard = self.inner.unified_gateway.lock().await;
                 if let Some(gw) = gw_guard.as_mut() {
@@ -4786,11 +5026,12 @@ impl DesktopHostRuntime {
         personal_domain::save_personal_bank_set(&storage_root, &self.inner.db, set).await
     }
 
-    /// Deletes a Personal Domain Data Bank variable set (built-in `global` is protected).
+    /// Deletes a Personal Domain Data Bank variable set (built-in `global` is protected) and
+    /// clears any cached local runtime overrides for that slug.
     pub async fn personal_bank_set_delete(&self, slug: &str) -> Result<bool, DesktopHostError> {
         let storage_root = self.ensure_storage_root().await?;
         let owned = slug.to_string();
-        tokio::task::spawn_blocking(move || {
+        let deleted = tokio::task::spawn_blocking(move || {
             personal_domain::delete_personal_bank_set(&storage_root, &owned)
         })
         .await
@@ -4799,7 +5040,16 @@ impl DesktopHostRuntime {
                 format!("删除个人变量集任务异常中断：{err}"),
                 format!("Personal bank set delete task panicked: {err}"),
             )
-        })?
+        })??;
+        if deleted {
+            personal_domain::remove_runtime_overrides_for_set(
+                &self.inner.db,
+                personal_domain::SETTING_RUNTIME_VAR_OVERRIDES_PERSONAL,
+                slug,
+            )
+            .await?;
+        }
+        Ok(deleted)
     }
 
     /// Executes a Personal Domain Data Bank operation with local runtime capture persistence.
@@ -11260,6 +11510,506 @@ service Greeter {
         assert_eq!(before_proj_hash, after_proj_hash);
 
         echo_task.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_h2_grpc_proxy_and_fail_closed_hop_guard() {
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        let proj = runtime
+            .mock_project_create("proj_h2", "H2 gRPC", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_h2");
+        let proj_root = storage_root.join(&proj.record.relative_path);
+        let mut project = workspace_store::create_default_project("proj_h2", "H2 gRPC", 9000);
+        project.project.base_path = "/api".to_string();
+        project.assets_manifest.push(AssetManifestEntry {
+            asset_key: "proto-greeter".to_string(),
+            kind: AssetKind::Proto,
+            relative_path: "protos/greeter.proto".to_string(),
+            mime_type: "text/plain".to_string(),
+            sha256: "0".repeat(64),
+            size_bytes: GREETER_PROTO.len() as u64,
+        });
+        fs::create_dir_all(proj_root.join("protos")).expect("mkdir protos");
+        fs::write(proj_root.join("protos/greeter.proto"), GREETER_PROTO).expect("write proto");
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Grpc,
+            directory_path: String::new(),
+            method: "POST".to_string(),
+            path: "/demo.Greeter/SayHello".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "SayHello".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: Some(GrpcMethodSpec {
+                proto_asset_key: "proto-greeter".to_string(),
+                service: "demo.Greeter".to_string(),
+                method_name: "SayHello".to_string(),
+                call_type: GrpcCallType::Unary,
+                use_reflection: false,
+            }),
+            assertions: Vec::new(),
+            examples: vec![default_stub(
+                "ok",
+                200,
+                r#"{"message":"hi ${req.body.name}"}"#,
+            )],
+        });
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/hop".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Hop Echo".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub(
+                "ok",
+                200,
+                r#"{"hop":"${req.headers['x-simmock-hop']}"}"#,
+            )],
+        });
+        workspace_store::save_workspace(&proj_root, &project, None).expect("save proj_h2");
+
+        let standalone_port = pick_free_local_port();
+        runtime
+            .mock_project_set_standalone(&proj.record.id, Some(standalone_port), false)
+            .await
+            .expect("bind standalone h2 proxy");
+
+        let client = reqwest::Client::new();
+        // Non-numeric x-simmock-hop must fail closed with 403 outbound.self_loop.
+        let bad_hop = client
+            .get(format!("http://127.0.0.1:{standalone_port}/api/hop"))
+            .header("x-simmock-hop", "abc")
+            .send()
+            .await
+            .expect("send bad hop");
+        assert_eq!(bad_hop.status(), 403);
+        let bad_json: Value = bad_hop.json().await.expect("parse bad hop error");
+        assert_eq!(bad_json["error"]["code"], "outbound.self_loop");
+
+        // Valid hop count is incremented on forward to backend.
+        let ok_hop: Value = client
+            .get(format!("http://127.0.0.1:{standalone_port}/api/hop"))
+            .header("x-simmock-hop", "2")
+            .send()
+            .await
+            .expect("send hop=2")
+            .json()
+            .await
+            .expect("parse hop echo");
+        assert_eq!(ok_hop, json!({ "hop": "3" }));
+
+        // HTTP/2 prior-knowledge gRPC call through keep_prefix = false strips ONLY /mock/proj_h2
+        // while preserving /api base_path.
+        let grpc_res = runtime
+            .execute_grpc(
+                None,
+                DebugGrpcRequest {
+                    endpoint: format!("http://127.0.0.1:{standalone_port}/mock/proj_h2/api"),
+                    service: "demo.Greeter".to_string(),
+                    method_name: "SayHello".to_string(),
+                    call_type: GrpcCallType::Unary,
+                    request_messages: vec![json!({ "name": "MengDeck" })],
+                    inline_proto_sources: BTreeMap::from([(
+                        "protos/greeter.proto".to_string(),
+                        GREETER_PROTO.to_string(),
+                    )]),
+                    ..DebugGrpcRequest::default()
+                },
+            )
+            .await;
+        // Also verify direct HTTP/2 request via hyper h2c client to /mock/proj_h2/api/hop.
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", standalone_port))
+            .await
+            .expect("connect h2c standalone");
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .expect("h2c handshake");
+        let h2_driver = tokio::spawn(conn);
+        let h2_req = http::Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri(format!(
+                "http://127.0.0.1:{standalone_port}/mock/proj_h2/api/hop"
+            ))
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .expect("build h2 req");
+        let h2_resp = sender.send_request(h2_req).await.expect("send h2 req");
+        assert_eq!(h2_resp.status(), 200);
+        let h2_bytes = http_body_util::BodyExt::collect(h2_resp.into_body())
+            .await
+            .expect("collect h2 body")
+            .to_bytes();
+        let h2_json: Value = serde_json::from_slice(&h2_bytes).expect("parse h2 json");
+        assert_eq!(h2_json, json!({ "hop": "1" }));
+        h2_driver.abort();
+
+        let grpc_resp = grpc_res.expect("gRPC HTTP/2 call through standalone keep_prefix=false");
+        assert_eq!(grpc_resp.grpc_status, 0);
+        assert_eq!(
+            grpc_resp.response_messages,
+            vec![json!({ "message": "hi MengDeck" })]
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn storage_change_root_rebinds_standalone_and_gateway_set_port_keeps_old_on_conflict() {
+        let (dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        let proj = runtime
+            .mock_project_create("proj_mv", "Move", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_mv");
+        write_simple_http_mock_project(
+            &storage_root,
+            &proj.record.relative_path,
+            "proj_mv",
+            "/api",
+            "/ping",
+            r#"{"root":"old"}"#,
+            None,
+            true,
+        );
+
+        let standalone_port = pick_free_local_port();
+        runtime
+            .mock_project_set_standalone(&proj.record.id, Some(standalone_port), false)
+            .await
+            .expect("bind standalone");
+
+        let client = reqwest::Client::new();
+        let old_body: Value = client
+            .get(format!("http://127.0.0.1:{standalone_port}/api/ping"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(old_body, json!({ "root": "old" }));
+
+        // Relocate root with migrate=true, then mutate ONLY the new root file.
+        let new_root = dir.path().join("migrated-mengdeck");
+        runtime
+            .storage_change_root(&new_root, true)
+            .await
+            .expect("change storage root with migrate");
+        write_simple_http_mock_project(
+            &new_root,
+            &proj.record.relative_path,
+            "proj_mv",
+            "/api",
+            "/ping",
+            r#"{"root":"new"}"#,
+            Some(standalone_port),
+            false,
+        );
+        // Trigger standalone rebind via storage_change_root without migrate onto same root?
+        // Verify directly by switching to a third migrated root with the updated file.
+        let third_root = dir.path().join("migrated-mengdeck-2");
+        runtime
+            .storage_change_root(&third_root, true)
+            .await
+            .expect("rebind standalone to third root");
+        let new_body: Value = client
+            .get(format!("http://127.0.0.1:{standalone_port}/api/ping"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            new_body,
+            json!({ "root": "new" }),
+            "standalone listener must serve from relocated storage root"
+        );
+
+        // gateway_set_port conflict must keep old configured port & old gateway alive.
+        let gw_port = pick_free_local_port();
+        runtime
+            .gateway_set_port(gw_port)
+            .await
+            .expect("persist gw port");
+        runtime
+            .gateway_start(None)
+            .await
+            .expect("start unified gateway on configured port");
+
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupy port");
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let conflict = runtime
+            .gateway_set_port(occupied_port)
+            .await
+            .expect_err("occupied gateway port must fail");
+        assert_eq!(conflict.code, "desktop.port_in_use");
+        drop(occupied);
+
+        let st = runtime.gateway_status().await.expect("gateway status");
+        assert!(st.running);
+        assert_eq!(st.port, gw_port);
+        assert_eq!(st.bound_port, Some(gw_port));
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{gw_port}/mock/proj_mv/api/ping"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn personal_bank_set_delete_clears_overrides_and_skips_secret_like_captures() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, runtime, _storage_root) = setup_runtime_with_storage().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo server");
+        let echo_port = listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":"safe-val","short_smp":"smp_12345678","pref_smp":"my_smp_0123456789abcdef","bearer":"Bearer abcdefgh1234"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let set_def = simmock_protocol::BankVariableSetSpec {
+            slug: "ephemeral_set".to_string(),
+            name: "Ephemeral".to_string(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![
+                simmock_protocol::BankVariableSpec {
+                    key: "ok".to_string(),
+                    name: "ok".to_string(),
+                    value: Some("init".to_string()),
+                    is_secret: false,
+                    source: "manual".to_string(),
+                },
+                simmock_protocol::BankVariableSpec {
+                    key: "short_smp".to_string(),
+                    name: "short_smp".to_string(),
+                    value: None,
+                    is_secret: false,
+                    source: "manual".to_string(),
+                },
+                simmock_protocol::BankVariableSpec {
+                    key: "pref_smp".to_string(),
+                    name: "pref_smp".to_string(),
+                    value: None,
+                    is_secret: false,
+                    source: "manual".to_string(),
+                },
+                simmock_protocol::BankVariableSpec {
+                    key: "bearer".to_string(),
+                    name: "bearer".to_string(),
+                    value: None,
+                    is_secret: false,
+                    source: "manual".to_string(),
+                },
+            ],
+            operations: vec![BankOperationSpec {
+                key: "pull-all".to_string(),
+                name: "Pull All".to_string(),
+                op_type: BankOperationType::HttpCall,
+                datasource_key: String::new(),
+                sql_text: None,
+                redis_command: None,
+                redis_args: None,
+                http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                    method: "GET".to_string(),
+                    url: format!("http://127.0.0.1:{echo_port}/tokens"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(3_000),
+                    follow_redirects: false,
+                }),
+                timeout_ms: 3_000,
+                max_rows: None,
+                is_write: false,
+                capture_rules: vec![
+                    CaptureRuleSpec {
+                        var: "ok".to_string(),
+                        path: "$.body.ok".to_string(),
+                        regex: None,
+                        target_set_slug: Some("ephemeral_set".to_string()),
+                    },
+                    CaptureRuleSpec {
+                        var: "short_smp".to_string(),
+                        path: "$.body.short_smp".to_string(),
+                        regex: None,
+                        target_set_slug: Some("ephemeral_set".to_string()),
+                    },
+                    CaptureRuleSpec {
+                        var: "pref_smp".to_string(),
+                        path: "$.body.pref_smp".to_string(),
+                        regex: None,
+                        target_set_slug: Some("ephemeral_set".to_string()),
+                    },
+                    CaptureRuleSpec {
+                        var: "bearer".to_string(),
+                        path: "$.body.bearer".to_string(),
+                        regex: None,
+                        target_set_slug: Some("ephemeral_set".to_string()),
+                    },
+                ],
+            }],
+        };
+
+        runtime
+            .personal_bank_set_save(set_def.clone())
+            .await
+            .expect("save ephemeral_set");
+        // Must succeed even though response contains smp_* and Bearer literals (skipped safely).
+        runtime
+            .personal_bank_op_run("ephemeral_set", "pull-all", None, BTreeMap::new())
+            .await
+            .expect("op run skips forbidden secret literals without crashing");
+
+        let sets_after_run = runtime.personal_bank_set_list().await.unwrap();
+        let eph = sets_after_run
+            .iter()
+            .find(|s| s.slug == "ephemeral_set")
+            .unwrap();
+        assert_eq!(
+            eph.variables.iter().find(|v| v.key == "ok").unwrap().value.as_deref(),
+            Some("safe-val")
+        );
+        for blocked_key in ["short_smp", "pref_smp", "bearer"] {
+            assert_eq!(
+                eph.variables
+                    .iter()
+                    .find(|v| v.key == blocked_key)
+                    .unwrap()
+                    .value,
+                None,
+                "{blocked_key} must never persist in SQLite runtime overrides"
+            );
+        }
+
+        // Delete & recreate with same slug must NOT resurrect old runtime override `"safe-val"`.
+        assert!(runtime
+            .personal_bank_set_delete("ephemeral_set")
+            .await
+            .expect("delete ephemeral_set"));
+        runtime
+            .personal_bank_set_save(set_def)
+            .await
+            .expect("recreate ephemeral_set");
+        let sets_recreated = runtime.personal_bank_set_list().await.unwrap();
+        let eph2 = sets_recreated
+            .iter()
+            .find(|s| s.slug == "ephemeral_set")
+            .unwrap();
+        assert_eq!(
+            eph2.variables.iter().find(|v| v.key == "ok").unwrap().value.as_deref(),
+            Some("init"),
+            "deleted set overrides must not resurrect on recreate"
+        );
+
+        echo_task.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn mock_project_import_legacy_starts_standalone_and_rolls_back_on_conflict() {
+        let (dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        let legacy_ok_dir = dir.path().join("legacy-ok");
+        let standalone_port = pick_free_local_port();
+        write_simple_http_mock_project(
+            dir.path(),
+            "legacy-ok",
+            "legacy_ok",
+            "/api",
+            "/ping",
+            r#"{"legacy":"ok"}"#,
+            Some(standalone_port),
+            false,
+        );
+
+        let imported = runtime
+            .mock_project_import_legacy(&legacy_ok_dir)
+            .await
+            .expect("import legacy project with standalone port");
+        assert_eq!(imported.standalone_bound_port, Some(standalone_port));
+
+        let resp: Value = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{standalone_port}/api/ping"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp, json!({ "legacy": "ok" }));
+
+        // Conflict case: occupied standalone port rolls back DB row and copied directory.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupy port");
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let legacy_bad_dir = dir.path().join("legacy-conflict");
+        write_simple_http_mock_project(
+            dir.path(),
+            "legacy-conflict",
+            "legacy_bad",
+            "/api",
+            "/ping",
+            r#"{"legacy":"bad"}"#,
+            Some(occupied_port),
+            false,
+        );
+        let err = runtime
+            .mock_project_import_legacy(&legacy_bad_dir)
+            .await
+            .expect_err("legacy import with occupied standalone port must fail");
+        assert_eq!(err.code, "desktop.port_in_use");
+        drop(occupied);
+
+        let projects = runtime.mock_project_list().await.unwrap();
+        assert!(
+            projects.iter().all(|p| p.record.project_code != "legacy_bad"),
+            "failed legacy import must roll back mock_projects DB row"
+        );
+        assert!(
+            !storage_root.join("projects/legacy_bad").exists(),
+            "failed legacy import must remove copied project directory"
+        );
+
         runtime.shutdown_all().await;
     }
 }

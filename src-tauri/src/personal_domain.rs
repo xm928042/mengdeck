@@ -217,6 +217,26 @@ pub async fn prune_runtime_overrides_for_saved_set(
     Ok(())
 }
 
+/// Removes all cached runtime overrides for a deleted bank variable set so recreating a set
+/// with the same slug never resurrects stale runtime values.
+pub async fn remove_runtime_overrides_for_set(
+    db: &RuntimeDb,
+    setting_key: &str,
+    slug: &str,
+) -> Result<(), DesktopHostError> {
+    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
+    if overrides.remove(slug.trim()).is_some() {
+        let encoded = serde_json::to_string(&overrides).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化运行时变量覆盖失败：{err}"),
+                format!("Failed to encode runtime var overrides: {err}"),
+            )
+        })?;
+        db.set_app_setting(setting_key, &encoded).await?;
+    }
+    Ok(())
+}
+
 fn json_value_to_bank_string(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
@@ -225,29 +245,37 @@ fn json_value_to_bank_string(val: &Value) -> String {
     }
 }
 
+fn contains_bearer_literal(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("bearer ") {
+        let prev_ok = pos == 0
+            || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let after = rest[pos + "bearer ".len()..].trim_start();
+        if prev_ok
+            && !after.is_empty()
+            && !after.starts_with("${")
+            && !after.starts_with("{{")
+        {
+            let tok_len = after
+                .bytes()
+                .take_while(|b| !b.is_ascii_whitespace())
+                .count();
+            if tok_len >= 8 {
+                return true;
+            }
+        }
+        rest = &rest[pos + "bearer ".len()..];
+    }
+    false
+}
+
 fn contains_forbidden_plaintext_secret(raw: &str) -> bool {
     let upper = raw.to_ascii_uppercase();
     if upper.contains("BEGIN ") && upper.contains("PRIVATE KEY") {
         return true;
     }
-    for prefix in ["smp_", "smu_"] {
-        let mut rest = raw;
-        while let Some(pos) = rest.find(prefix) {
-            let before_ok = pos == 0
-                || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                    && rest.as_bytes()[pos - 1] != b'_';
-            let tail = &rest[pos + prefix.len()..];
-            let token_len = tail
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                .count();
-            if before_ok && token_len >= 12 {
-                return true;
-            }
-            rest = &rest[pos + prefix.len()..];
-        }
-    }
-    false
+    crate::runtime_db::contains_smp_token(raw) || contains_bearer_literal(raw)
 }
 
 fn validate_personal_env_slug(slug: &str) -> Result<String, DesktopHostError> {

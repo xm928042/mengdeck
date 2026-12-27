@@ -29,7 +29,8 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use serde::{Deserialize, Serialize};
 use simmock_runner::{
     MockServerConfig, MockServerHandle, MultiProjectGatewayHandle, MultiProjectMockGateway,
@@ -48,6 +49,8 @@ pub const DEFAULT_UNIFIED_GATEWAY_PORT: u16 = 9000;
 
 const MAX_PROXY_HOPS: u32 = 5;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const INTERNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const HEADER_X_SIMMOCK_HOP: &str = "x-simmock-hop";
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -343,6 +346,11 @@ pub(crate) async fn start_standalone_listener(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                }
                 continue;
             };
 
@@ -353,17 +361,28 @@ pub(crate) async fn start_standalone_listener(
             tokio::spawn(async move {
                 let _conn_guard = conn_drain_tx;
                 let io = TokioIo::new(stream);
+                let service_drain_tx = _conn_guard.clone();
+                let service_shutdown_rx = conn_shutdown_rx.clone();
                 let service = service_fn(move |req: Request<Incoming>| {
                     let code = code_for_conn.clone();
+                    let req_drain = service_drain_tx.clone();
+                    let req_shutdown = service_shutdown_rx.clone();
                     async move {
                         Ok::<Response<ProxyBody>, Infallible>(
-                            forward_stripped_request(req, backend_addr, &code, bound_port).await,
+                            forward_stripped_request(
+                                req,
+                                backend_addr,
+                                &code,
+                                bound_port,
+                                req_drain,
+                                req_shutdown,
+                            )
+                            .await,
                         )
                     }
                 });
-                let conn = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, service)
-                    .with_upgrades();
+                let builder = AutoServerBuilder::new(TokioExecutor::new());
+                let conn = builder.serve_connection_with_upgrades(io, service);
                 tokio::pin!(conn);
 
                 tokio::select! {
@@ -447,7 +466,7 @@ fn is_upgrade_request(headers: &HeaderMap) -> bool {
     has_upgrade_hdr && conn_mentions_upgrade
 }
 
-fn strip_hop_by_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool, is_h2: bool) {
     let mut custom_hops: Vec<HeaderName> = Vec::new();
     for val in headers.get_all(CONNECTION) {
         if let Ok(raw) = val.to_str() {
@@ -469,17 +488,35 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
         headers.remove(CONNECTION);
         headers.remove(UPGRADE);
     }
-    for hdr in [
-        PROXY_AUTHENTICATE,
-        PROXY_AUTHORIZATION,
-        TE,
-        TRAILER,
-        TRANSFER_ENCODING,
-    ] {
+    for hdr in [PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TRANSFER_ENCODING] {
         headers.remove(hdr);
     }
     headers.remove("keep-alive");
-    headers.remove("trailers");
+    if is_h2 {
+        // HTTP/2 allows `te: trailers` (required by gRPC) and forbids other `te` values.
+        let keep_te_trailers = headers
+            .get_all(TE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.trim().eq_ignore_ascii_case("trailers"));
+        if !keep_te_trailers {
+            headers.remove(TE);
+        }
+    } else {
+        headers.remove(TE);
+        headers.remove(TRAILER);
+        headers.remove("trailers");
+    }
+}
+
+fn parse_incoming_hop_fail_closed(headers: &HeaderMap) -> u32 {
+    let Some(raw) = headers.get(HEADER_X_SIMMOCK_HOP) else {
+        return 0;
+    };
+    let Ok(text) = raw.to_str() else {
+        return u32::MAX;
+    };
+    text.trim().parse::<u32>().unwrap_or(u32::MAX)
 }
 
 async fn forward_stripped_request(
@@ -487,61 +524,79 @@ async fn forward_stripped_request(
     backend_addr: SocketAddr,
     project_code: &str,
     standalone_port: u16,
+    drain_tx: mpsc::Sender<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
-    if let Some(hop) = req
-        .headers()
-        .get(HEADER_X_SIMMOCK_HOP)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
-        if hop >= MAX_PROXY_HOPS {
-            return error_json_response(
-                StatusCode::FORBIDDEN,
-                "outbound.self_loop_blocked",
-                &format!(
-                    "独立端口 {standalone_port} 透传跳数 ({hop}) 已达上限 ({MAX_PROXY_HOPS})，已阻断递归环路"
-                ),
-                &format!(
-                    "Standalone port {standalone_port} passthrough hop count ({hop}) reached max ({MAX_PROXY_HOPS}); loop blocked"
-                ),
-            );
-        }
+    let hop = parse_incoming_hop_fail_closed(req.headers());
+    if hop >= MAX_PROXY_HOPS {
+        return error_json_response(
+            StatusCode::FORBIDDEN,
+            "outbound.self_loop",
+            &format!(
+                "独立端口 {standalone_port} 透传跳数 ({hop}) 非法或已达上限 ({MAX_PROXY_HOPS})，已阻断递归环路"
+            ),
+            &format!(
+                "Standalone port {standalone_port} passthrough hop count ({hop}) is invalid or reached max ({MAX_PROXY_HOPS}); loop blocked"
+            ),
+        );
     }
+    let next_hop = hop.saturating_add(1);
 
+    let is_h2 = req.version() == http::Version::HTTP_2;
     let raw_path = req.uri().path();
     let stripped_path = strip_mock_project_prefix(raw_path, project_code);
     let new_path_and_query = match req.uri().query() {
         Some(q) => format!("{stripped_path}?{q}"),
         None => stripped_path,
     };
-    let new_uri: Uri = match new_path_and_query.parse() {
-        Ok(u) => u,
-        Err(err) => {
-            return error_json_response(
-                StatusCode::BAD_REQUEST,
-                "desktop.invalid_input",
-                &format!("无法构造转发请求路径：{err}"),
-                &format!("Failed to build forwarded URI: {err}"),
-            );
-        }
-    };
+    let new_uri: Uri = if is_h2 {
+        let authority = req
+            .uri()
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .or_else(|| {
+                req.headers()
+                    .get(HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| backend_addr.to_string());
+        format!("http://{authority}{new_path_and_query}").parse()
+    } else {
+        new_path_and_query.parse()
+    }
+    .unwrap_or_else(|_| Uri::from_static("/__invalid__"));
+    if new_uri.path() == "/__invalid__" && new_path_and_query != "/__invalid__" {
+        return error_json_response(
+            StatusCode::BAD_REQUEST,
+            "desktop.invalid_input",
+            "无法构造转发请求路径",
+            "Failed to build forwarded URI",
+        );
+    }
 
-    let want_upgrade = is_upgrade_request(req.headers());
+    let want_upgrade = !is_h2 && is_upgrade_request(req.headers());
     let req_upgrade_future = want_upgrade.then(|| hyper::upgrade::on(&mut req));
 
     let (mut parts, body) = req.into_parts();
     parts.uri = new_uri;
-    strip_hop_by_hop_headers(&mut parts.headers, want_upgrade);
-    if !parts.headers.contains_key(HOST) {
+    strip_hop_by_hop_headers(&mut parts.headers, want_upgrade, is_h2);
+    if let Ok(hv) = http::HeaderValue::from_str(&next_hop.to_string()) {
+        parts.headers.insert(HEADER_X_SIMMOCK_HOP, hv);
+    }
+    if is_h2 {
+        // HTTP/2 carries authority in `:authority`; omit legacy `Host` header to avoid clashes.
+        parts.headers.remove(HOST);
+    } else if !parts.headers.contains_key(HOST) {
         if let Ok(hv) = http::HeaderValue::from_str(&backend_addr.to_string()) {
             parts.headers.insert(HOST, hv);
         }
     }
     let outbound_req = Request::from_parts(parts, body);
 
-    let stream = match TcpStream::connect(backend_addr).await {
-        Ok(s) => s,
-        Err(err) => {
+    let stream = match tokio::time::timeout(INTERNAL_CONNECT_TIMEOUT, TcpStream::connect(backend_addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
             return error_json_response(
                 StatusCode::BAD_GATEWAY,
                 "runner.connect_failed",
@@ -549,12 +604,74 @@ async fn forward_stripped_request(
                 &format!("Failed to connect to internal Mock backend: {err}"),
             );
         }
+        Err(_) => {
+            return error_json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "runner.connect_timeout",
+                "连接内部 Mock 后端超时",
+                "Timed out connecting to internal Mock backend",
+            );
+        }
     };
 
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    if is_h2 {
+        let (mut sender, conn) = match tokio::time::timeout(
+            INTERNAL_CONNECT_TIMEOUT,
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                return error_json_response(
+                    StatusCode::BAD_GATEWAY,
+                    "runner.connect_failed",
+                    &format!("内部 Mock 后端 HTTP/2 握手失败：{err}"),
+                    &format!("Internal Mock backend HTTP/2 handshake failed: {err}"),
+                );
+            }
+            Err(_) => {
+                return error_json_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "runner.connect_timeout",
+                    "内部 Mock 后端 HTTP/2 握手超时",
+                    "Internal Mock backend HTTP/2 handshake timed out",
+                );
+            }
+        };
+        let conn_drain = drain_tx.clone();
+        tokio::spawn(async move {
+            let _guard = conn_drain;
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = shutdown_rx.changed() => {}
+            }
+        });
+        let upstream_resp = match sender.send_request(outbound_req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return error_json_response(
+                    StatusCode::BAD_GATEWAY,
+                    "runner.connect_failed",
+                    &format!("内部 Mock 后端 HTTP/2 请求失败：{err}"),
+                    &format!("Internal Mock backend HTTP/2 request failed: {err}"),
+                );
+            }
+        };
+        let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+        strip_hop_by_hop_headers(&mut resp_parts.headers, false, true);
+        return Response::from_parts(resp_parts, resp_body.boxed());
+    }
+
+    let (mut sender, conn) = match tokio::time::timeout(
+        INTERNAL_CONNECT_TIMEOUT,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
     {
-        Ok(pair) => pair,
-        Err(err) => {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             return error_json_response(
                 StatusCode::BAD_GATEWAY,
                 "runner.connect_failed",
@@ -562,9 +679,27 @@ async fn forward_stripped_request(
                 &format!("Internal Mock backend handshake failed: {err}"),
             );
         }
+        Err(_) => {
+            return error_json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "runner.connect_timeout",
+                "内部 Mock 后端握手超时",
+                "Internal Mock backend handshake timed out",
+            );
+        }
     };
+    let conn_drain = drain_tx.clone();
+    let mut conn_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = conn.with_upgrades().await;
+        let _guard = conn_drain;
+        let driver = conn.with_upgrades();
+        tokio::pin!(driver);
+        tokio::select! {
+            _ = driver.as_mut() => {}
+            _ = conn_shutdown_rx.changed() => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), driver).await;
+            }
+        }
     });
 
     let mut upstream_resp = match sender.send_request(outbound_req).await {
@@ -582,23 +717,34 @@ async fn forward_stripped_request(
     if want_upgrade && upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
         if let Some(client_upgrade) = req_upgrade_future {
+            let ws_drain = drain_tx;
             tokio::spawn(async move {
-                if let (Ok(client_io), Ok(upstream_io)) =
-                    tokio::join!(client_upgrade, upstream_upgrade)
-                {
-                    let mut client_stream = TokioIo::new(client_io);
-                    let mut upstream_stream = TokioIo::new(upstream_io);
-                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream_stream)
-                        .await;
+                let _guard = ws_drain;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {}
+                    joined = async {
+                        if let (Ok(client_io), Ok(upstream_io)) =
+                            tokio::join!(client_upgrade, upstream_upgrade)
+                        {
+                            let mut client_stream = TokioIo::new(client_io);
+                            let mut upstream_stream = TokioIo::new(upstream_io);
+                            let _ = tokio::io::copy_bidirectional(
+                                &mut client_stream,
+                                &mut upstream_stream,
+                            )
+                            .await;
+                        }
+                    } => { let () = joined; }
                 }
             });
         }
         let (mut resp_parts, resp_body) = upstream_resp.into_parts();
-        strip_hop_by_hop_headers(&mut resp_parts.headers, true);
+        strip_hop_by_hop_headers(&mut resp_parts.headers, true, false);
         return Response::from_parts(resp_parts, resp_body.boxed());
     }
 
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
-    strip_hop_by_hop_headers(&mut resp_parts.headers, false);
+    strip_hop_by_hop_headers(&mut resp_parts.headers, false, false);
     Response::from_parts(resp_parts, resp_body.boxed())
 }

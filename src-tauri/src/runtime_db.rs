@@ -2669,7 +2669,7 @@ fn contains_prefixed_token(input: &str, prefix: &str) -> bool {
     false
 }
 
-fn contains_smp_token(input: &str) -> bool {
+pub(crate) fn contains_smp_token(input: &str) -> bool {
     contains_prefixed_token(input, "smp_") || contains_prefixed_token(input, "smu_")
 }
 
