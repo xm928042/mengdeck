@@ -3966,7 +3966,10 @@ impl DesktopHostRuntime {
         };
         if let Some(port) = gw_running_port {
             self.gateway_stop().await?;
-            self.gateway_start(Some(port)).await?;
+            let (_, first_standalone_err) = self.gateway_start_inner(Some(port)).await?;
+            if let Some(err) = first_standalone_err {
+                return Err(err);
+            }
         } else if had_standalone {
             self.rebind_enabled_standalone_listeners(&new_root).await?;
         }
@@ -4201,6 +4204,14 @@ impl DesktopHostRuntime {
         &self,
         port_override: Option<u16>,
     ) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+        let (status, _) = self.gateway_start_inner(port_override).await?;
+        Ok(status)
+    }
+
+    async fn gateway_start_inner(
+        &self,
+        port_override: Option<u16>,
+    ) -> Result<(UnifiedGatewayStatus, Option<DesktopHostError>), DesktopHostError> {
         self.ensure_not_shutdown()?;
         let storage_root = self.ensure_storage_root().await?;
         let configured_port = self.configured_unified_gateway_port().await?;
@@ -4271,6 +4282,7 @@ impl DesktopHostRuntime {
         }
 
         // Start standalone listeners for enabled projects that configure `standalone_port`.
+        let mut first_standalone_err: Option<DesktopHostError> = None;
         let projects = self.inner.db.list_mock_projects().await?;
         for rec in projects {
             if !rec.enabled {
@@ -4315,11 +4327,17 @@ impl DesktopHostRuntime {
                         old.shutdown().await;
                     }
                 }
-                Err(err) => self.set_project_error(&rec.id, Some(err)),
+                Err(err) => {
+                    self.set_project_error(&rec.id, Some(err.clone()));
+                    if first_standalone_err.is_none() {
+                        first_standalone_err = Some(err);
+                    }
+                }
             }
         }
 
-        self.gateway_status().await
+        let status = self.gateway_status().await?;
+        Ok((status, first_standalone_err))
     }
 
     /// Gracefully stops the unified multi-project Mock gateway.
@@ -11775,6 +11793,50 @@ service Greeter {
                 .status(),
             200
         );
+
+        // Relocate root while unified gateway IS running -> happy path rebinds both gateway and standalone.
+        write_simple_http_mock_project(
+            &third_root,
+            &proj.record.relative_path,
+            "proj_mv",
+            "/api",
+            "/ping",
+            r#"{"root":"gw-new"}"#,
+            Some(standalone_port),
+            false,
+        );
+        let fourth_root = dir.path().join("migrated-mengdeck-gw");
+        runtime
+            .storage_change_root(&fourth_root, true)
+            .await
+            .expect("storage_change_root while gateway running succeeds");
+        let gw_rebound: Value = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_mv/api/ping"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gw_rebound, json!({ "root": "gw-new" }));
+        let sa_rebound: Value = client
+            .get(format!("http://127.0.0.1:{standalone_port}/api/ping"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sa_rebound, json!({ "root": "gw-new" }));
+
+        // Relocate root while unified gateway IS running to an empty root (migrate = false)
+        // must propagate standalone rebind error instead of returning Ok.
+        let empty_root = dir.path().join("empty-root-missing-proj");
+        let rebind_err = runtime
+            .storage_change_root(&empty_root, false)
+            .await
+            .expect_err("storage_change_root must propagate standalone rebind failure");
+        assert_eq!(rebind_err.code, "desktop.not_found");
 
         runtime.shutdown_all().await;
     }
