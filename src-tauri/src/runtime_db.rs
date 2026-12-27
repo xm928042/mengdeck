@@ -62,6 +62,68 @@ const SENSITIVE_HEADER_SUBSTRINGS: [&str; 8] = [
     "apikey",
 ];
 
+/// Setting key storing the resolved `MengDeck` plaintext storage root path.
+pub const SETTING_STORAGE_ROOT: &str = "storage_root";
+
+/// Setting key storing the unified multi-project Mock gateway listen port.
+pub const SETTING_UNIFIED_GATEWAY_PORT: &str = "unified_gateway_port";
+
+/// Setting key storing the currently active Team Server profile ID.
+pub const SETTING_ACTIVE_SERVER_PROFILE_ID: &str = "active_server_profile_id";
+
+/// Key-value application setting persisted in `app_settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettingRecord {
+    pub key: String,
+    pub value_json: String,
+    pub updated_at: String,
+}
+
+/// Authenticated Team Server profile persisted in `server_profiles` (zero plaintext tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub server_url: String,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    /// One of `"browser_pkce"`, `"password"`, or `"token"`.
+    pub auth_kind: String,
+    /// Opaque OS Keychain reference (for example `"server-profile/<profile_id>"`).
+    pub token_secret_ref: String,
+    pub last_verified_at: Option<String>,
+    pub updated_at: String,
+}
+
+/// Personal-space synchronization baseline persisted in `personal_sync_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalSyncStateRecord {
+    pub profile_id: String,
+    pub last_sync_hashes_json: String,
+    pub last_revision: Option<i64>,
+    pub last_synced_at: Option<String>,
+    pub updated_at: String,
+}
+
+/// Registered Mock project index record persisted in `mock_projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockProjectRecord {
+    pub id: String,
+    pub project_code: String,
+    pub name: String,
+    /// Storage-root-relative directory path (for example `"projects/orders"`).
+    pub relative_path: String,
+    pub enabled: bool,
+    pub standalone_port: Option<u16>,
+    pub standalone_keep_prefix: bool,
+    pub remote_server_url: Option<String>,
+    pub remote_project_id: Option<String>,
+    pub last_sync_hashes_json: String,
+    pub updated_at: String,
+}
+
 /// Workspace metadata and sync baseline record persisted in `workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRecord {
@@ -381,7 +443,7 @@ impl RuntimeDb {
     }
 
     async fn init_tables(&self) -> Result<(), DesktopHostError> {
-        const DDL_STATEMENTS: [&str; 11] = [
+        const DDL_STATEMENTS: [&str; 15] = [
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id TEXT PRIMARY KEY NOT NULL,
                 root_path TEXT NOT NULL UNIQUE,
@@ -476,6 +538,44 @@ impl RuntimeDb {
             )",
             "CREATE INDEX IF NOT EXISTS idx_debug_history_ws_time
                 ON debug_history (workspace_id, created_at_utc DESC, id DESC)",
+            "CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS server_profiles (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                server_url TEXT NOT NULL,
+                user_id TEXT NULL,
+                username TEXT NULL,
+                display_name TEXT NULL,
+                avatar_url TEXT NULL,
+                auth_kind TEXT NOT NULL CHECK (auth_kind IN ('browser_pkce', 'password', 'token')),
+                token_secret_ref TEXT NOT NULL,
+                last_verified_at TEXT NULL,
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS personal_sync_state (
+                profile_id TEXT PRIMARY KEY NOT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                last_revision INTEGER NULL,
+                last_synced_at TEXT NULL,
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS mock_projects (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                relative_path TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                standalone_port INTEGER NULL,
+                standalone_keep_prefix INTEGER NOT NULL DEFAULT 1,
+                remote_server_url TEXT NULL,
+                remote_project_id TEXT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            )",
         ];
 
         for ddl in DDL_STATEMENTS {
@@ -488,6 +588,68 @@ impl RuntimeDb {
             })?;
         }
 
+        // Idempotent column backfill for pre-existing local SQLite databases.
+        self.ensure_table_column(
+            "mock_projects",
+            "standalone_port",
+            "ALTER TABLE mock_projects ADD COLUMN standalone_port INTEGER NULL",
+        )
+        .await?;
+        self.ensure_table_column(
+            "mock_projects",
+            "standalone_keep_prefix",
+            "ALTER TABLE mock_projects ADD COLUMN standalone_keep_prefix INTEGER NOT NULL DEFAULT 1",
+        )
+        .await?;
+        self.ensure_table_column(
+            "personal_sync_state",
+            "last_revision",
+            "ALTER TABLE personal_sync_state ADD COLUMN last_revision INTEGER NULL",
+        )
+        .await?;
+        self.ensure_table_column(
+            "personal_sync_state",
+            "last_synced_at",
+            "ALTER TABLE personal_sync_state ADD COLUMN last_synced_at TEXT NULL",
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    async fn ensure_table_column(
+        &self,
+        table: &str,
+        column: &str,
+        alter_sql: &str,
+    ) -> Result<(), DesktopHostError> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let rows = sqlx::query(&pragma)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "检查 SQLite 表字段失败",
+                    "Failed to inspect SQLite table columns",
+                    err,
+                )
+            })?;
+        let exists = rows
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .any(|name| name == column);
+        if !exists {
+            sqlx::query(alter_sql)
+                .execute(&self.pool)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "升级 SQLite 表字段失败",
+                        "Failed to add missing SQLite table column",
+                        err,
+                    )
+                })?;
+        }
         Ok(())
     }
 
@@ -2221,25 +2383,36 @@ fn build_search_rows(
         });
     }
 
-    for op in &project.bank.operations {
-        let op_type = bank_operation_type_str(op.op_type);
-        let redis_cmd = op.redis_command.as_deref().unwrap_or("");
-        rows.push(SearchIndexRowInput {
-            workspace_id: workspace_id.to_string(),
-            entity_kind: "bank_operation".to_string(),
-            entity_key: op.key.clone(),
-            title: op.name.clone(),
-            subtitle: format!("{op_type} -> {}", op.datasource_key),
-            protocol: None,
-            search_text: join_search_tokens(&[
-                &op.key,
-                &op.name,
-                &op.datasource_key,
-                op_type,
-                redis_cmd,
-            ]),
-            updated_at: updated_at.to_string(),
-        });
+    for set in &project.bank.sets {
+        for op in &set.operations {
+            let op_type = bank_operation_type_str(op.op_type);
+            let redis_cmd = op.redis_command.as_deref().unwrap_or("");
+            let target = if op.op_type == BankOperationType::HttpCall {
+                op.http_config
+                    .as_ref()
+                    .map(|c| c.url.as_str())
+                    .unwrap_or("")
+            } else {
+                op.datasource_key.as_str()
+            };
+            rows.push(SearchIndexRowInput {
+                workspace_id: workspace_id.to_string(),
+                entity_kind: "bank_operation".to_string(),
+                entity_key: op.key.clone(),
+                title: op.name.clone(),
+                subtitle: format!("{}/{} -> {}", set.slug, op_type, target),
+                protocol: None,
+                search_text: join_search_tokens(&[
+                    &set.slug,
+                    &op.key,
+                    &op.name,
+                    target,
+                    op_type,
+                    redis_cmd,
+                ]),
+                updated_at: updated_at.to_string(),
+            });
+        }
     }
 
     for env in &project.environments {
@@ -2437,11 +2610,11 @@ fn validate_remote_server_url(raw: Option<&str>) -> Result<Option<String>, Deskt
             "remote_server_url must not include query parameters or fragments",
         ));
     }
-    if contains_smp_token(&trimmed) {
+    if contains_prefixed_token(&trimmed, "smp_") || contains_prefixed_token(&trimmed, "smu_") {
         return Err(DesktopHostError::new(
             "protocol.secret_leak_detected",
-            "远端服务端地址禁止包含明文 `smp_` 令牌",
-            "remote_server_url must not contain a plaintext `smp_` token",
+            "远端服务端地址禁止包含明文 `smp_` 或 `smu_` 令牌",
+            "remote_server_url must not contain a plaintext `smp_` or `smu_` token",
         ));
     }
     Ok(Some(trimmed))
@@ -2476,14 +2649,15 @@ fn contains_inline_uri_credentials(input: &str) -> bool {
     false
 }
 
-fn contains_smp_token(input: &str) -> bool {
+fn contains_prefixed_token(input: &str, prefix: &str) -> bool {
     let bytes = input.as_bytes();
+    let plen = prefix.len();
     let mut i = 0;
-    while i + 4 < bytes.len() {
-        if input[i..].starts_with("smp_") {
+    while i + plen < bytes.len() {
+        if input[i..].starts_with(prefix) {
             let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let next_ok = bytes[i + 4].is_ascii_alphanumeric()
-                || matches!(bytes[i + 4], b'.' | b'_' | b'-');
+            let next_ok = bytes[i + plen].is_ascii_alphanumeric()
+                || matches!(bytes[i + plen], b'.' | b'_' | b'-');
             if prev_ok && next_ok {
                 return true;
             }
@@ -2492,6 +2666,10 @@ fn contains_smp_token(input: &str) -> bool {
         i += ch.len_utf8();
     }
     false
+}
+
+fn contains_smp_token(input: &str) -> bool {
+    contains_prefixed_token(input, "smp_") || contains_prefixed_token(input, "smu_")
 }
 
 fn now_utc_rfc3339() -> String {
@@ -2565,6 +2743,7 @@ const fn bank_operation_type_str(op_type: BankOperationType) -> &'static str {
     match op_type {
         BankOperationType::DbQuery => "db_query",
         BankOperationType::RedisCmd => "redis_cmd",
+        BankOperationType::HttpCall => "http_call",
     }
 }
 
@@ -3008,6 +3187,552 @@ impl RuntimeDb {
         })?;
         Ok(deleted)
     }
+
+    // -------------------------------------------------------------------------
+    // App Settings, Server Profiles, Personal Sync State & Mock Projects
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a setting entry in `app_settings`.
+    pub async fn set_app_setting(
+        &self,
+        key: &str,
+        value_json: &str,
+    ) -> Result<AppSettingRecord, DesktopHostError> {
+        let key = require_non_empty(key, "设置键名", "setting key")?;
+        let parsed: Value = serde_json::from_str(value_json).map_err(|err| {
+            DesktopHostError::invalid_input(
+                format!("设置 `{key}` 的 JSON 值非法：{err}"),
+                format!("Invalid JSON value for setting `{key}`: {err}"),
+            )
+        })?;
+        let canonical = serde_json::to_string(&parsed).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化设置 `{key}` 失败：{err}"),
+                format!("Failed to serialize setting `{key}`: {err}"),
+            )
+        })?;
+        if contains_smp_token(&canonical) {
+            return Err(DesktopHostError::new(
+                "protocol.secret_leak_detected",
+                format!("应用设置 `{key}` 禁止写入明文 `smp_` 或 `smu_` 令牌"),
+                format!("Application setting `{key}` must not contain plaintext `smp_` or `smu_` tokens"),
+            ));
+        }
+        let updated_at = now_utc_rfc3339();
+        sqlx::query(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&key)
+        .bind(&canonical)
+        .bind(&updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error("写入应用设置失败", "Failed to save app setting", err))?;
+
+        Ok(AppSettingRecord {
+            key,
+            value_json: canonical,
+            updated_at,
+        })
+    }
+
+    /// Reads a setting entry from `app_settings`.
+    pub async fn get_app_setting(
+        &self,
+        key: &str,
+    ) -> Result<Option<AppSettingRecord>, DesktopHostError> {
+        let row = sqlx::query(
+            "SELECT key, value_json, updated_at FROM app_settings WHERE key = ?",
+        )
+        .bind(key.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| db_error("读取应用设置失败", "Failed to read app setting", err))?;
+        row.map(|r| {
+            Ok(AppSettingRecord {
+                key: r.try_get("key").map_err(column_error)?,
+                value_json: r.try_get("value_json").map_err(column_error)?,
+                updated_at: r.try_get("updated_at").map_err(column_error)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Deletes a setting entry from `app_settings`.
+    pub async fn delete_app_setting(&self, key: &str) -> Result<bool, DesktopHostError> {
+        let res = sqlx::query("DELETE FROM app_settings WHERE key = ?")
+            .bind(key.trim())
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error("删除应用设置失败", "Failed to delete app setting", err))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Lists all persisted entries from `app_settings`.
+    pub async fn list_app_settings(&self) -> Result<Vec<AppSettingRecord>, DesktopHostError> {
+        let rows = sqlx::query(
+            "SELECT key, value_json, updated_at FROM app_settings ORDER BY key ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| db_error("查询应用设置列表失败", "Failed to list app settings", err))?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AppSettingRecord {
+                    key: r.try_get("key").map_err(column_error)?,
+                    value_json: r.try_get("value_json").map_err(column_error)?,
+                    updated_at: r.try_get("updated_at").map_err(column_error)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Convenience getter reading `app_settings.storage_root` as a string path.
+    pub async fn get_storage_root(&self) -> Result<Option<String>, DesktopHostError> {
+        let Some(rec) = self.get_app_setting(SETTING_STORAGE_ROOT).await? else {
+            return Ok(None);
+        };
+        let path: String = serde_json::from_str(&rec.value_json).map_err(|err| {
+            DesktopHostError::internal(
+                format!("解析 storage_root 设置失败：{err}"),
+                format!("Failed to decode storage_root setting: {err}"),
+            )
+        })?;
+        Ok(normalize_optional_str(Some(&path)))
+    }
+
+    /// Convenience setter persisting `app_settings.storage_root`.
+    pub async fn set_storage_root(&self, root: &Path) -> Result<AppSettingRecord, DesktopHostError> {
+        let encoded = serde_json::to_string(&root.to_string_lossy().into_owned()).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化 storage_root 设置失败：{err}"),
+                format!("Failed to encode storage_root setting: {err}"),
+            )
+        })?;
+        self.set_app_setting(SETTING_STORAGE_ROOT, &encoded).await
+    }
+
+    /// Inserts or updates a Team Server profile (enforces secret-ref only, zero plaintext tokens).
+    pub async fn upsert_server_profile(
+        &self,
+        profile: &ServerProfileRecord,
+    ) -> Result<ServerProfileRecord, DesktopHostError> {
+        let id = require_non_empty(&profile.id, "服务端配置 ID", "server profile id")?;
+        let name = require_non_empty(&profile.name, "服务端配置名称", "server profile name")?;
+        let server_url = validate_remote_server_url(Some(&profile.server_url))?
+            .ok_or_else(|| {
+                DesktopHostError::invalid_input(
+                    "服务端地址不能为空",
+                    "server_url must not be empty",
+                )
+            })?;
+        let auth_kind = profile.auth_kind.trim().to_string();
+        if !matches!(auth_kind.as_str(), "browser_pkce" | "password" | "token") {
+            return Err(DesktopHostError::invalid_input(
+                format!("不支持的鉴权类型 `{auth_kind}`"),
+                format!("Unsupported auth_kind `{auth_kind}`"),
+            ));
+        }
+        let token_secret_ref =
+            require_non_empty(&profile.token_secret_ref, "令牌引用", "token_secret_ref")?;
+        if contains_smp_token(&token_secret_ref)
+            || !(token_secret_ref.starts_with("server-profile/")
+                || token_secret_ref.starts_with("keychain://"))
+        {
+            return Err(DesktopHostError::new(
+                "protocol.secret_plaintext_forbidden",
+                "token_secret_ref 必须是钥匙串引用（server-profile/... 或 keychain://...），禁止存储明文令牌",
+                "token_secret_ref must be a keychain reference (server-profile/... or keychain://...); plaintext tokens are forbidden",
+            ));
+        }
+        let user_id = normalize_optional_str(profile.user_id.as_deref());
+        let username = normalize_optional_str(profile.username.as_deref());
+        let display_name = normalize_optional_str(profile.display_name.as_deref());
+        let avatar_url = normalize_optional_str(profile.avatar_url.as_deref());
+        let last_verified_at = profile
+            .last_verified_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_timestamp_or_now);
+        let updated_at = normalize_timestamp_or_now(&profile.updated_at);
+
+        sqlx::query(
+            "INSERT INTO server_profiles (
+                 id, name, server_url, user_id, username, display_name,
+                 avatar_url, auth_kind, token_secret_ref, last_verified_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 server_url = excluded.server_url,
+                 user_id = excluded.user_id,
+                 username = excluded.username,
+                 display_name = excluded.display_name,
+                 avatar_url = excluded.avatar_url,
+                 auth_kind = excluded.auth_kind,
+                 token_secret_ref = excluded.token_secret_ref,
+                 last_verified_at = excluded.last_verified_at,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&id)
+        .bind(&name)
+        .bind(&server_url)
+        .bind(&user_id)
+        .bind(&username)
+        .bind(&display_name)
+        .bind(&avatar_url)
+        .bind(&auth_kind)
+        .bind(&token_secret_ref)
+        .bind(&last_verified_at)
+        .bind(&updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error("写入服务端配置失败", "Failed to save server profile", err))?;
+
+        Ok(ServerProfileRecord {
+            id,
+            name,
+            server_url,
+            user_id,
+            username,
+            display_name,
+            avatar_url,
+            auth_kind,
+            token_secret_ref,
+            last_verified_at,
+            updated_at,
+        })
+    }
+
+    /// Reads a single Team Server profile by ID.
+    pub async fn get_server_profile(
+        &self,
+        id: &str,
+    ) -> Result<Option<ServerProfileRecord>, DesktopHostError> {
+        let row = sqlx::query(
+            "SELECT id, name, server_url, user_id, username, display_name,
+                    avatar_url, auth_kind, token_secret_ref, last_verified_at, updated_at
+             FROM server_profiles WHERE id = ?",
+        )
+        .bind(id.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| db_error("读取服务端配置失败", "Failed to read server profile", err))?;
+        row.map(parse_server_profile_row).transpose()
+    }
+
+    /// Lists all saved Team Server profiles ordered by most recently updated first.
+    pub async fn list_server_profiles(&self) -> Result<Vec<ServerProfileRecord>, DesktopHostError> {
+        let rows = sqlx::query(
+            "SELECT id, name, server_url, user_id, username, display_name,
+                    avatar_url, auth_kind, token_secret_ref, last_verified_at, updated_at
+             FROM server_profiles ORDER BY updated_at DESC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| db_error("查询服务端配置列表失败", "Failed to list server profiles", err))?;
+        rows.into_iter().map(parse_server_profile_row).collect()
+    }
+
+    /// Deletes a Team Server profile by ID.
+    pub async fn delete_server_profile(&self, id: &str) -> Result<bool, DesktopHostError> {
+        let res = sqlx::query("DELETE FROM server_profiles WHERE id = ?")
+            .bind(id.trim())
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error("删除服务端配置失败", "Failed to delete server profile", err))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Inserts or updates personal-space sync state for a profile.
+    pub async fn upsert_personal_sync_state(
+        &self,
+        state: &PersonalSyncStateRecord,
+    ) -> Result<PersonalSyncStateRecord, DesktopHostError> {
+        let profile_id = require_non_empty(&state.profile_id, "配置 ID", "profile_id")?;
+        let last_sync_hashes_json = normalize_sync_hashes_json(&state.last_sync_hashes_json)?;
+        let last_synced_at = state
+            .last_synced_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_timestamp_or_now);
+        let updated_at = normalize_timestamp_or_now(&state.updated_at);
+
+        sqlx::query(
+            "INSERT INTO personal_sync_state (
+                 profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                 last_sync_hashes_json = excluded.last_sync_hashes_json,
+                 last_revision = excluded.last_revision,
+                 last_synced_at = excluded.last_synced_at,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&profile_id)
+        .bind(&last_sync_hashes_json)
+        .bind(state.last_revision)
+        .bind(&last_synced_at)
+        .bind(&updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "写入个人空间同步状态失败",
+                "Failed to save personal sync state",
+                err,
+            )
+        })?;
+
+        Ok(PersonalSyncStateRecord {
+            profile_id,
+            last_sync_hashes_json,
+            last_revision: state.last_revision,
+            last_synced_at,
+            updated_at,
+        })
+    }
+
+    /// Reads personal-space sync state for a profile.
+    pub async fn get_personal_sync_state(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<PersonalSyncStateRecord>, DesktopHostError> {
+        let row = sqlx::query(
+            "SELECT profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
+             FROM personal_sync_state WHERE profile_id = ?",
+        )
+        .bind(profile_id.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "读取个人空间同步状态失败",
+                "Failed to read personal sync state",
+                err,
+            )
+        })?;
+        row.map(|r| {
+            Ok(PersonalSyncStateRecord {
+                profile_id: r.try_get("profile_id").map_err(column_error)?,
+                last_sync_hashes_json: r
+                    .try_get("last_sync_hashes_json")
+                    .map_err(column_error)?,
+                last_revision: r.try_get("last_revision").map_err(column_error)?,
+                last_synced_at: r.try_get("last_synced_at").map_err(column_error)?,
+                updated_at: r.try_get("updated_at").map_err(column_error)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Deletes personal-space sync state for a profile.
+    pub async fn delete_personal_sync_state(
+        &self,
+        profile_id: &str,
+    ) -> Result<bool, DesktopHostError> {
+        let res = sqlx::query("DELETE FROM personal_sync_state WHERE profile_id = ?")
+            .bind(profile_id.trim())
+            .execute(&self.pool)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "删除个人空间同步状态失败",
+                    "Failed to delete personal sync state",
+                    err,
+                )
+            })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Inserts or updates a Mock project index row in `mock_projects`.
+    pub async fn upsert_mock_project(
+        &self,
+        project: &MockProjectRecord,
+    ) -> Result<MockProjectRecord, DesktopHostError> {
+        let id = require_non_empty(&project.id, "Mock 项目 ID", "mock project id")?;
+        let project_code =
+            require_non_empty(&project.project_code, "项目标识", "mock project project_code")?;
+        let name = require_non_empty(&project.name, "项目名称", "mock project name")?;
+        let relative_path =
+            require_non_empty(&project.relative_path, "项目相对路径", "mock project relative_path")?;
+        let remote_server_url = validate_remote_server_url(project.remote_server_url.as_deref())?;
+        let remote_project_id = normalize_optional_str(project.remote_project_id.as_deref());
+        let last_sync_hashes_json = normalize_sync_hashes_json(&project.last_sync_hashes_json)?;
+        let updated_at = normalize_timestamp_or_now(&project.updated_at);
+        let enabled_i64 = i64::from(project.enabled);
+        let standalone_port_i64 = project.standalone_port.map(i64::from);
+        let keep_prefix_i64 = i64::from(project.standalone_keep_prefix);
+
+        sqlx::query(
+            "INSERT INTO mock_projects (
+                 id, project_code, name, relative_path, enabled,
+                 standalone_port, standalone_keep_prefix,
+                 remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 project_code = excluded.project_code,
+                 name = excluded.name,
+                 relative_path = excluded.relative_path,
+                 enabled = excluded.enabled,
+                 standalone_port = excluded.standalone_port,
+                 standalone_keep_prefix = excluded.standalone_keep_prefix,
+                 remote_server_url = excluded.remote_server_url,
+                 remote_project_id = excluded.remote_project_id,
+                 last_sync_hashes_json = excluded.last_sync_hashes_json,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&id)
+        .bind(&project_code)
+        .bind(&name)
+        .bind(&relative_path)
+        .bind(enabled_i64)
+        .bind(standalone_port_i64)
+        .bind(keep_prefix_i64)
+        .bind(&remote_server_url)
+        .bind(&remote_project_id)
+        .bind(&last_sync_hashes_json)
+        .bind(&updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error("写入 Mock 项目索引失败", "Failed to save mock project", err))?;
+
+        Ok(MockProjectRecord {
+            id,
+            project_code,
+            name,
+            relative_path,
+            enabled: project.enabled,
+            standalone_port: project.standalone_port,
+            standalone_keep_prefix: project.standalone_keep_prefix,
+            remote_server_url,
+            remote_project_id,
+            last_sync_hashes_json,
+            updated_at,
+        })
+    }
+
+    /// Reads a Mock project index row by ID.
+    pub async fn get_mock_project(
+        &self,
+        id: &str,
+    ) -> Result<Option<MockProjectRecord>, DesktopHostError> {
+        let row = sqlx::query(
+            "SELECT id, project_code, name, relative_path, enabled,
+                    standalone_port, standalone_keep_prefix,
+                    remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+             FROM mock_projects WHERE id = ?",
+        )
+        .bind(id.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| db_error("读取 Mock 项目索引失败", "Failed to read mock project", err))?;
+        row.map(parse_mock_project_row).transpose()
+    }
+
+    /// Reads a Mock project index row by storage-root-relative path.
+    pub async fn get_mock_project_by_relative_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<MockProjectRecord>, DesktopHostError> {
+        let row = sqlx::query(
+            "SELECT id, project_code, name, relative_path, enabled,
+                    standalone_port, standalone_keep_prefix,
+                    remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+             FROM mock_projects WHERE relative_path = ?",
+        )
+        .bind(relative_path.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "按路径读取 Mock 项目索引失败",
+                "Failed to read mock project by relative_path",
+                err,
+            )
+        })?;
+        row.map(parse_mock_project_row).transpose()
+    }
+
+    /// Lists all registered Mock projects ordered by most recently updated first.
+    pub async fn list_mock_projects(&self) -> Result<Vec<MockProjectRecord>, DesktopHostError> {
+        let rows = sqlx::query(
+            "SELECT id, project_code, name, relative_path, enabled,
+                    standalone_port, standalone_keep_prefix,
+                    remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+             FROM mock_projects ORDER BY updated_at DESC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| db_error("查询 Mock 项目列表失败", "Failed to list mock projects", err))?;
+        rows.into_iter().map(parse_mock_project_row).collect()
+    }
+
+    /// Deletes a Mock project index row by ID.
+    pub async fn delete_mock_project(&self, id: &str) -> Result<bool, DesktopHostError> {
+        let res = sqlx::query("DELETE FROM mock_projects WHERE id = ?")
+            .bind(id.trim())
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error("删除 Mock 项目索引失败", "Failed to delete mock project", err))?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+fn parse_server_profile_row(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<ServerProfileRecord, DesktopHostError> {
+    Ok(ServerProfileRecord {
+        id: row.try_get("id").map_err(column_error)?,
+        name: row.try_get("name").map_err(column_error)?,
+        server_url: row.try_get("server_url").map_err(column_error)?,
+        user_id: row.try_get("user_id").map_err(column_error)?,
+        username: row.try_get("username").map_err(column_error)?,
+        display_name: row.try_get("display_name").map_err(column_error)?,
+        avatar_url: row.try_get("avatar_url").map_err(column_error)?,
+        auth_kind: row.try_get("auth_kind").map_err(column_error)?,
+        token_secret_ref: row.try_get("token_secret_ref").map_err(column_error)?,
+        last_verified_at: row.try_get("last_verified_at").map_err(column_error)?,
+        updated_at: row.try_get("updated_at").map_err(column_error)?,
+    })
+}
+
+fn parse_mock_project_row(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<MockProjectRecord, DesktopHostError> {
+    let port_raw: Option<i64> = row.try_get("standalone_port").map_err(column_error)?;
+    let standalone_port = port_raw
+        .map(|p| {
+            u16::try_from(p).map_err(|_| {
+                DesktopHostError::internal(
+                    format!("Mock 项目独立端口越界：{p}"),
+                    format!("Stored mock project standalone_port is out of range: {p}"),
+                )
+            })
+        })
+        .transpose()?;
+    let enabled_raw: i64 = row.try_get("enabled").map_err(column_error)?;
+    let keep_prefix_raw: i64 = row
+        .try_get("standalone_keep_prefix")
+        .map_err(column_error)?;
+
+    Ok(MockProjectRecord {
+        id: row.try_get("id").map_err(column_error)?,
+        project_code: row.try_get("project_code").map_err(column_error)?,
+        name: row.try_get("name").map_err(column_error)?,
+        relative_path: row.try_get("relative_path").map_err(column_error)?,
+        enabled: enabled_raw != 0,
+        standalone_port,
+        standalone_keep_prefix: keep_prefix_raw != 0,
+        remote_server_url: row.try_get("remote_server_url").map_err(column_error)?,
+        remote_project_id: row.try_get("remote_project_id").map_err(column_error)?,
+        last_sync_hashes_json: row
+            .try_get("last_sync_hashes_json")
+            .map_err(column_error)?,
+        updated_at: row.try_get("updated_at").map_err(column_error)?,
+    })
 }
 
 fn decode_debug_history_row(
@@ -3235,19 +3960,26 @@ mod tests {
                     secret_ref: Some("keychain://simmock/demo/pg".to_string()),
                     is_enabled: true,
                 }],
-                variables: Vec::new(),
-                operations: vec![BankOperationSpec {
-                    key: "seed_order".to_string(),
-                    name: "Seed Order Row".to_string(),
-                    op_type: BankOperationType::DbQuery,
-                    datasource_key: "orders_pg".to_string(),
-                    sql_text: Some("SELECT 1".to_string()),
-                    redis_command: None,
-                    redis_args: None,
-                    timeout_ms: 1000,
-                    max_rows: Some(10),
-                    is_write: false,
-                    capture_rules: Vec::new(),
+                sets: vec![simmock_protocol::BankVariableSetSpec {
+                    slug: "global".to_string(),
+                    name: "Global".to_string(),
+                    description: String::new(),
+                    is_builtin: true,
+                    variables: Vec::new(),
+                    operations: vec![BankOperationSpec {
+                        key: "seed_order".to_string(),
+                        name: "Seed Order Row".to_string(),
+                        op_type: BankOperationType::DbQuery,
+                        datasource_key: "orders_pg".to_string(),
+                        sql_text: Some("SELECT 1".to_string()),
+                        redis_command: None,
+                        redis_args: None,
+                        http_config: None,
+                        timeout_ms: 1000,
+                        max_rows: Some(10),
+                        is_write: false,
+                        capture_rules: Vec::new(),
+                    }],
                 }],
             },
             scenarios: vec![ScenarioSpec {
@@ -3711,6 +4443,8 @@ mod tests {
             ws_frame_type: WsFrameType::Text,
             assertions: Vec::new(),
             extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
             settings: crate::workspace_store::RequestSettingsSpec::default(),
             description: "Fetch invoices".to_string(),
         };
@@ -4710,5 +5444,219 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn app_settings_server_profiles_personal_sync_and_mock_projects_crud() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = RuntimeDb::open(&tmp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+
+        // 1. app_settings CRUD + token leak guard.
+        db.set_storage_root(Path::new("/tmp/MengDeck"))
+            .await
+            .expect("set storage_root");
+        assert_eq!(
+            db.get_storage_root().await.expect("get storage_root"),
+            Some("/tmp/MengDeck".to_string())
+        );
+        db.set_app_setting(SETTING_UNIFIED_GATEWAY_PORT, "9000")
+            .await
+            .expect("set gateway port");
+        assert_eq!(db.list_app_settings().await.expect("list settings").len(), 2);
+        let leak_err = db
+            .set_app_setting("bad", "\"smu_live_1234567890\"")
+            .await
+            .expect_err("smu_ token in app_settings must fail");
+        assert_eq!(leak_err.code, "protocol.secret_leak_detected");
+        assert!(db
+            .delete_app_setting(SETTING_UNIFIED_GATEWAY_PORT)
+            .await
+            .expect("delete setting"));
+
+        // 2. server_profiles has NO plaintext token column and enforces secret-ref + auth_kind.
+        let cols = sqlx::query("PRAGMA table_info(server_profiles)")
+            .fetch_all(db.pool())
+            .await
+            .expect("pragma table_info");
+        let col_names: Vec<String> = cols
+            .iter()
+            .map(|r| r.try_get::<String, _>("name").expect("col name"))
+            .collect();
+        assert!(!col_names.iter().any(|c| c == "token" || c == "access_token"));
+        assert!(col_names.iter().any(|c| c == "token_secret_ref"));
+
+        let profile = ServerProfileRecord {
+            id: "prof-1".to_string(),
+            name: "Team Server".to_string(),
+            server_url: "https://mengdeck.internal.example".to_string(),
+            user_id: Some("u-1".to_string()),
+            username: Some("alice".to_string()),
+            display_name: Some("Alice".to_string()),
+            avatar_url: None,
+            auth_kind: "browser_pkce".to_string(),
+            token_secret_ref: "server-profile/prof-1".to_string(),
+            last_verified_at: Some(now_utc_rfc3339()),
+            updated_at: now_utc_rfc3339(),
+        };
+        db.upsert_server_profile(&profile)
+            .await
+            .expect("upsert profile");
+        assert_eq!(
+            db.get_server_profile("prof-1")
+                .await
+                .expect("get profile")
+                .expect("present")
+                .token_secret_ref,
+            "server-profile/prof-1"
+        );
+        let bad_ref = ServerProfileRecord {
+            token_secret_ref: "smu_plaintext_token_12345".to_string(),
+            ..profile.clone()
+        };
+        assert_eq!(
+            db.upsert_server_profile(&bad_ref)
+                .await
+                .expect_err("plaintext token_secret_ref must fail")
+                .code,
+            "protocol.secret_plaintext_forbidden"
+        );
+        let bad_kind = ServerProfileRecord {
+            auth_kind: "oauth_unknown".to_string(),
+            ..profile.clone()
+        };
+        assert!(db.upsert_server_profile(&bad_kind).await.is_err());
+        assert_eq!(db.list_server_profiles().await.expect("list").len(), 1);
+        assert!(db.delete_server_profile("prof-1").await.expect("delete"));
+
+        // 3. personal_sync_state CRUD.
+        let sync_state = PersonalSyncStateRecord {
+            profile_id: "prof-1".to_string(),
+            last_sync_hashes_json: r#"{"request:r1":"abc123"}"#.to_string(),
+            last_revision: Some(7),
+            last_synced_at: Some(now_utc_rfc3339()),
+            updated_at: now_utc_rfc3339(),
+        };
+        db.upsert_personal_sync_state(&sync_state)
+            .await
+            .expect("upsert personal sync state");
+        let loaded_sync = db
+            .get_personal_sync_state("prof-1")
+            .await
+            .expect("get personal sync state")
+            .expect("present");
+        assert_eq!(loaded_sync.last_revision, Some(7));
+        assert!(db
+            .delete_personal_sync_state("prof-1")
+            .await
+            .expect("delete sync state"));
+
+        // 4. mock_projects CRUD.
+        let mock_proj = MockProjectRecord {
+            id: "mp-1".to_string(),
+            project_code: "orders".to_string(),
+            name: "Orders Mock".to_string(),
+            relative_path: "projects/orders".to_string(),
+            enabled: true,
+            standalone_port: Some(9011),
+            standalone_keep_prefix: false,
+            remote_server_url: Some("https://mengdeck.internal.example".to_string()),
+            remote_project_id: Some("remote-1".to_string()),
+            last_sync_hashes_json: "{}".to_string(),
+            updated_at: now_utc_rfc3339(),
+        };
+        db.upsert_mock_project(&mock_proj)
+            .await
+            .expect("upsert mock project");
+        let by_path = db
+            .get_mock_project_by_relative_path("projects/orders")
+            .await
+            .expect("get by relative_path")
+            .expect("present");
+        assert_eq!(by_path.standalone_port, Some(9011));
+        assert!(!by_path.standalone_keep_prefix);
+        assert_eq!(db.list_mock_projects().await.expect("list").len(), 1);
+        assert!(db.delete_mock_project("mp-1").await.expect("delete"));
+
+        // 5. Idempotent ALTER TABLE column backfill on legacy mock_projects table.
+        let legacy_path = tmp.path().join("legacy.db");
+        let legacy_pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&legacy_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("open legacy sqlite");
+        sqlx::query(
+            "CREATE TABLE mock_projects (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                relative_path TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                remote_server_url TEXT NULL,
+                remote_project_id TEXT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            )",
+        )
+        .execute(&legacy_pool)
+        .await
+        .expect("create legacy mock_projects");
+        legacy_pool.close().await;
+
+        let migrated_db = RuntimeDb::open(&legacy_path)
+            .await
+            .expect("reopen with migrations");
+        let mig_cols = sqlx::query("PRAGMA table_info(mock_projects)")
+            .fetch_all(migrated_db.pool())
+            .await
+            .expect("pragma migrated mock_projects");
+        let mig_names: Vec<String> = mig_cols
+            .iter()
+            .map(|r| r.try_get::<String, _>("name").expect("col name"))
+            .collect();
+        assert!(mig_names.iter().any(|c| c == "standalone_port"));
+        assert!(mig_names.iter().any(|c| c == "standalone_keep_prefix"));
+
+        // 6. BankOperationType::HttpCall indexing in build_search_rows.
+        migrated_db
+            .upsert_workspace(&sample_workspace("ws-http-op", "/tmp/mengdeck/http-op"))
+            .await
+            .expect("upsert workspace");
+        let mut proj = sample_project();
+        proj.bank.sets[0].operations.push(BankOperationSpec {
+            key: "fetch_token".to_string(),
+            name: "Fetch Auth Token".to_string(),
+            op_type: BankOperationType::HttpCall,
+            datasource_key: String::new(),
+            sql_text: None,
+            redis_command: None,
+            redis_args: None,
+            http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                method: "POST".to_string(),
+                url: "https://auth.internal.example/token".to_string(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: Some(2000),
+                follow_redirects: false,
+            }),
+            timeout_ms: 2000,
+            max_rows: None,
+            is_write: false,
+            capture_rules: Vec::new(),
+        });
+        migrated_db
+            .rebuild_search_index_with_requests("ws-http-op", &proj, &[])
+            .await
+            .expect("rebuild search index with http_call");
+        let hits = migrated_db
+            .search_entities("ws-http-op", "http_call", None, 20)
+            .await
+            .expect("search http_call");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity_key, "fetch_token");
     }
 }

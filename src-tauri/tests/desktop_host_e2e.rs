@@ -965,7 +965,13 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
         secret_ref: None,
         is_enabled: true,
     });
-    project.bank.operations = vec![
+    project.bank.sets = vec![simmock_protocol::BankVariableSetSpec {
+        slug: "global".to_string(),
+        name: "Global".to_string(),
+        description: String::new(),
+        is_builtin: true,
+        variables: Vec::new(),
+        operations: vec![
         BankOperationSpec {
             key: "seed-ledger".to_string(),
             name: "Seed Ledger".to_string(),
@@ -977,6 +983,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             ),
             redis_command: None,
             redis_args: None,
+            http_config: None,
             is_write: true,
             timeout_ms: 3_000,
             max_rows: Some(100),
@@ -992,12 +999,15 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             ),
             redis_command: None,
             redis_args: None,
+            http_config: None,
             is_write: false,
             timeout_ms: 3_000,
             max_rows: Some(100),
             capture_rules: vec![CaptureRuleSpec {
                 var: "ledger_amount".to_string(),
                 path: "$.rows[0].amount".to_string(),
+                regex: None,
+                target_set_slug: None,
             }],
         },
         BankOperationSpec {
@@ -1008,12 +1018,14 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             sql_text: Some("DELETE FROM ledger WHERE code = ${vars.order_code}".to_string()),
             redis_command: None,
             redis_args: None,
+            http_config: None,
             is_write: true,
             timeout_ms: 3_000,
             max_rows: Some(100),
             capture_rules: Vec::new(),
         },
-    ];
+        ],
+    }];
     project.scenarios.push(ScenarioSpec {
         id: "scn-ledger-e2e".to_string(),
         name: "Ledger Three-Phase Scenario".to_string(),
@@ -1033,6 +1045,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
+            target_set_slug: None,
         }],
         main_steps: vec![
             ScenarioStepSpec {
@@ -1046,6 +1059,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
                 delay_ms: None,
                 extract: Vec::new(),
                 assertions: Vec::new(),
+                target_set_slug: None,
             },
             ScenarioStepSpec {
                 id: "main-verify-api".to_string(),
@@ -1076,6 +1090,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
                         expected: Some(json!(250)),
                     },
                 ],
+                target_set_slug: None,
             },
         ],
         teardown_steps: vec![ScenarioStepSpec {
@@ -1089,6 +1104,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
+            target_set_slug: None,
         }],
     });
 
@@ -1269,6 +1285,7 @@ async fn e2e_isolated_load_worker_runs_compare_and_emergency_stop() {
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!(200)),
             }],
+            target_set_slug: None,
         }],
         teardown_steps: Vec::new(),
     });
@@ -1539,6 +1556,7 @@ async fn e2e_full_shutdown_reclaims_all_resources_and_rejects_new_work() {
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
+            target_set_slug: None,
         }],
         teardown_steps: Vec::new(),
     });

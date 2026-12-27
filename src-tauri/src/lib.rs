@@ -9,6 +9,7 @@ pub mod load_worker;
 pub mod menu;
 pub mod process_util;
 pub mod runtime_db;
+pub mod storage_manager;
 pub mod tray;
 pub mod watcher;
 pub mod workspace_store;

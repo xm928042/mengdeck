@@ -19,7 +19,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simmock_protocol::{
-    validate_project_secrets, ApiSpec, BankVariableScope, EnvironmentSpec, LoadPlanSpec,
+    validate_project_secrets, ApiSpec, EnvironmentSpec, LoadPlanSpec,
     LoadProfileMode, LoadProfileSpec, LoadReportEnvelope, LoadReportSource, LoadReportSummary,
     LoadTimeseriesPoint, ProtocolKind, ScenarioSpec, ScenarioStepKind, ScenarioStepSpec,
     SimMockProjectEnvelope, SlaResultEntry, LOAD_REPORT_FORMAT,
@@ -611,7 +611,13 @@ fn inspect_step_base_url_mutation(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Some(op) = project.bank.operations.iter().find(|o| o.key == op_key) {
+            if let Some(op) = project
+                .bank
+                .sets
+                .iter()
+                .flat_map(|s| &s.operations)
+                .find(|o| o.key == op_key)
+            {
                 if op
                     .capture_rules
                     .iter()
@@ -747,7 +753,13 @@ fn inspect_steps_for_non_loopback(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(op) = project.bank.operations.iter().find(|o| o.key == op_key) {
+                    if let Some(op) = project
+                        .bank
+                        .sets
+                        .iter()
+                        .flat_map(|s| &s.operations)
+                        .find(|o| o.key == op_key)
+                    {
                         if let Some(ds) = project
                             .bank
                             .datasources
@@ -806,20 +818,24 @@ fn resolve_static_base_url(
             }
         }
     }
-    if let Some(bank_var) = project.bank.variables.iter().find(|v| {
-        v.scope == BankVariableScope::Global && bank_var_symbol(v).eq_ignore_ascii_case("BASE_URL")
-    }) {
-        if bank_var.is_secret {
-            // Never fall back to local_mock_port when global bank BASE_URL is secret.
-            return None;
-        }
-        if let Some(val) = bank_var
-            .value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
+        if let Some(bank_var) = global_set
+            .variables
+            .iter()
+            .find(|v| bank_var_symbol(v).eq_ignore_ascii_case("BASE_URL"))
         {
-            return Some(val.to_string());
+            if bank_var.is_secret {
+                // Never fall back to local_mock_port when global bank BASE_URL is secret.
+                return None;
+            }
+            if let Some(val) = bank_var
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_string());
+            }
         }
     }
     local_mock_port.map(|port| format!("http://127.0.0.1:{port}"))
@@ -960,27 +976,30 @@ async fn collect_worker_secret_injection(
     let mut secret_var_names = HashSet::new();
 
     // 1. Global Data Bank secret variables
-    for bank_var in &project.bank.variables {
-        if bank_var.scope != BankVariableScope::Global || !bank_var.is_secret {
-            continue;
-        }
-        let symbol = bank_var_symbol(bank_var);
-        secret_var_names.insert(bank_var.key.clone());
-        secret_var_names.insert(symbol.to_string());
+    if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
+        for bank_var in &global_set.variables {
+            if !bank_var.is_secret {
+                continue;
+            }
+            let symbol = bank_var_symbol(bank_var);
+            secret_var_names.insert(bank_var.key.clone());
+            secret_var_names.insert(symbol.to_string());
 
-        let candidates = [
-            format!("bank/{}", bank_var.key),
-            format!("bank/{symbol}"),
-            format!("{}/{}", project.project.code, bank_var.key),
-        ];
-        if let Some(val) = resolve_first_secret(vault, &candidates).await? {
-            if !val.is_empty() {
-                secret_values.push(val.clone());
-                let primary_ref = format!("bank/{}", bank_var.key);
-                insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
-                if symbol != bank_var.key {
-                    let fallback_ref = format!("bank/{symbol}");
-                    insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
+            let candidates = [
+                format!("bank-set/global/{symbol}"),
+                format!("bank/{}", bank_var.key),
+                format!("bank/{symbol}"),
+                format!("{}/{}", project.project.code, bank_var.key),
+            ];
+            if let Some(val) = resolve_first_secret(vault, &candidates).await? {
+                if !val.is_empty() {
+                    secret_values.push(val.clone());
+                    let primary_ref = format!("bank/{}", bank_var.key);
+                    insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
+                    if symbol != bank_var.key {
+                        let fallback_ref = format!("bank/{symbol}");
+                        insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
+                    }
                 }
             }
         }
@@ -1095,7 +1114,7 @@ fn collect_scenario_datasource_keys(
     collect_operation_keys_from_steps(project, all_steps, &mut visited_apis, &mut op_keys);
 
     let mut ds_keys = HashSet::new();
-    for op in &project.bank.operations {
+    for op in project.bank.sets.iter().flat_map(|s| &s.operations) {
         if op_keys.contains(&op.key) {
             ds_keys.insert(op.datasource_key.clone());
         }
@@ -3123,6 +3142,7 @@ mod tests {
                         operator: MatchOperator::EqualTo,
                         expected: Some(json!(200)),
                     }],
+                    target_set_slug: None,
                 }],
                 teardown_steps: Vec::new(),
             }],
@@ -3758,18 +3778,26 @@ mod tests {
             secret_ref: Some("keychain://simmock/load-demo/unused-db".to_string()),
             is_enabled: true,
         });
-        project.bank.operations.push(simmock_protocol::BankOperationSpec {
-            key: "op_seed".to_string(),
-            name: "Seed".to_string(),
-            op_type: simmock_protocol::BankOperationType::DbQuery,
-            datasource_key: "ds_used".to_string(),
-            sql_text: Some("SELECT 1".to_string()),
-            redis_command: None,
-            redis_args: None,
-            timeout_ms: 1_000,
-            max_rows: Some(10),
-            is_write: false,
-            capture_rules: Vec::new(),
+        project.bank.sets.push(simmock_protocol::BankVariableSetSpec {
+            slug: "global".to_string(),
+            name: "Global".to_string(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![simmock_protocol::BankOperationSpec {
+                key: "op_seed".to_string(),
+                name: "Seed".to_string(),
+                op_type: simmock_protocol::BankOperationType::DbQuery,
+                datasource_key: "ds_used".to_string(),
+                sql_text: Some("SELECT 1".to_string()),
+                redis_command: None,
+                redis_args: None,
+                http_config: None,
+                timeout_ms: 1_000,
+                max_rows: Some(10),
+                is_write: false,
+                capture_rules: Vec::new(),
+            }],
         });
         project.scenarios[0].main_steps.push(ScenarioStepSpec {
             id: "step-bank".to_string(),
@@ -3782,6 +3810,7 @@ mod tests {
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
+            target_set_slug: None,
         });
 
         let injection = collect_worker_secret_injection(
@@ -3923,15 +3952,20 @@ mod tests {
         secret_bank_proj.environments[0].variables.clear();
         secret_bank_proj
             .bank
-            .variables
-            .push(simmock_protocol::BankVariableSpec {
-                key: "BASE_URL".to_string(),
-                name: "BASE_URL".to_string(),
-                scope: BankVariableScope::Global,
-                api_key: None,
-                value: None,
-                is_secret: true,
-                source: "manual".to_string(),
+            .sets
+            .push(simmock_protocol::BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![simmock_protocol::BankVariableSpec {
+                    key: "BASE_URL".to_string(),
+                    name: "BASE_URL".to_string(),
+                    value: None,
+                    is_secret: true,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
             });
         let err_secret_bank = check_non_loopback_high_load_gate(
             &secret_bank_proj,
@@ -3965,6 +3999,7 @@ mod tests {
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
+            target_set_slug: None,
         });
         let err_pre_setvar = check_non_loopback_high_load_gate(
             &pre_setvar_proj,
@@ -4001,8 +4036,10 @@ mod tests {
                 var: "base_url".to_string(),
                 source: "jsonpath".to_string(),
                 expr: "$.endpoint".to_string(),
+                target_set_slug: None,
             }],
             assertions: Vec::new(),
+            target_set_slug: None,
         });
         let err_pre_extract = check_non_loopback_high_load_gate(
             &pre_extract_proj,
@@ -4027,21 +4064,31 @@ mod tests {
         );
         post_bank_proj
             .bank
-            .operations
-            .push(simmock_protocol::BankOperationSpec {
-                key: "op_fetch_endpoint".to_string(),
-                name: "Fetch Endpoint".to_string(),
-                op_type: simmock_protocol::BankOperationType::DbQuery,
-                datasource_key: "ds_local".to_string(),
-                sql_text: Some("SELECT endpoint FROM targets LIMIT 1".to_string()),
-                redis_command: None,
-                redis_args: None,
-                timeout_ms: 1_000,
-                max_rows: Some(1),
-                is_write: false,
-                capture_rules: vec![simmock_protocol::CaptureRuleSpec {
-                    var: "BASE_URL".to_string(),
-                    path: "$.rows[0].endpoint".to_string(),
+            .sets
+            .push(simmock_protocol::BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: Vec::new(),
+                operations: vec![simmock_protocol::BankOperationSpec {
+                    key: "op_fetch_endpoint".to_string(),
+                    name: "Fetch Endpoint".to_string(),
+                    op_type: simmock_protocol::BankOperationType::DbQuery,
+                    datasource_key: "ds_local".to_string(),
+                    sql_text: Some("SELECT endpoint FROM targets LIMIT 1".to_string()),
+                    redis_command: None,
+                    redis_args: None,
+                    http_config: None,
+                    timeout_ms: 1_000,
+                    max_rows: Some(1),
+                    is_write: false,
+                    capture_rules: vec![simmock_protocol::CaptureRuleSpec {
+                        var: "BASE_URL".to_string(),
+                        path: "$.rows[0].endpoint".to_string(),
+                        regex: None,
+                        target_set_slug: None,
+                    }],
                 }],
             });
         post_bank_proj.apis[0].post_steps.push(ScenarioStepSpec {
@@ -4055,6 +4102,7 @@ mod tests {
             delay_ms: None,
             extract: Vec::new(),
             assertions: Vec::new(),
+            target_set_slug: None,
         });
         let err_post_bank = check_non_loopback_high_load_gate(
             &post_bank_proj,
@@ -4294,6 +4342,7 @@ mod tests {
                 delay_ms: Some(1_800),
                 extract: Vec::new(),
                 assertions: Vec::new(),
+                target_set_slug: None,
             });
             project
         })

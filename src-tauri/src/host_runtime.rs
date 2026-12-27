@@ -28,7 +28,7 @@ use simmock_protocol::{
     import_websocat,
     load_plan_canonical_sha256, scenario_canonical_sha256, validate_project_json_secrets,
     validate_project_secrets, ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry,
-    BankVariableScope, DataSourceSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType,
+    DataSourceSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType,
     ImportFormat, ImportOptions, ImportReport, ProtocolKind, SimMockProjectEnvelope, SyncPlan,
     PROJECT_FORMAT,
 };
@@ -3168,8 +3168,9 @@ impl DesktopHostRuntime {
             .load_result
             .project
             .bank
-            .operations
+            .sets
             .iter()
+            .flat_map(|s| &s.operations)
             .find(|o| o.key == operation_key)
             .cloned()
             .ok_or_else(|| {
@@ -4004,6 +4005,8 @@ impl DesktopHostRuntime {
                 layout: snap.layout,
                 requests: snap.requests,
                 request_directories: snap.request_directories,
+                standalone_port: None,
+                standalone_keep_prefix: true,
             },
         })
     }
@@ -4216,45 +4219,45 @@ impl DesktopHostRuntime {
             locale = Some(project.project.faker_locale.clone());
 
             // 1. Global Data Bank variables (lowest precedence)
-            for bank_var in &project.bank.variables {
-                if bank_var.scope != BankVariableScope::Global {
-                    continue;
-                }
-                let symbol = if bank_var.name.trim().is_empty() {
-                    bank_var.key.as_str()
-                } else {
-                    bank_var.name.as_str()
-                };
-                if bank_var.is_secret {
-                    let candidates = [
-                        format!("bank/{}", bank_var.key),
-                        format!("bank/{symbol}"),
-                        format!("{}/{}", project.project.code, bank_var.key),
-                    ];
-                    for candidate in candidates {
-                        if let Some(val) = self
-                            .inner
-                            .vault
-                            .get_secret(&candidate)
-                            .await
-                            .map_err(DesktopHostError::from)?
-                        {
-                            if !val.is_empty() {
-                                secrets.push(val.clone());
+            if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
+                for bank_var in &global_set.variables {
+                    let symbol = if bank_var.name.trim().is_empty() {
+                        bank_var.key.as_str()
+                    } else {
+                        bank_var.name.as_str()
+                    };
+                    if bank_var.is_secret {
+                        let candidates = [
+                            format!("bank-set/global/{symbol}"),
+                            format!("bank/{}", bank_var.key),
+                            format!("bank/{symbol}"),
+                            format!("{}/{}", project.project.code, bank_var.key),
+                        ];
+                        for candidate in candidates {
+                            if let Some(val) = self
+                                .inner
+                                .vault
+                                .get_secret(&candidate)
+                                .await
+                                .map_err(DesktopHostError::from)?
+                            {
+                                if !val.is_empty() {
+                                    secrets.push(val.clone());
+                                }
+                                let jv = Value::String(val);
+                                global_map.insert(symbol.to_string(), jv.clone());
+                                if symbol != "global" && symbol != "interface" {
+                                    vars.insert(symbol.to_string(), jv);
+                                }
+                                break;
                             }
-                            let jv = Value::String(val);
-                            global_map.insert(symbol.to_string(), jv.clone());
-                            if symbol != "global" && symbol != "interface" {
-                                vars.insert(symbol.to_string(), jv);
-                            }
-                            break;
                         }
-                    }
-                } else if let Some(val) = &bank_var.value {
-                    let jv = Value::String(val.clone());
-                    global_map.insert(symbol.to_string(), jv.clone());
-                    if symbol != "global" && symbol != "interface" {
-                        vars.insert(symbol.to_string(), jv);
+                    } else if let Some(val) = &bank_var.value {
+                        let jv = Value::String(val.clone());
+                        global_map.insert(symbol.to_string(), jv.clone());
+                        if symbol != "global" && symbol != "interface" {
+                            vars.insert(symbol.to_string(), jv);
+                        }
                     }
                 }
             }
@@ -4628,9 +4631,7 @@ fn compute_project_entity_hashes(
             environment_canonical_sha256(env).map_err(DesktopHostError::from)?,
         );
     }
-    if !(project.bank.datasources.is_empty()
-        && project.bank.variables.is_empty()
-        && project.bank.operations.is_empty())
+    if !(project.bank.datasources.is_empty() && project.bank.sets.is_empty())
     {
         hashes.insert(
             "bank:bank".to_string(),
@@ -6577,7 +6578,13 @@ service Greeter {
             secret_ref: None,
             is_enabled: true,
         });
-        project.bank.operations = vec![
+        project.bank.sets = vec![simmock_protocol::BankVariableSetSpec {
+            slug: "global".to_string(),
+            name: "Global".to_string(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![
             BankOperationSpec {
                 key: "seed-item".to_string(),
                 name: "Seed Item".to_string(),
@@ -6589,6 +6596,7 @@ service Greeter {
                 ),
                 redis_command: None,
                 redis_args: None,
+                http_config: None,
                 is_write: true,
                 timeout_ms: 3_000,
                 max_rows: Some(100),
@@ -6604,12 +6612,15 @@ service Greeter {
                 ),
                 redis_command: None,
                 redis_args: None,
+                http_config: None,
                 is_write: false,
                 timeout_ms: 3_000,
                 max_rows: Some(100),
                 capture_rules: vec![CaptureRuleSpec {
                     var: "fetched_qty".to_string(),
                     path: "$.rows[0].qty".to_string(),
+                    regex: None,
+                    target_set_slug: None,
                 }],
             },
             BankOperationSpec {
@@ -6620,12 +6631,14 @@ service Greeter {
                 sql_text: Some("DELETE FROM items WHERE code = ${vars.seed_code}".to_string()),
                 redis_command: None,
                 redis_args: None,
+                http_config: None,
                 is_write: true,
                 timeout_ms: 3_000,
                 max_rows: Some(100),
                 capture_rules: Vec::new(),
             },
-        ];
+            ],
+        }];
 
         project.scenarios.push(ScenarioSpec {
             id: "inventory-e2e".to_string(),
@@ -6646,6 +6659,7 @@ service Greeter {
                 delay_ms: None,
                 extract: Vec::new(),
                 assertions: Vec::new(),
+                target_set_slug: None,
             }],
             main_steps: vec![
                 ScenarioStepSpec {
@@ -6659,6 +6673,7 @@ service Greeter {
                     delay_ms: None,
                     extract: Vec::new(),
                     assertions: Vec::new(),
+                    target_set_slug: None,
                 },
                 ScenarioStepSpec {
                     id: "main-api".to_string(),
@@ -6682,6 +6697,7 @@ service Greeter {
                             expected: Some(json!("SKU-OVERRIDE")),
                         },
                     ],
+                    target_set_slug: None,
                 },
             ],
             teardown_steps: vec![ScenarioStepSpec {
@@ -6695,6 +6711,7 @@ service Greeter {
                 delay_ms: None,
                 extract: Vec::new(),
                 assertions: Vec::new(),
+                target_set_slug: None,
             }],
         });
 
@@ -8568,6 +8585,8 @@ service Greeter {
             ws_frame_type: WsFrameType::Text,
             assertions: Vec::new(),
             extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
             settings: crate::workspace_store::RequestSettingsSpec::default(),
             description: "Caller request".to_string(),
         };

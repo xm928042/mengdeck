@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use simmock_matcher::MatchType;
 use simmock_protocol::{
-    validate_project_json_secrets, validate_project_secrets, ApiSpec, AssertionSpec, AssetKind,
-    AssetManifestEntry, BankOperationSpec, BankSpec, BankVariableSpec, DataSourceSpec,
+    validate_bank_set_slug, validate_personal_space_secrets, validate_project_json_secrets,
+    validate_project_secrets, ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry,
+    BankSpec, BankVariableSetSpec, DataSourceSpec,
     EnvVariableSpec, EnvironmentScope, EnvironmentSpec, ExampleStub, GrpcCallType,
-    GrpcMethodSpec, LoadPlanSpec, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepSpec,
+    GrpcMethodSpec, LoadPlanSpec, PersonalSpaceEnvelope, ProjectMeta, ProtocolKind,
+    RequestAuthKind as ProtocolRequestAuthKind, RequestAuthSpec as ProtocolRequestAuthSpec,
+    SavedRequestSpec as ProtocolSavedRequestSpec, ScenarioSpec, ScenarioStepSpec,
     SimMockProjectEnvelope, WsFrameType, PROJECT_FORMAT,
 };
 use simmock_runner::error::sanitize_ascii;
@@ -55,6 +58,12 @@ pub struct WorkspaceFolderInspection {
     pub name: Option<String>,
     /// Default mock port extracted from `simmock.project.json` when `status == ExistingWorkspace`.
     pub default_port: Option<u16>,
+    /// Optional standalone listener port override for this project.
+    #[serde(default)]
+    pub standalone_port: Option<u16>,
+    /// Whether standalone listener keeps the `/mock/{project_code}` prefix (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub standalone_keep_prefix: bool,
     /// Chinese diagnostic message when `status` is `InvalidManifest` or `NotDirectory`.
     pub message_zh: Option<String>,
     /// English diagnostic message when `status` is `InvalidManifest` or `NotDirectory`.
@@ -98,6 +107,12 @@ pub struct WorkspaceLoadResult {
     /// Loaded desktop-local API caller folder list from `requests/collection.json`.
     #[serde(default)]
     pub request_directories: Vec<String>,
+    /// Optional standalone listener port declared in `simmock.project.json`.
+    #[serde(default)]
+    pub standalone_port: Option<u16>,
+    /// Whether standalone listener keeps `/mock/{project_code}` prefix (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub standalone_keep_prefix: bool,
 }
 
 const fn default_true() -> bool {
@@ -322,9 +337,87 @@ pub struct SavedRequestSpec {
     #[serde(default)]
     pub extract_rules: Vec<RequestExtractRuleSpec>,
     #[serde(default)]
+    pub pre_steps: Vec<ScenarioStepSpec>,
+    #[serde(default)]
+    pub post_steps: Vec<ScenarioStepSpec>,
+    #[serde(default)]
     pub settings: RequestSettingsSpec,
     #[serde(default)]
     pub description: String,
+}
+
+impl SavedRequestSpec {
+    /// Projects this desktop request into the shared [`simmock_protocol::SavedRequestSpec`]
+    /// contract for cross-crate secret and step-target validation.
+    #[must_use]
+    pub fn to_protocol_saved_request(&self) -> ProtocolSavedRequestSpec {
+        let opt_non_empty = |s: &str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let headers = self
+            .headers
+            .iter()
+            .filter(|kv| kv.enabled)
+            .map(|kv| (kv.key.clone(), kv.value.clone()))
+            .collect();
+        let query = self
+            .params
+            .iter()
+            .filter(|kv| kv.enabled)
+            .map(|kv| (kv.key.clone(), kv.value.clone()))
+            .collect();
+        let auth_kind = match self.auth.kind {
+            RequestAuthKind::None => ProtocolRequestAuthKind::None,
+            RequestAuthKind::Bearer => ProtocolRequestAuthKind::Bearer,
+            RequestAuthKind::Basic => ProtocolRequestAuthKind::Basic,
+            RequestAuthKind::ApiKey => ProtocolRequestAuthKind::ApiKey,
+        };
+        let body_mode = match self.body_mode {
+            RequestBodyMode::None => "none",
+            RequestBodyMode::Json => "json",
+            RequestBodyMode::Text => "raw",
+            RequestBodyMode::Xml => "raw",
+            RequestBodyMode::Html => "raw",
+            RequestBodyMode::Javascript => "raw",
+            RequestBodyMode::Raw => "raw",
+            RequestBodyMode::Multipart => "multipart",
+            RequestBodyMode::Urlencoded => "form",
+            RequestBodyMode::Binary => "binary",
+        }
+        .to_string();
+
+        ProtocolSavedRequestSpec {
+            id: self.id.clone(),
+            folder_path: self.directory_path.clone(),
+            protocol: self.protocol,
+            method: self.method.clone(),
+            url: self.url.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            headers,
+            query,
+            body_mode,
+            body: opt_non_empty(&self.body_text),
+            binary_file_path: opt_non_empty(&self.binary_file_path),
+            auth: ProtocolRequestAuthSpec {
+                kind: auth_kind,
+                token: opt_non_empty(&self.auth.token),
+                username: opt_non_empty(&self.auth.username),
+                password: opt_non_empty(&self.auth.password),
+                api_key_name: opt_non_empty(&self.auth.api_key_name),
+                api_key_value: opt_non_empty(&self.auth.api_key_value),
+                api_key_in: Some(match self.auth.api_key_in {
+                    ApiKeyLocation::Header => "header".to_string(),
+                    ApiKeyLocation::Query => "query".to_string(),
+                }),
+            },
+            pre_steps: self.pre_steps.clone(),
+            post_steps: self.post_steps.clone(),
+            assertions: self.assertions.clone(),
+            sort_order: self.sort_order,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -340,12 +433,20 @@ struct ProjectManifestFile {
     project: ProjectMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     directories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standalone_port: Option<u16>,
+    #[serde(default = "default_true")]
+    standalone_keep_prefix: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct ProjectManifestHeader {
     format: String,
     project: ProjectMeta,
+    #[serde(default)]
+    standalone_port: Option<u16>,
+    #[serde(default = "default_true")]
+    standalone_keep_prefix: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +945,8 @@ pub fn inspect_workspace_folder(
                 project_code: None,
                 name: None,
                 default_port: None,
+                standalone_port: None,
+                standalone_keep_prefix: true,
                 message_zh: None,
                 message_en: None,
             });
@@ -864,6 +967,8 @@ pub fn inspect_workspace_folder(
             project_code: None,
             name: None,
             default_port: None,
+            standalone_port: None,
+            standalone_keep_prefix: true,
             message_zh: Some(format!("路径 `{display}` 不是目录，请选择有效的文件夹")),
             message_en: Some(format!(
                 "Path `{}` is not a directory; please select a valid folder",
@@ -881,6 +986,8 @@ pub fn inspect_workspace_folder(
                 project_code: None,
                 name: None,
                 default_port: None,
+                standalone_port: None,
+                standalone_keep_prefix: true,
                 message_zh: Some(err.message_zh),
                 message_en: Some(err.message_en),
             });
@@ -896,6 +1003,8 @@ pub fn inspect_workspace_folder(
             project_code: None,
             name: None,
             default_port: None,
+            standalone_port: None,
+            standalone_keep_prefix: true,
             message_zh: None,
             message_en: None,
         }),
@@ -914,6 +1023,8 @@ pub fn inspect_workspace_folder(
                 project_code: Some(header.project.code),
                 name: Some(header.project.name),
                 default_port: Some(header.project.default_port),
+                standalone_port: header.standalone_port,
+                standalone_keep_prefix: header.standalone_keep_prefix,
                 message_zh: None,
                 message_en: None,
             }),
@@ -923,6 +1034,8 @@ pub fn inspect_workspace_folder(
                 project_code: None,
                 name: None,
                 default_port: None,
+                standalone_port: None,
+                standalone_keep_prefix: true,
                 message_zh: Some(err.message_zh),
                 message_en: Some(err.message_en),
             }),
@@ -989,6 +1102,190 @@ pub fn ensure_workspace_gitignore(
     atomic_write_bytes(&target, updated.as_bytes(), tracker)
 }
 
+/// Returns the built-in `"global"` Data Bank variable set (`is_builtin: true`).
+#[must_use]
+pub fn default_global_bank_set() -> BankVariableSetSpec {
+    BankVariableSetSpec {
+        slug: "global".to_string(),
+        name: "Global".to_string(),
+        description: String::new(),
+        is_builtin: true,
+        variables: Vec::new(),
+        operations: Vec::new(),
+    }
+}
+
+/// Ensures `bank/sets/global.set.json` exists inside `root` without overwriting an existing file.
+pub fn ensure_global_bank_set_file(
+    root: &Path,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<PathBuf, DesktopHostError> {
+    ensure_dir_all_tracked(root, tracker)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let sets_dir = resolve_safe_workspace_path(&canonical_root, "bank/sets")?;
+    ensure_dir_all_tracked(&sets_dir, tracker)?;
+    let global_path = resolve_safe_workspace_path(&canonical_root, "bank/sets/global.set.json")?;
+    if !global_path.exists() {
+        let global_set = default_global_bank_set();
+        atomic_write_bytes(
+            &global_path,
+            to_pretty_json_deterministic(&global_set)?.as_bytes(),
+            tracker,
+        )?;
+    }
+    Ok(global_path)
+}
+
+/// Validates and atomically persists a single Data Bank variable set under `bank/sets/<slug>.set.json`.
+pub fn save_bank_variable_set(
+    root: &Path,
+    set: &BankVariableSetSpec,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<PathBuf, DesktopHostError> {
+    validate_bank_variable_set_strict(set)?;
+    let raw_val = serde_json::to_value(set).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化变量集用于安全校验失败：{err}"),
+            format!("Failed to serialize bank variable set for secret validation: {err}"),
+        )
+    })?;
+    let rel = format!("bank/sets/{}.set.json", set.slug);
+    validate_no_smp_tokens_in_json(&raw_val, &rel)?;
+
+    ensure_dir_all_tracked(root, tracker)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let sets_dir = resolve_safe_workspace_path(&canonical_root, "bank/sets")?;
+    ensure_dir_all_tracked(&sets_dir, tracker)?;
+    let set_path = resolve_safe_workspace_path(&canonical_root, &rel)?;
+    atomic_write_bytes(
+        &set_path,
+        to_pretty_json_deterministic(set)?.as_bytes(),
+        tracker,
+    )?;
+    Ok(set_path)
+}
+
+/// Deletes `bank/sets/<slug>.set.json`, strictly forbidding deletion of built-in `"global"`.
+pub fn delete_bank_variable_set(
+    root: &Path,
+    slug: &str,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = slug.trim();
+    if trimmed == "global" {
+        return Err(DesktopHostError::new(
+            "desktop.builtin_bank_set_protected",
+            "内置 `global` 变量集合不允许删除",
+            "Built-in `global` variable set cannot be deleted",
+        ));
+    }
+    validate_bank_set_slug(trimmed).map_err(DesktopHostError::from)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let rel = format!("bank/sets/{trimmed}.set.json");
+    let target = resolve_safe_workspace_path(&canonical_root, &rel)?;
+    if !target.exists() {
+        return Ok(false);
+    }
+    if let Some(t) = tracker {
+        if let Some(parent) = target.parent() {
+            t.record_write(parent);
+        }
+        t.record_write(&target);
+    }
+    fs::remove_file(&target).map_err(|err| {
+        DesktopHostError::io(
+            format!("删除变量集文件失败 `{rel}`"),
+            format!("Failed to remove bank variable set file `{rel}`"),
+            err,
+        )
+    })?;
+    Ok(true)
+}
+
+/// Renames a non-builtin Data Bank variable set file and slug atomically.
+pub fn rename_bank_variable_set(
+    root: &Path,
+    old_slug: &str,
+    new_slug: &str,
+    new_name: Option<&str>,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<BankVariableSetSpec, DesktopHostError> {
+    let old_trimmed = old_slug.trim();
+    let new_trimmed = new_slug.trim();
+    if old_trimmed == "global" || new_trimmed == "global" {
+        return Err(DesktopHostError::new(
+            "desktop.builtin_bank_set_protected",
+            "内置 `global` 变量集合不允许重命名或被覆盖",
+            "Built-in `global` variable set cannot be renamed or overwritten",
+        ));
+    }
+    validate_bank_set_slug(old_trimmed).map_err(DesktopHostError::from)?;
+    validate_bank_set_slug(new_trimmed).map_err(DesktopHostError::from)?;
+
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let old_rel = format!("bank/sets/{old_trimmed}.set.json");
+    let new_rel = format!("bank/sets/{new_trimmed}.set.json");
+    let old_path = resolve_safe_workspace_path(&canonical_root, &old_rel)?;
+    if !old_path.is_file() {
+        return Err(DesktopHostError::not_found(
+            format!("变量集合 `{old_trimmed}`"),
+            format!("Bank variable set `{old_trimmed}`"),
+        ));
+    }
+    let new_path = resolve_safe_workspace_path(&canonical_root, &new_rel)?;
+    if old_trimmed != new_trimmed && new_path.exists() {
+        return Err(DesktopHostError::invalid_input(
+            format!("变量集合 `{new_trimmed}` 已存在"),
+            format!("Bank variable set `{new_trimmed}` already exists"),
+        ));
+    }
+
+    let raw = read_and_parse_json_value(&old_path, &old_rel)?;
+    let mut set: BankVariableSetSpec =
+        serde_json::from_value(raw).map_err(|err| invalid_json_error(&old_rel, err))?;
+    if set.is_builtin {
+        return Err(DesktopHostError::new(
+            "desktop.builtin_bank_set_protected",
+            "内置变量集合不允许重命名",
+            "Built-in variable set cannot be renamed",
+        ));
+    }
+    set.slug = new_trimmed.to_string();
+    if let Some(name) = new_name.map(str::trim).filter(|s| !s.is_empty()) {
+        set.name = name.to_string();
+    }
+    save_bank_variable_set(&canonical_root, &set, tracker)?;
+    if old_trimmed != new_trimmed {
+        if let Some(t) = tracker {
+            if let Some(parent) = old_path.parent() {
+                t.record_write(parent);
+            }
+            t.record_write(&old_path);
+        }
+        fs::remove_file(&old_path).map_err(|err| {
+            DesktopHostError::io(
+                format!("清理旧变量集文件失败 `{old_rel}`"),
+                format!("Failed to remove old bank variable set file `{old_rel}`"),
+                err,
+            )
+        })?;
+    }
+    Ok(set)
+}
+
+fn validate_bank_variable_set_strict(set: &BankVariableSetSpec) -> Result<(), DesktopHostError> {
+    let probe = PersonalSpaceEnvelope {
+        requests: Vec::new(),
+        environments: Vec::new(),
+        bank: BankSpec {
+            datasources: Vec::new(),
+            sets: vec![set.clone()],
+        },
+        updated_at: String::new(),
+    };
+    validate_personal_space_secrets(&probe).map_err(DesktopHostError::from)
+}
+
 /// Constructs a clean, secret-free default [`SimMockProjectEnvelope`] for initializing a new workspace.
 #[must_use]
 pub fn create_default_project(code: &str, name: &str, default_port: u16) -> SimMockProjectEnvelope {
@@ -1032,7 +1329,10 @@ pub fn create_default_project(code: &str, name: &str, default_port: u16) -> SimM
             }],
         }],
         apis: Vec::new(),
-        bank: BankSpec::default(),
+        bank: BankSpec {
+            datasources: Vec::new(),
+            sets: vec![default_global_bank_set()],
+        },
         scenarios: Vec::new(),
         load_plans: Vec::new(),
         assets_manifest: Vec::new(),
@@ -1041,9 +1341,35 @@ pub fn create_default_project(code: &str, name: &str, default_port: u16) -> SimM
 
 /// Validates secret hygiene & path safety first, then atomically writes a project into the
 /// Git-friendly split workspace layout while recording all writes in `tracker`.
+///
+/// Preserves existing `standalone_port` and `standalone_keep_prefix` fields from
+/// `simmock.project.json` when the manifest already exists.
 pub fn save_workspace(
     root: &Path,
     project: &SimMockProjectEnvelope,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<(), DesktopHostError> {
+    let (standalone_port, standalone_keep_prefix) = read_existing_standalone_options(root);
+    save_workspace_with_options(root, project, standalone_port, standalone_keep_prefix, tracker)
+}
+
+fn read_existing_standalone_options(root: &Path) -> (Option<u16>, bool) {
+    let Ok(canonical_root) = canonicalize_workspace_root(root) else {
+        return (None, true);
+    };
+    match read_project_manifest_header(&canonical_root) {
+        Ok(header) => (header.standalone_port, header.standalone_keep_prefix),
+        Err(_) => (None, true),
+    }
+}
+
+/// Validates secret hygiene & path safety first, then atomically writes a project along with
+/// desktop-local `standalone_port` and `standalone_keep_prefix` manifest metadata.
+pub fn save_workspace_with_options(
+    root: &Path,
+    project: &SimMockProjectEnvelope,
+    standalone_port: Option<u16>,
+    standalone_keep_prefix: bool,
     tracker: Option<&SelfWriteTracker>,
 ) -> Result<(), DesktopHostError> {
     // Hard secret gate BEFORE touching disk.
@@ -1090,8 +1416,7 @@ pub fn save_workspace(
         "environments",
         "bank",
         "bank/datasources.json",
-        "bank/variables.json",
-        "bank/operations.json",
+        "bank/sets",
         "apis",
         "scenarios",
         "load_plans",
@@ -1112,6 +1437,8 @@ pub fn save_workspace(
         exported_at: project.exported_at.clone(),
         project: project.project.clone(),
         directories: project.directories.clone(),
+        standalone_port,
+        standalone_keep_prefix,
     };
     let manifest_path = resolve_safe_workspace_path(&canonical_root, "simmock.project.json")?;
     let manifest_json = to_pretty_json_deterministic(&manifest)?;
@@ -1133,7 +1460,7 @@ pub fn save_workspace(
     }
     cleanup_stale_files_in_flat_dir(&env_dir, ".env.json", &written_env_files, tracker)?;
 
-    // 4. Write `bank/{datasources,variables,operations}.json`.
+    // 4. Write `bank/datasources.json` and `bank/sets/*.set.json` (always keeping built-in `global`).
     let bank_dir = resolve_safe_workspace_path(&canonical_root, "bank")?;
     ensure_dir_all_tracked(&bank_dir, tracker)?;
     let ds_path = resolve_safe_workspace_path(&canonical_root, "bank/datasources.json")?;
@@ -1142,18 +1469,37 @@ pub fn save_workspace(
         to_pretty_json_deterministic(&project.bank.datasources)?.as_bytes(),
         tracker,
     )?;
-    let vars_path = resolve_safe_workspace_path(&canonical_root, "bank/variables.json")?;
-    atomic_write_bytes(
-        &vars_path,
-        to_pretty_json_deterministic(&project.bank.variables)?.as_bytes(),
-        tracker,
-    )?;
-    let ops_path = resolve_safe_workspace_path(&canonical_root, "bank/operations.json")?;
-    atomic_write_bytes(
-        &ops_path,
-        to_pretty_json_deterministic(&project.bank.operations)?.as_bytes(),
-        tracker,
-    )?;
+
+    let sets_dir = resolve_safe_workspace_path(&canonical_root, "bank/sets")?;
+    ensure_dir_all_tracked(&sets_dir, tracker)?;
+    let mut written_set_files = HashSet::new();
+    let mut has_global = false;
+    for set in &project.bank.sets {
+        if set.slug == "global" {
+            has_global = true;
+        }
+        let rel = format!("bank/sets/{}.set.json", set.slug);
+        let set_path = resolve_safe_workspace_path(&canonical_root, &rel)?;
+        atomic_write_bytes(
+            &set_path,
+            to_pretty_json_deterministic(set)?.as_bytes(),
+            tracker,
+        )?;
+        written_set_files.insert(set_path);
+    }
+    if !has_global {
+        let global_path =
+            resolve_safe_workspace_path(&canonical_root, "bank/sets/global.set.json")?;
+        if !global_path.exists() {
+            atomic_write_bytes(
+                &global_path,
+                to_pretty_json_deterministic(&default_global_bank_set())?.as_bytes(),
+                tracker,
+            )?;
+        }
+        written_set_files.insert(global_path);
+    }
+    cleanup_stale_files_in_flat_dir(&sets_dir, ".set.json", &written_set_files, tracker)?;
 
     // 5. Write `apis/<sanitized_dir>/<slug>.api.json` + `<slug>.stubs/<idx>-<stub>.meta.json` + `.template.<ext>`.
     let apis_dir = resolve_safe_workspace_path(&canonical_root, "apis")?;
@@ -1477,6 +1823,14 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
     if raw_value.get("apis").and_then(Value::as_array).is_some() && !has_split_apis_dir {
         validate_project_json_secrets(&raw_value).map_err(DesktopHostError::from)?;
         validate_no_smp_tokens_in_json(&raw_value, "simmock.project.json")?;
+        let standalone_port = raw_value
+            .get("standalone_port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok());
+        let standalone_keep_prefix = raw_value
+            .get("standalone_keep_prefix")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let project: SimMockProjectEnvelope = serde_json::from_value(raw_value).map_err(|err| {
             DesktopHostError::new(
                 "desktop.invalid_json",
@@ -1500,6 +1854,8 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
             layout: WorkspaceLayoutKind::MonolithicFile,
             requests,
             request_directories,
+            standalone_port,
+            standalone_keep_prefix,
         });
     }
 
@@ -1564,6 +1920,8 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
         layout: WorkspaceLayoutKind::SplitDirectory,
         requests,
         request_directories,
+        standalone_port: manifest.standalone_port,
+        standalone_keep_prefix: manifest.standalone_keep_prefix,
     })
 }
 
@@ -1663,65 +2021,62 @@ fn load_split_bank(
         }
     }
 
-    if let Some(vars_path) = resolve_optional_existing_file(canonical_root, "bank/variables.json")?
-    {
-        let rel = "bank/variables.json";
-        match read_and_parse_json_value(&vars_path, rel) {
-            Ok(val) => {
-                if let Err(err) = validate_no_smp_tokens_in_json(&val, rel) {
-                    parse_errors.push(WorkspaceParseError {
-                        relative_path: rel.to_string(),
-                        error: err,
-                    });
-                } else {
-                    match serde_json::from_value::<Vec<BankVariableSpec>>(val) {
-                        Ok(list) => match validate_bank_variables_secrets(&list) {
-                            Ok(()) => bank.variables = list,
-                            Err(err) => parse_errors.push(WorkspaceParseError {
-                                relative_path: rel.to_string(),
-                                error: err,
-                            }),
-                        },
-                        Err(err) => parse_errors.push(WorkspaceParseError {
-                            relative_path: rel.to_string(),
-                            error: invalid_json_error(rel, err),
-                        }),
-                    }
-                }
+    let set_files = collect_flat_files_with_suffix(canonical_root, "bank/sets", ".set.json")?;
+    let mut seen_slugs = HashSet::new();
+    for (rel_path, abs_path) in set_files {
+        let val = match read_and_parse_json_value(&abs_path, &rel_path) {
+            Ok(v) => v,
+            Err(err) => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: rel_path,
+                    error: err,
+                });
+                continue;
             }
-            Err(err) => parse_errors.push(WorkspaceParseError {
-                relative_path: rel.to_string(),
+        };
+        if let Err(err) = validate_no_smp_tokens_in_json(&val, &rel_path) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
                 error: err,
-            }),
+            });
+            continue;
         }
+        let set: BankVariableSetSpec = match serde_json::from_value(val) {
+            Ok(item) => item,
+            Err(err) => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: rel_path.clone(),
+                    error: invalid_json_error(&rel_path, err),
+                });
+                continue;
+            }
+        };
+        if let Err(err) = validate_bank_variable_set_strict(&set) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
+                error: err,
+            });
+            continue;
+        }
+        if !seen_slugs.insert(set.slug.clone()) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
+                error: DesktopHostError::new(
+                    "protocol.duplicate_bank_set_slug",
+                    format!("检测到重复的变量集 slug：`{}`", set.slug),
+                    format!("Duplicate bank variable set slug detected: `{}`", set.slug),
+                ),
+            });
+            continue;
+        }
+        bank.sets.push(set);
     }
 
-    if let Some(ops_path) = resolve_optional_existing_file(canonical_root, "bank/operations.json")?
-    {
-        let rel = "bank/operations.json";
-        match read_and_parse_json_value(&ops_path, rel) {
-            Ok(val) => {
-                if let Err(err) = validate_no_smp_tokens_in_json(&val, rel) {
-                    parse_errors.push(WorkspaceParseError {
-                        relative_path: rel.to_string(),
-                        error: err,
-                    });
-                } else {
-                    match serde_json::from_value::<Vec<BankOperationSpec>>(val) {
-                        Ok(list) => bank.operations = list,
-                        Err(err) => parse_errors.push(WorkspaceParseError {
-                            relative_path: rel.to_string(),
-                            error: invalid_json_error(rel, err),
-                        }),
-                    }
-                }
-            }
-            Err(err) => parse_errors.push(WorkspaceParseError {
-                relative_path: rel.to_string(),
-                error: err,
-            }),
-        }
-    }
+    bank.sets.sort_by(|a, b| match (a.slug == "global", b.slug == "global") {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.slug.cmp(&b.slug),
+    });
 
     Ok(bank)
 }
@@ -2666,25 +3021,6 @@ fn validate_single_environment_secrets(env: &EnvironmentSpec) -> Result<(), Desk
     Ok(())
 }
 
-fn validate_bank_variables_secrets(vars: &[BankVariableSpec]) -> Result<(), DesktopHostError> {
-    for var in vars {
-        if var.is_secret && var.value.is_some() {
-            return Err(DesktopHostError::new(
-                "protocol.secret_plaintext_forbidden",
-                format!(
-                    "数据银行变量 `{}` 标记为密钥，禁止包含明文 value",
-                    var.key
-                ),
-                format!(
-                    "Bank variable `{}` is marked as secret and must not carry a plaintext value",
-                    var.key
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_datasources_secrets(datasources: &[DataSourceSpec]) -> Result<(), DesktopHostError> {
     let mut probe = create_default_project("probe", "probe", 8787);
     probe.bank.datasources = datasources.to_vec();
@@ -2848,13 +3184,22 @@ pub fn validate_saved_request_secrets(
     if contains_smp_token_in_json(&raw_val) {
         return Err(request_secret_forbidden_error(
             format!(
-                "请求 `{display_rel}` 中检测到明文 `smp_` 项目令牌，禁止落盘，请改用 `${{vars.TOKEN}}` 或系统钥匙串"
+                "请求 `{display_rel}` 中检测到明文 `smp_` 或 `smu_` 令牌，禁止落盘，请改用 `${{vars.TOKEN}}` 或系统钥匙串"
             ),
             format!(
-                "Plaintext `smp_` project token detected in `{display_rel}`; use `${{vars.TOKEN}}` or OS Keyring instead"
+                "Plaintext `smp_` or `smu_` token detected in `{display_rel}`; use `${{vars.TOKEN}}` or OS Keyring instead"
             ),
         ));
     }
+
+    // Cross-crate check for auth credentials and step target_set_slugs.
+    let probe = PersonalSpaceEnvelope {
+        requests: vec![req.to_protocol_saved_request()],
+        environments: Vec::new(),
+        bank: BankSpec::default(),
+        updated_at: String::new(),
+    };
+    validate_personal_space_secrets(&probe).map_err(DesktopHostError::from)?;
 
     for (section_zh, section_en, items) in [
         ("请求头", "header", &req.headers),
@@ -2939,31 +3284,32 @@ fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), De
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
             format!(
-                "在 `{display_rel}` 中检测到明文 `smp_` 项目令牌，禁止写入或加载纯文本工作区"
+                "在 `{display_rel}` 中检测到明文 `smp_` 或 `smu_` 令牌，禁止写入或加载纯文本工作区"
             ),
             format!(
-                "Plaintext `smp_` project token detected in `{display_rel}`; plaintext tokens are forbidden in workspace files"
+                "Plaintext `smp_` or `smu_` token detected in `{display_rel}`; plaintext tokens are forbidden in workspace files"
             ),
         ));
     }
     Ok(())
 }
 
-fn contains_raw_smp_token(input: &str) -> bool {
+fn contains_raw_prefixed_token(input: &str, prefix: &str) -> bool {
     let bytes = input.as_bytes();
+    let plen = prefix.len();
     let mut i = 0;
-    while i + 4 < bytes.len() {
-        if input[i..].starts_with("smp_") {
+    while i + plen < bytes.len() {
+        if input[i..].starts_with(prefix) {
             let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             if prev_ok {
-                let mut end = i + 4;
+                let mut end = i + plen;
                 while end < bytes.len()
                     && (bytes[end].is_ascii_alphanumeric()
                         || matches!(bytes[end], b'.' | b'_' | b'-'))
                 {
                     end += 1;
                 }
-                if end - (i + 4) >= 4 {
+                if end - (i + plen) >= 4 {
                     return true;
                 }
             }
@@ -2972,6 +3318,10 @@ fn contains_raw_smp_token(input: &str) -> bool {
         i += ch.len_utf8();
     }
     false
+}
+
+fn contains_raw_smp_token(input: &str) -> bool {
+    contains_raw_prefixed_token(input, "smp_") || contains_raw_prefixed_token(input, "smu_")
 }
 
 fn sanitize_logical_directory_segments(directory_path: &str) -> Result<Vec<String>, DesktopHostError> {
@@ -3464,7 +3814,8 @@ mod tests {
     use super::*;
     use simmock_matcher::{MatchMode, MatchOperator};
     use simmock_protocol::{
-        BankOperationType, BankVariableScope, CaptureRuleSpec, DataSourceType, DatasetBindingSpec,
+        BankOperationSpec, BankOperationType, BankVariableSpec, CaptureRuleSpec, DataSourceType,
+        DatasetBindingSpec,
         DatasetSharingMode, ExtractRuleSpec, GrpcCallType, LoadProfileMode, LoadProfileSpec,
         LoadStageSpec, ScenarioStepKind, SlaOperator, SlaRuleSpec, SseEventSpec, UpstreamProxySpec,
         WsFrameSpec, WsFrameType, WsIntervalPushSpec, WsOnMessageRule, WsRulesSpec,
@@ -3561,6 +3912,7 @@ mod tests {
                         delay_ms: None,
                         extract: Vec::new(),
                         assertions: Vec::new(),
+                        target_set_slug: None,
                     }],
                     post_steps: Vec::new(),
                     grpc: None,
@@ -3843,40 +4195,45 @@ mod tests {
                         is_enabled: true,
                     },
                 ],
-                variables: vec![
-                    BankVariableSpec {
-                        key: "default_currency".to_string(),
-                        name: "currency".to_string(),
-                        scope: BankVariableScope::Global,
-                        api_key: None,
-                        value: Some("CNY".to_string()),
-                        is_secret: false,
-                        source: "manual".to_string(),
-                    },
-                    BankVariableSpec {
-                        key: "signing_secret".to_string(),
-                        name: "signing_secret".to_string(),
-                        scope: BankVariableScope::Global,
-                        api_key: None,
-                        value: None,
-                        is_secret: true,
-                        source: "manual".to_string(),
-                    },
-                ],
-                operations: vec![BankOperationSpec {
-                    key: "seed-order".to_string(),
-                    name: "Seed Order Row".to_string(),
-                    op_type: BankOperationType::DbQuery,
-                    datasource_key: "local-sqlite".to_string(),
-                    sql_text: Some("SELECT id FROM orders LIMIT 1".to_string()),
-                    redis_command: None,
-                    redis_args: None,
-                    timeout_ms: 3000,
-                    max_rows: Some(10),
-                    is_write: false,
-                    capture_rules: vec![CaptureRuleSpec {
-                        var: "existing_order_id".to_string(),
-                        path: "$[0].id".to_string(),
+                sets: vec![BankVariableSetSpec {
+                    slug: "global".to_string(),
+                    name: "Global".to_string(),
+                    description: String::new(),
+                    is_builtin: true,
+                    variables: vec![
+                        BankVariableSpec {
+                            key: "default_currency".to_string(),
+                            name: "currency".to_string(),
+                            value: Some("CNY".to_string()),
+                            is_secret: false,
+                            source: "manual".to_string(),
+                        },
+                        BankVariableSpec {
+                            key: "signing_secret".to_string(),
+                            name: "signing_secret".to_string(),
+                            value: None,
+                            is_secret: true,
+                            source: "manual".to_string(),
+                        },
+                    ],
+                    operations: vec![BankOperationSpec {
+                        key: "seed-order".to_string(),
+                        name: "Seed Order Row".to_string(),
+                        op_type: BankOperationType::DbQuery,
+                        datasource_key: "local-sqlite".to_string(),
+                        sql_text: Some("SELECT id FROM orders LIMIT 1".to_string()),
+                        redis_command: None,
+                        redis_args: None,
+                        http_config: None,
+                        timeout_ms: 3000,
+                        max_rows: Some(10),
+                        is_write: false,
+                        capture_rules: vec![CaptureRuleSpec {
+                            var: "existing_order_id".to_string(),
+                            path: "$[0].id".to_string(),
+                            regex: None,
+                            target_set_slug: None,
+                        }],
                     }],
                 }],
             },
@@ -3896,6 +4253,7 @@ mod tests {
                     delay_ms: None,
                     extract: Vec::new(),
                     assertions: Vec::new(),
+                    target_set_slug: None,
                 }],
                 main_steps: vec![ScenarioStepSpec {
                     id: "main-create".to_string(),
@@ -3910,12 +4268,14 @@ mod tests {
                         var: "created_id".to_string(),
                         source: "jsonpath".to_string(),
                         expr: "$.order_id".to_string(),
+                        target_set_slug: None,
                     }],
                     assertions: vec![AssertionSpec {
                         target: "status".to_string(),
                         operator: MatchOperator::EqualTo,
                         expected: Some(json!(201)),
                     }],
+                    target_set_slug: None,
                 }],
                 teardown_steps: vec![ScenarioStepSpec {
                     id: "teardown-wait".to_string(),
@@ -3928,6 +4288,7 @@ mod tests {
                     delay_ms: Some(10),
                     extract: Vec::new(),
                     assertions: Vec::new(),
+                    target_set_slug: None,
                 }],
             }],
             load_plans: vec![LoadPlanSpec {
@@ -4004,8 +4365,7 @@ mod tests {
         assert!(root.join("environments/local-mock.env.json").is_file());
         assert!(root.join("environments/staging-server.env.json").is_file());
         assert!(root.join("bank/datasources.json").is_file());
-        assert!(root.join("bank/variables.json").is_file());
-        assert!(root.join("bank/operations.json").is_file());
+        assert!(root.join("bank/sets/global.set.json").is_file());
         assert!(root.join("scenarios/checkout-flow.scenario.json").is_file());
         assert!(root.join("load_plans/checkout-load.load.json").is_file());
         assert!(root.join("assets/assets.json").is_file());
@@ -4600,6 +4960,8 @@ mod tests {
                 expected: Some(json!(200)),
             }],
             extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
             settings: RequestSettingsSpec::default(),
             description: "Sample request".to_string(),
         }
@@ -5186,5 +5548,194 @@ mod tests {
             assert!(dangling_folder_res.message_zh.is_some());
             assert!(dangling_folder_res.message_en.is_some());
         }
+    }
+
+    #[test]
+    fn bank_sets_global_protection_slug_validation_fault_isolation_and_secret_gates() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let root = temp.path().join("sets-ws");
+        let proj = create_default_project("sets-demo", "Sets Demo", 9000);
+        save_workspace(&root, &proj, None).expect("save base workspace");
+
+        // Built-in global.set.json is auto-created with is_builtin: true.
+        let global_path = root.join("bank/sets/global.set.json");
+        assert!(global_path.is_file());
+        let del_global = delete_bank_variable_set(&root, "global", None)
+            .expect_err("global set cannot be deleted");
+        assert_eq!(del_global.code, "desktop.builtin_bank_set_protected");
+        let ren_global = rename_bank_variable_set(&root, "global", "renamed", None, None)
+            .expect_err("global set cannot be renamed");
+        assert_eq!(ren_global.code, "desktop.builtin_bank_set_protected");
+        let overwrite_global = rename_bank_variable_set(&root, "orders", "global", None, None)
+            .expect_err("cannot rename into global");
+        assert_eq!(overwrite_global.code, "desktop.builtin_bank_set_protected");
+
+        // Invalid and reserved slugs are rejected on write.
+        for bad_slug in ["BadSlug", "123abc", "env", "scenario", "interface", "api", "mock", "auth", "request", "req", ""] {
+            let bad = BankVariableSetSpec {
+                slug: bad_slug.to_string(),
+                name: "Bad".to_string(),
+                description: String::new(),
+                is_builtin: false,
+                variables: Vec::new(),
+                operations: Vec::new(),
+            };
+            let err = save_bank_variable_set(&root, &bad, None)
+                .expect_err("invalid/reserved slug must fail");
+            assert_eq!(err.code, "protocol.invalid_bank_set_slug");
+        }
+
+        // Secret value plaintext and raw `smu_` tokens are rejected on write.
+        let secret_set = BankVariableSetSpec {
+            slug: "auth_ctx".to_string(),
+            name: "Auth".to_string(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![BankVariableSpec {
+                key: "api_key".to_string(),
+                name: "api_key".to_string(),
+                value: Some("plaintext-secret".to_string()),
+                is_secret: true,
+                source: "manual".to_string(),
+            }],
+            operations: Vec::new(),
+        };
+        let sec_err = save_bank_variable_set(&root, &secret_set, None)
+            .expect_err("plaintext secret variable must fail");
+        assert_eq!(sec_err.code, "protocol.secret_plaintext_forbidden");
+
+        let token_set = BankVariableSetSpec {
+            slug: "tok_ctx".to_string(),
+            name: "Tok".to_string(),
+            description: "smu_live_abcdef123456".to_string(),
+            is_builtin: false,
+            variables: Vec::new(),
+            operations: Vec::new(),
+        };
+        let tok_err = save_bank_variable_set(&root, &token_set, None)
+            .expect_err("raw smu_ token must fail");
+        assert_eq!(tok_err.code, "protocol.secret_plaintext_forbidden");
+
+        // Valid custom set roundtrip, rename, and delete.
+        let orders_set = BankVariableSetSpec {
+            slug: "orders".to_string(),
+            name: "Orders Set".to_string(),
+            description: "Order variables".to_string(),
+            is_builtin: false,
+            variables: vec![BankVariableSpec {
+                key: "order_id".to_string(),
+                name: "order_id".to_string(),
+                value: Some("ORD-100".to_string()),
+                is_secret: false,
+                source: "manual".to_string(),
+            }],
+            operations: Vec::new(),
+        };
+        save_bank_variable_set(&root, &orders_set, None).expect("save orders set");
+        assert!(root.join("bank/sets/orders.set.json").is_file());
+        let renamed = rename_bank_variable_set(&root, "orders", "checkout", Some("Checkout"), None)
+            .expect("rename orders -> checkout");
+        assert_eq!(renamed.slug, "checkout");
+        assert!(!root.join("bank/sets/orders.set.json").exists());
+        assert!(root.join("bank/sets/checkout.set.json").is_file());
+
+        // Corrupted .set.json is fault-isolated into parse_errors without breaking healthy sets.
+        fs::write(root.join("bank/sets/broken.set.json"), "{ not valid json")
+            .expect("write corrupted set");
+        let loaded = load_workspace(&root).expect("load workspace with broken set");
+        assert_eq!(loaded.parse_errors.len(), 1);
+        assert_eq!(
+            loaded.parse_errors[0].relative_path,
+            "bank/sets/broken.set.json"
+        );
+        assert_eq!(loaded.project.bank.sets.len(), 2);
+        assert_eq!(loaded.project.bank.sets[0].slug, "global");
+        assert_eq!(loaded.project.bank.sets[1].slug, "checkout");
+
+        assert!(delete_bank_variable_set(&root, "checkout", None).expect("delete checkout"));
+        assert!(!root.join("bank/sets/checkout.set.json").exists());
+    }
+
+    #[test]
+    fn standalone_manifest_options_and_saved_request_steps_roundtrip() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let root = temp.path().join("standalone-ws");
+        let proj = create_default_project("standalone", "Standalone", 9000);
+
+        save_workspace_with_options(&root, &proj, Some(9123), false, None)
+            .expect("save with standalone options");
+        let inspected = inspect_workspace_folder(&root).expect("inspect workspace");
+        assert_eq!(inspected.standalone_port, Some(9123));
+        assert!(!inspected.standalone_keep_prefix);
+
+        let loaded = load_workspace(&root).expect("load workspace");
+        assert_eq!(loaded.standalone_port, Some(9123));
+        assert!(!loaded.standalone_keep_prefix);
+
+        // Plain save_workspace preserves existing standalone options.
+        save_workspace(&root, &proj, None).expect("resave workspace");
+        let reloaded = load_workspace(&root).expect("reload workspace");
+        assert_eq!(reloaded.standalone_port, Some(9123));
+        assert!(!reloaded.standalone_keep_prefix);
+
+        // Legacy manifest missing standalone_* defaults to (None, true).
+        let manifest_path = root.join("simmock.project.json");
+        let mut raw: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        raw.as_object_mut().expect("obj").remove("standalone_port");
+        raw.as_object_mut()
+            .expect("obj")
+            .remove("standalone_keep_prefix");
+        fs::write(&manifest_path, serde_json::to_string_pretty(&raw).expect("ser"))
+            .expect("write legacy manifest");
+        let legacy_loaded = load_workspace(&root).expect("load legacy manifest");
+        assert_eq!(legacy_loaded.standalone_port, None);
+        assert!(legacy_loaded.standalone_keep_prefix);
+
+        // SavedRequestSpec pre_steps/post_steps roundtrip and personal-space secret gate.
+        let mut req = make_saved_request("req-steps", "With Steps", ProtocolKind::Http);
+        req.pre_steps = vec![ScenarioStepSpec {
+            id: "pre-step".to_string(),
+            kind: ScenarioStepKind::SetVar,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: Some("nonce".to_string()),
+            value: Some(json!("abc")),
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+            target_set_slug: Some("global".to_string()),
+        }];
+        req.post_steps = vec![ScenarioStepSpec {
+            id: "post-step".to_string(),
+            kind: ScenarioStepKind::Delay,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: None,
+            value: None,
+            delay_ms: Some(5),
+            extract: Vec::new(),
+            assertions: Vec::new(),
+            target_set_slug: None,
+        }];
+        save_workspace_requests(&root, &[req.clone()], &[], None).expect("save request with steps");
+        let with_req = load_workspace(&root).expect("load with request");
+        assert_eq!(with_req.requests.len(), 1);
+        assert_eq!(with_req.requests[0].pre_steps, req.pre_steps);
+        assert_eq!(with_req.requests[0].post_steps, req.post_steps);
+
+        // Plaintext bearer token in auth.token is rejected by validate_personal_space_secrets.
+        let mut bad_auth_req = make_saved_request("req-bad-auth", "Bad Auth", ProtocolKind::Http);
+        bad_auth_req.auth = RequestAuthSpec {
+            kind: RequestAuthKind::Bearer,
+            token: "raw-bearer-token-secret".to_string(),
+            ..RequestAuthSpec::default()
+        };
+        let auth_err = save_workspace_requests(&root, &[bad_auth_req], &[], None)
+            .expect_err("plaintext auth.token must be rejected");
+        assert_eq!(auth_err.code, "protocol.secret_plaintext_forbidden");
     }
 }
