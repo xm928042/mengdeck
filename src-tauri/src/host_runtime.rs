@@ -21,16 +21,15 @@ use simmock_matcher::{
     schema_diff, templatize, SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
 };
 use simmock_protocol::{
-    api_canonical_sha256, bank_canonical_sha256, canonical_sha256, compute_project_sync_plan,
-    environment_canonical_sha256, export_api_to_curl, export_native_json, export_openapi_json,
-    export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
-    import_har, import_native_json, import_openapi, import_postman_collection, import_proto,
-    import_websocat,
-    load_plan_canonical_sha256, scenario_canonical_sha256, validate_project_json_secrets,
-    validate_project_secrets, ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry,
-    DataSourceSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType,
-    ImportFormat, ImportOptions, ImportReport, ProtocolKind, SimMockProjectEnvelope, SyncPlan,
-    PROJECT_FORMAT,
+    api_canonical_sha256, bank_datasource_canonical_sha256, bank_set_canonical_sha256,
+    canonical_sha256, compute_project_sync_plan, environment_canonical_sha256, export_api_to_curl,
+    export_native_json, export_openapi_json, export_openapi_yaml, export_postman_collection,
+    export_proto, import_auto, import_curl, import_har, import_native_json, import_openapi,
+    import_postman_collection, import_proto, import_websocat, load_plan_canonical_sha256,
+    scenario_canonical_sha256, validate_project_json_secrets, validate_project_secrets, ApiSpec,
+    AssertionSpec, AssetKind, AssetManifestEntry, BankOperationType, BankVariableSetSpec,
+    DataSourceSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions,
+    ImportReport, ProtocolKind, SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
 };
 use simmock_runner::{
     detect_main_bank_ops, encode_multipart_form_data, evaluate_assertions,
@@ -38,11 +37,11 @@ use simmock_runner::{
     BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry, GraphQlClient,
     GraphQlClientRequest, GraphQlClientResponse, GrpcClient, GrpcClientRequest, GrpcClientResponse,
     HttpTimingBreakdown, MockServerConfig, MockServerHandle, MockTrafficEvent, MultipartField,
-    MultipartFieldValue, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
-    ScenarioExecutionReport, ScenarioExecutor, ScenarioRunConfig, SecretProvider, SseClient,
-    SseClientRequest, SseReceivedEvent, SseStreamResult, StepResponseView, WsClient,
-    WsClientRequest, WsConnectRequest, WsLiveEvent, WsLiveHandle, WsSessionResult,
-    DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
+    MultipartFieldValue, MultiProjectMockGateway, RunnerHttpClient, RunnerHttpRequest,
+    RunnerHttpTransport, ScenarioExecutionReport, ScenarioExecutor, ScenarioRunConfig,
+    SecretProvider, SseClient, SseClientRequest, SseReceivedEvent, SseStreamResult,
+    StepResponseView, WsClient, WsClientRequest, WsConnectRequest, WsLiveEvent, WsLiveHandle,
+    WsSessionResult, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
 };
 use simmock_template::{
     DesktopLocalPolicy, GuardedHttpClient, OutboundCaller, OutboundContext, OutboundPolicy,
@@ -54,11 +53,17 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{sanitize_ascii, scrub_sensitive_text, DesktopHostError};
-use crate::keyring::KeyringVault;
-use crate::runtime_db::{
-    DebugHistoryQuery, DebugHistoryRecord, RuntimeDb, WorkspaceRecord, DEFAULT_LOG_MAX_ROWS,
-    DEFAULT_LOG_RETENTION_DAYS,
+use crate::gateway_manager::{
+    self, MockProjectSummary, StandaloneListenerEntry, UnifiedGatewayState, UnifiedGatewayStatus,
+    DEFAULT_UNIFIED_GATEWAY_PORT,
 };
+use crate::keyring::KeyringVault;
+use crate::personal_domain::{self, PersonalRequestsSnapshot, StorageStatus};
+use crate::runtime_db::{
+    DebugHistoryQuery, DebugHistoryRecord, MockProjectRecord, RuntimeDb, WorkspaceRecord,
+    DEFAULT_LOG_MAX_ROWS, DEFAULT_LOG_RETENTION_DAYS, SETTING_UNIFIED_GATEWAY_PORT,
+};
+use crate::storage_manager::StorageManager;
 use crate::watcher::{
     WorkspaceChangedEvent, WorkspaceWatcher, DEFAULT_DEBOUNCE_MS,
     DEFAULT_SELF_WRITE_SUPPRESSION_MS,
@@ -149,6 +154,12 @@ pub struct WorkspaceSnapshot {
     /// Loaded desktop-local API caller folder list from `requests/collection.json`.
     #[serde(default)]
     pub request_directories: Vec<String>,
+    /// Optional standalone listener port declared in `simmock.project.json`.
+    #[serde(default)]
+    pub standalone_port: Option<u16>,
+    /// Whether standalone listener keeps `/mock/{project_code}` prefix (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub standalone_keep_prefix: bool,
 }
 
 /// Live status summary of a workspace's single-port five-protocol mock server.
@@ -757,11 +768,15 @@ struct ActiveWsSession {
 struct DesktopHostInner {
     db: RuntimeDb,
     vault: KeyringVault,
+    storage_manager: StorageManager,
     watcher: WorkspaceWatcher,
     outbound_policy: Arc<DesktopLocalPolicy>,
     open_workspaces: RwLock<HashMap<String, OpenWorkspaceState>>,
     running_mocks: StdRwLock<HashMap<String, WorkspaceMockSlot>>,
     mock_status_index: StdRwLock<HashMap<String, MockStatusMeta>>,
+    unified_gateway: Mutex<Option<UnifiedGatewayState>>,
+    standalone_listeners: Mutex<HashMap<String, StandaloneListenerEntry>>,
+    project_errors: StdRwLock<BTreeMap<String, DesktopHostError>>,
     active_debug_cancels: StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     active_ws_sessions: StdMutex<HashMap<String, ActiveWsSession>>,
     ws_session_gen: AtomicU64,
@@ -804,6 +819,16 @@ impl DesktopHostRuntime {
         vault: KeyringVault,
         debounce_ms: u64,
     ) -> Result<Self, DesktopHostError> {
+        Self::with_storage_manager(db, vault, StorageManager::new(), debounce_ms)
+    }
+
+    /// Creates a new [`DesktopHostRuntime`] with an explicit [`StorageManager`] and watcher debounce.
+    pub fn with_storage_manager(
+        db: RuntimeDb,
+        vault: KeyringVault,
+        storage_manager: StorageManager,
+        debounce_ms: u64,
+    ) -> Result<Self, DesktopHostError> {
         let rt_handle = tokio::runtime::Handle::try_current().map_err(|err| {
             DesktopHostError::internal(
                 format!("初始化桌面宿主运行时需要有效的 Tokio 运行时：{err}"),
@@ -824,11 +849,15 @@ impl DesktopHostRuntime {
         let inner = Arc::new(DesktopHostInner {
             db,
             vault,
+            storage_manager,
             watcher,
             outbound_policy: Arc::new(DesktopLocalPolicy::new()),
             open_workspaces: RwLock::new(HashMap::new()),
             running_mocks: StdRwLock::new(HashMap::new()),
             mock_status_index: StdRwLock::new(HashMap::new()),
+            unified_gateway: Mutex::new(None),
+            standalone_listeners: Mutex::new(HashMap::new()),
+            project_errors: StdRwLock::new(BTreeMap::new()),
             active_debug_cancels: StdMutex::new(HashMap::new()),
             active_ws_sessions: StdMutex::new(HashMap::new()),
             ws_session_gen: AtomicU64::new(0),
@@ -986,6 +1015,8 @@ impl DesktopHostRuntime {
             mock_status,
             requests: load_result.requests,
             request_directories: load_result.request_directories,
+            standalone_port: load_result.standalone_port,
+            standalone_keep_prefix: load_result.standalone_keep_prefix,
         })
     }
 
@@ -1114,6 +1145,8 @@ impl DesktopHostRuntime {
             mock_status,
             requests: load_result.requests,
             request_directories: load_result.request_directories,
+            standalone_port: load_result.standalone_port,
+            standalone_keep_prefix: load_result.standalone_keep_prefix,
         })
     }
 
@@ -1178,6 +1211,8 @@ impl DesktopHostRuntime {
             mock_status,
             requests: load_result.requests,
             request_directories: load_result.request_directories,
+            standalone_port: load_result.standalone_port,
+            standalone_keep_prefix: load_result.standalone_keep_prefix,
         })
     }
 
@@ -1274,6 +1309,8 @@ impl DesktopHostRuntime {
             mock_status,
             requests: state.load_result.requests,
             request_directories: state.load_result.request_directories,
+            standalone_port: state.load_result.standalone_port,
+            standalone_keep_prefix: state.load_result.standalone_keep_prefix,
         })
     }
 
@@ -2141,7 +2178,11 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
 
             let substituted_url = substitute_url_path_params(&req.url, &req.path_params);
             let mut rendered_url = render_template_field(
@@ -2467,7 +2508,11 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
 
             let url = render_template_field(&mut engine, "GraphQL URL", "GraphQL URL", &req.url, &tpl_ctx)?;
             let headers = render_template_map_fields(
@@ -2570,7 +2615,11 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
 
             let url = render_template_field(&mut engine, "SSE URL", "SSE URL", &req.url, &tpl_ctx)?;
             let headers = render_template_map_fields(
@@ -2688,7 +2737,11 @@ impl DesktopHostRuntime {
 
         let connect_res = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
 
             let url = render_template_field(&mut engine, "WebSocket URL", "WebSocket URL", &req.url, &tpl_ctx)?;
             let headers = render_template_map_fields(
@@ -2854,7 +2907,11 @@ impl DesktopHostRuntime {
 
         let rendered = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
             let payload = render_template_field(
                 &mut engine,
                 "WebSocket 发送消息",
@@ -2926,7 +2983,11 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
 
             let url = render_template_field(&mut engine, "WebSocket URL", "WebSocket URL", &req.url, &tpl_ctx)?;
             let headers = render_template_map_fields(
@@ -3021,7 +3082,11 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let tpl_ctx = build_expanded_tpl_ctx_with_env(
+                &mut engine,
+                &resolved_ctx.vars,
+                &resolved_ctx.env,
+            )?;
 
             let endpoint = render_template_field(&mut engine, "gRPC 端点", "gRPC endpoint", &req.endpoint, &tpl_ctx)?;
             let metadata = render_template_map_fields(
@@ -3156,7 +3221,9 @@ impl DesktopHostRuntime {
         res
     }
 
-    /// Executes a named Data Bank SQL or Redis operation with workspace env/secret resolution.
+    /// Executes a named Data Bank SQL, Redis, or HTTP operation with workspace env/secret
+    /// resolution. Non-secret captured mutations are persisted strictly to SQLite local runtime
+    /// state without modifying `.set.json` files or dirtying cloud sync hashes.
     pub async fn execute_bank_operation(
         &self,
         workspace_id: &str,
@@ -3164,15 +3231,20 @@ impl DesktopHostRuntime {
         vars: BTreeMap<String, Value>,
     ) -> Result<BankOperationResult, DesktopHostError> {
         let state = self.get_or_load_open_workspace(workspace_id).await?;
-        let op = state
-            .load_result
-            .project
-            .bank
-            .sets
+        let mut working_sets: Vec<BankVariableSetSpec> = state.load_result.project.bank.sets.clone();
+        let runtime_key = personal_domain::runtime_var_overrides_project_key(workspace_id);
+        let overrides =
+            personal_domain::load_runtime_var_overrides(&self.inner.db, &runtime_key).await?;
+        personal_domain::apply_runtime_var_overrides_to_sets(&mut working_sets, &overrides);
+
+        let (owning_set_slug, op) = working_sets
             .iter()
-            .flat_map(|s| &s.operations)
-            .find(|o| o.key == operation_key)
-            .cloned()
+            .find_map(|s| {
+                s.operations
+                    .iter()
+                    .find(|o| o.key == operation_key)
+                    .map(|o| (s.slug.clone(), o.clone()))
+            })
             .ok_or_else(|| {
                 DesktopHostError::not_found(
                     format!("数据银行操作 `{operation_key}`"),
@@ -3180,38 +3252,65 @@ impl DesktopHostRuntime {
                 )
             })?;
 
-        let ds = state
-            .load_result
-            .project
-            .bank
-            .datasources
-            .iter()
-            .find(|d| d.key == op.datasource_key)
-            .cloned()
-            .ok_or_else(|| {
-                DesktopHostError::not_found(
-                    format!("数据源 `{}`", op.datasource_key),
-                    format!("Datasource `{}`", sanitize_ascii(&op.datasource_key)),
-                )
-            })?;
+        let ds_opt = if op.op_type == BankOperationType::HttpCall {
+            None
+        } else {
+            let ds = state
+                .load_result
+                .project
+                .bank
+                .datasources
+                .iter()
+                .find(|d| d.key == op.datasource_key)
+                .cloned()
+                .ok_or_else(|| {
+                    DesktopHostError::not_found(
+                        format!("数据源 `{}`", op.datasource_key),
+                        format!("Datasource `{}`", sanitize_ascii(&op.datasource_key)),
+                    )
+                })?;
+            Some(ds)
+        };
 
         let resolved_ctx = self
             .resolve_debug_vars(Some(workspace_id), None, &vars)
             .await?;
         let secrets = resolved_ctx.secrets.clone();
-        let template_ctx = json!({ "vars": resolved_ctx.vars });
+        let template_ctx = json!({
+            "vars": resolved_ctx.vars,
+            "env": resolved_ctx.env,
+        });
 
         let manager = self.build_bank_manager(&state.root_path, self.running_mock_port(workspace_id));
         let res = manager
-            .execute_operation(&ds, &op, &template_ctx, &[])
+            .execute_operation_with_sets(
+                ds_opt.as_ref(),
+                &op,
+                &owning_set_slug,
+                &template_ctx,
+                &[],
+                Some(&resolved_ctx.env),
+                Some(&mut working_sets),
+                true,
+            )
             .await
             .map_err(|err| scrub_host_error_secrets(DesktopHostError::from(err), &secrets));
         manager.close_all().await;
-        res
+        let result = res?;
+
+        personal_domain::persist_runtime_captured_mutations(
+            &self.inner.db,
+            &runtime_key,
+            &working_sets,
+            &result.captured_mutations,
+        )
+        .await?;
+        Ok(result)
     }
 
     /// Executes a three-phase (`setup` / `main` / `teardown`) scenario in-process and reports
-    /// any `main`-phase Data Bank operation warnings.
+    /// any `main`-phase Data Bank operation warnings. Non-secret captured mutations are persisted
+    /// strictly to SQLite local runtime state without modifying `.set.json` files or sync hashes.
     pub async fn execute_scenario(
         &self,
         workspace_id: &str,
@@ -3221,6 +3320,10 @@ impl DesktopHostRuntime {
     ) -> Result<ScenarioExecutionBundle, DesktopHostError> {
         let state = self.get_or_load_open_workspace(workspace_id).await?;
         let mut project = state.load_result.project.clone();
+        let runtime_key = personal_domain::runtime_var_overrides_project_key(workspace_id);
+        let overrides =
+            personal_domain::load_runtime_var_overrides(&self.inner.db, &runtime_key).await?;
+        personal_domain::apply_runtime_var_overrides_to_sets(&mut project.bank.sets, &overrides);
 
         let target_scenario = project
             .scenarios
@@ -3245,6 +3348,7 @@ impl DesktopHostRuntime {
             .map(str::to_owned)
             .or_else(|| state.record.active_env_slug.clone());
 
+        let working_sets_snapshot = project.bank.sets.clone();
         let mut cfg = ScenarioRunConfig::new(
             project,
             Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
@@ -3253,7 +3357,8 @@ impl DesktopHostRuntime {
         .with_caller(OutboundCaller::RunnerStep)
         .with_local_mock_port(self.running_mock_port(workspace_id))
         .with_proto_sources(state.load_result.proto_sources.clone())
-        .with_sqlite_root(state.root_path.clone());
+        .with_sqlite_root(state.root_path.clone())
+        .with_allow_persistent_writeback(true);
 
         if let Some(slug) = effective_env {
             cfg = cfg.with_env_slug(slug);
@@ -3268,6 +3373,14 @@ impl DesktopHostRuntime {
             .map_err(DesktopHostError::from);
         executor.bank_manager().close_all().await;
         let report = run_res?;
+
+        personal_domain::persist_runtime_captured_mutations(
+            &self.inner.db,
+            &runtime_key,
+            &working_sets_snapshot,
+            &report.persistent_mutations,
+        )
+        .await?;
 
         Ok(ScenarioExecutionBundle {
             report,
@@ -3796,6 +3909,988 @@ impl DesktopHostRuntime {
     }
 
     // =========================================================================
+    // Storage Root, Unified Multi-Project Gateway & Personal Domain
+    // =========================================================================
+
+    /// Ensures the unified `MengDeck` storage root is initialized and returns its status.
+    pub async fn storage_get_status(&self) -> Result<StorageStatus, DesktopHostError> {
+        let init = self
+            .inner
+            .storage_manager
+            .ensure_initialized(&self.inner.db)
+            .await?;
+        Ok(StorageStatus {
+            root: init.root.to_string_lossy().into_owned(),
+            initialized: true,
+            used_fallback: init.used_fallback,
+            notice: init.notice,
+        })
+    }
+
+    /// Relocates the unified `MengDeck` storage root (optionally migrating all files).
+    pub async fn storage_change_root(
+        &self,
+        target_path: &Path,
+        migrate: bool,
+    ) -> Result<StorageStatus, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let new_root = self
+            .inner
+            .storage_manager
+            .change_storage_root(&self.inner.db, target_path.to_path_buf(), migrate)
+            .await?;
+        let status = StorageStatus {
+            root: new_root.to_string_lossy().into_owned(),
+            initialized: true,
+            used_fallback: false,
+            notice: None,
+        };
+        // If unified gateway is running, remount projects cleanly from the new storage root.
+        let gw_running_port = {
+            let guard = self.inner.unified_gateway.lock().await;
+            guard.as_ref().map(|gw| gw.port)
+        };
+        if let Some(port) = gw_running_port {
+            let _ = self.gateway_stop().await;
+            let _ = self.gateway_start(Some(port)).await;
+        }
+        Ok(status)
+    }
+
+    async fn configured_unified_gateway_port(&self) -> Result<u16, DesktopHostError> {
+        let Some(rec) = self
+            .inner
+            .db
+            .get_app_setting(SETTING_UNIFIED_GATEWAY_PORT)
+            .await?
+        else {
+            return Ok(DEFAULT_UNIFIED_GATEWAY_PORT);
+        };
+        match serde_json::from_str::<u16>(&rec.value_json) {
+            Ok(p) if p > 0 => Ok(p),
+            _ => Ok(DEFAULT_UNIFIED_GATEWAY_PORT),
+        }
+    }
+
+    async fn unified_gateway_bound_port(&self) -> Option<u16> {
+        let guard = self.inner.unified_gateway.lock().await;
+        guard.as_ref().map(|gw| gw.handle.port())
+    }
+
+    async fn ensure_storage_root(&self) -> Result<PathBuf, DesktopHostError> {
+        let init = self
+            .inner
+            .storage_manager
+            .ensure_initialized(&self.inner.db)
+            .await?;
+        Ok(init.root)
+    }
+
+    fn set_project_error(&self, project_id: &str, err: Option<DesktopHostError>) {
+        let mut guard = self
+            .inner
+            .project_errors
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        match err {
+            Some(e) => {
+                guard.insert(project_id.to_string(), e);
+            }
+            None => {
+                guard.remove(project_id);
+            }
+        }
+    }
+
+    fn project_errors_snapshot(&self) -> BTreeMap<String, DesktopHostError> {
+        self.inner
+            .project_errors
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn project_error_for(&self, project_id: &str) -> Option<DesktopHostError> {
+        self.inner
+            .project_errors
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(project_id)
+            .cloned()
+    }
+
+    async fn load_mock_project_dir(
+        &self,
+        storage_root: &Path,
+        record: &MockProjectRecord,
+    ) -> Result<(PathBuf, WorkspaceLoadResult), DesktopHostError> {
+        let project_root =
+            gateway_manager::resolve_project_root_dir(storage_root, &record.relative_path)?;
+        let load_path = project_root.clone();
+        let loaded = tokio::task::spawn_blocking(move || workspace_store::load_workspace(&load_path))
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("加载 Mock 项目任务异常中断：{err}"),
+                    format!("Mock project load task panicked: {err}"),
+                )
+            })??;
+        Ok((project_root, loaded))
+    }
+
+    async fn mount_project_on_gateway(
+        &self,
+        gw: &mut UnifiedGatewayState,
+        storage_root: &Path,
+        record: &MockProjectRecord,
+    ) -> Result<(), DesktopHostError> {
+        if let Some(existing_owner) = gw.id_by_code.get(&record.project_code) {
+            if existing_owner != &record.id {
+                return Err(DesktopHostError::new(
+                    "desktop.project_code_conflict",
+                    format!(
+                        "统一网关已挂载相同 project_code `{}` 的项目 `{existing_owner}`，禁止重复挂载 `{}`",
+                        record.project_code, record.id
+                    ),
+                    format!(
+                        "Unified gateway already mounts project `{existing_owner}` with project_code `{}`; refusing to clobber it with `{}`",
+                        sanitize_ascii(&record.project_code),
+                        sanitize_ascii(&record.id)
+                    ),
+                ));
+            }
+        }
+
+        let (project_root, loaded) = self.load_mock_project_dir(storage_root, record).await?;
+        let base_path = loaded.project.project.base_path.clone();
+        let snapshot = gateway_manager::build_project_runtime_snapshot(project_root, &loaded);
+        gw.handle
+            .upsert_project(record.project_code.clone(), base_path, snapshot)
+            .await
+            .map_err(DesktopHostError::from)?;
+
+        if let Some(prev_code) = gw
+            .mounted_by_id
+            .insert(record.id.clone(), record.project_code.clone())
+        {
+            if prev_code != record.project_code {
+                gw.id_by_code.remove(&prev_code);
+                let _ = gw.handle.remove_project(&prev_code).await;
+            }
+        }
+        gw.id_by_code
+            .insert(record.project_code.clone(), record.id.clone());
+        Ok(())
+    }
+
+    async fn check_standalone_port_available(
+        &self,
+        project_id: &str,
+        port: u16,
+    ) -> Result<(), DesktopHostError> {
+        if let Some(gw_port) = self.unified_gateway_bound_port().await {
+            if gw_port == port {
+                return Err(DesktopHostError::port_in_use(port));
+            }
+        }
+        let guard = self.inner.standalone_listeners.lock().await;
+        for (other_id, entry) in guard.iter() {
+            if other_id != project_id && entry.port == port {
+                return Err(DesktopHostError::port_in_use(port));
+            }
+        }
+        Ok(())
+    }
+
+    async fn build_mock_project_summary(&self, record: MockProjectRecord) -> MockProjectSummary {
+        let (mounted_on_gateway, gateway_port) = {
+            let guard = self.inner.unified_gateway.lock().await;
+            match guard.as_ref() {
+                Some(gw) if gw.mounted_by_id.contains_key(&record.id) => {
+                    (true, Some(gw.handle.port()))
+                }
+                _ => (false, None),
+            }
+        };
+        let standalone_bound_port = {
+            let guard = self.inner.standalone_listeners.lock().await;
+            guard.get(&record.id).map(|e| e.port)
+        };
+        let last_error = self.project_error_for(&record.id);
+        MockProjectSummary {
+            record,
+            mounted_on_gateway,
+            gateway_port,
+            standalone_bound_port,
+            last_error,
+        }
+    }
+
+    /// Starts the unified [`MultiProjectMockGateway`] and mounts all enabled `mock_projects`
+    /// without allowing a single failing or conflicting project to block the others.
+    pub async fn gateway_start(
+        &self,
+        port_override: Option<u16>,
+    ) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        let configured_port = self.configured_unified_gateway_port().await?;
+        let target_port = port_override.unwrap_or(configured_port);
+
+        {
+            let mut gw_guard = self.inner.unified_gateway.lock().await;
+            if let Some(old_gw) = gw_guard.take() {
+                old_gw.handle.shutdown().await;
+            }
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_port);
+            let handle = MultiProjectMockGateway::start(
+                bind_addr,
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                Arc::new(self.inner.vault.clone()),
+            )
+            .await
+            .map_err(|err| {
+                let lower = err.en.to_ascii_lowercase();
+                let in_use = lower.contains("already in use")
+                    || lower.contains("eaddrinuse")
+                    || lower.contains("os error 48")
+                    || lower.contains("os error 98")
+                    || lower.contains("os error 10048")
+                    || matches!(
+                        std::net::TcpListener::bind(bind_addr),
+                        Err(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse
+                    );
+                if err.code == "runner.mock_bind_failed" && target_port != 0 && in_use {
+                    DesktopHostError::port_in_use(target_port)
+                } else {
+                    DesktopHostError::from(err)
+                }
+            })?;
+
+            let mut gw_state = UnifiedGatewayState {
+                port: handle.port(),
+                handle,
+                mounted_by_id: HashMap::new(),
+                id_by_code: HashMap::new(),
+            };
+
+            let projects = self.inner.db.list_mock_projects().await?;
+            for rec in projects {
+                if !rec.enabled {
+                    self.set_project_error(&rec.id, None);
+                    continue;
+                }
+                match self
+                    .mount_project_on_gateway(&mut gw_state, &storage_root, &rec)
+                    .await
+                {
+                    Ok(()) => self.set_project_error(&rec.id, None),
+                    Err(err) => self.set_project_error(&rec.id, Some(err)),
+                }
+            }
+
+            *gw_guard = Some(gw_state);
+        }
+
+        // Start standalone listeners for enabled projects that configure `standalone_port`.
+        let projects = self.inner.db.list_mock_projects().await?;
+        for rec in projects {
+            if !rec.enabled {
+                continue;
+            }
+            let Some(port) = rec.standalone_port else {
+                continue;
+            };
+            let already_bound = {
+                let guard = self.inner.standalone_listeners.lock().await;
+                guard.get(&rec.id).is_some_and(|e| {
+                    e.port == port
+                        && e.keep_prefix == rec.standalone_keep_prefix
+                        && e.project_code == rec.project_code
+                })
+            };
+            if already_bound {
+                continue;
+            }
+            let res = async {
+                self.check_standalone_port_available(&rec.id, port).await?;
+                let (project_root, loaded) = self.load_mock_project_dir(&storage_root, &rec).await?;
+                gateway_manager::start_standalone_listener(
+                    rec.project_code.clone(),
+                    project_root,
+                    &loaded,
+                    port,
+                    rec.standalone_keep_prefix,
+                    Arc::clone(&self.inner.outbound_policy),
+                    Arc::new(self.inner.vault.clone()),
+                )
+                .await
+            }
+            .await;
+            match res {
+                Ok(entry) => {
+                    let prev = {
+                        let mut guard = self.inner.standalone_listeners.lock().await;
+                        guard.insert(rec.id.clone(), entry)
+                    };
+                    if let Some(old) = prev {
+                        old.shutdown().await;
+                    }
+                }
+                Err(err) => self.set_project_error(&rec.id, Some(err)),
+            }
+        }
+
+        self.gateway_status().await
+    }
+
+    /// Gracefully stops the unified multi-project Mock gateway.
+    pub async fn gateway_stop(&self) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+        let removed = {
+            let mut guard = self.inner.unified_gateway.lock().await;
+            guard.take()
+        };
+        if let Some(gw) = removed {
+            gw.handle.shutdown().await;
+        }
+        self.gateway_status().await
+    }
+
+    /// Returns the live status of the unified multi-project Mock gateway.
+    pub async fn gateway_status(&self) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+        let configured_port = self.configured_unified_gateway_port().await?;
+        let (running, bound_port, mounted_projects) = {
+            let guard = self.inner.unified_gateway.lock().await;
+            match guard.as_ref() {
+                Some(gw) => (
+                    true,
+                    Some(gw.handle.port()),
+                    gw.handle.mounted_project_codes().await,
+                ),
+                None => (false, None, Vec::new()),
+            }
+        };
+        Ok(UnifiedGatewayStatus {
+            running,
+            port: configured_port,
+            bound_port,
+            mounted_projects,
+            project_errors: self.project_errors_snapshot(),
+        })
+    }
+
+    /// Persists the unified gateway listen port (rejecting `0`) and rebinds atomically if running.
+    pub async fn gateway_set_port(
+        &self,
+        port: u16,
+    ) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        gateway_manager::validate_nonzero_port(port, "统一网关端口", "Unified gateway port")?;
+
+        let running_port = self.unified_gateway_bound_port().await;
+        if running_port == Some(port) {
+            self.inner
+                .db
+                .set_app_setting(SETTING_UNIFIED_GATEWAY_PORT, &port.to_string())
+                .await?;
+            return self.gateway_status().await;
+        }
+
+        if running_port.is_some() {
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let probe = tokio::net::TcpListener::bind(bind_addr)
+                .await
+                .map_err(|io_err| {
+                    if io_err.kind() == std::io::ErrorKind::AddrInUse {
+                        DesktopHostError::port_in_use(port)
+                    } else {
+                        DesktopHostError::io(
+                            format!("无法绑定统一网关端口 `{port}`"),
+                            format!("Failed to bind unified gateway port `{port}`"),
+                            io_err,
+                        )
+                    }
+                })?;
+            drop(probe);
+        }
+
+        self.inner
+            .db
+            .set_app_setting(SETTING_UNIFIED_GATEWAY_PORT, &port.to_string())
+            .await?;
+        if running_port.is_some() {
+            self.gateway_start(Some(port)).await
+        } else {
+            self.gateway_status().await
+        }
+    }
+
+    /// Lists all registered Mock projects enriched with live gateway/standalone status.
+    pub async fn mock_project_list(&self) -> Result<Vec<MockProjectSummary>, DesktopHostError> {
+        let records = self.inner.db.list_mock_projects().await?;
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            out.push(self.build_mock_project_summary(rec).await);
+        }
+        Ok(out)
+    }
+
+    /// Creates a new isolated Mock project under `<storage_root>/projects/<dir>/`, registers it in
+    /// `mock_projects`, and mounts it onto the unified gateway (and standalone port) when running.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mock_project_create(
+        &self,
+        code: &str,
+        name: &str,
+        base_path: Option<String>,
+        default_port: Option<u16>,
+        standalone_port: Option<u16>,
+        standalone_keep_prefix: Option<bool>,
+    ) -> Result<MockProjectSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let valid_code = gateway_manager::validate_project_code(code)?;
+        let display_name = {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                valid_code.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        if let Some(p) = standalone_port {
+            gateway_manager::validate_nonzero_port(p, "独立监听端口", "Standalone port")?;
+            self.check_standalone_port_available("", p).await?;
+        }
+        let keep_prefix = standalone_keep_prefix.unwrap_or(true);
+        let storage_root = self.ensure_storage_root().await?;
+
+        // Reject duplicate project_code early if unified gateway is already running with that code.
+        {
+            let guard = self.inner.unified_gateway.lock().await;
+            if let Some(gw) = guard.as_ref() {
+                if let Some(owner) = gw.id_by_code.get(&valid_code) {
+                    return Err(DesktopHostError::new(
+                        "desktop.project_code_conflict",
+                        format!("统一网关已挂载相同 project_code `{valid_code}` 的项目 `{owner}`"),
+                        format!(
+                            "Unified gateway already mounts project `{owner}` with project_code `{}`",
+                            sanitize_ascii(&valid_code)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let dir_base = workspace_store::sanitize_workspace_dir_name(&valid_code, &valid_code);
+        let projects_root = storage_root.join("projects");
+        let mut candidate_dir = dir_base.clone();
+        let mut suffix = 2usize;
+        while projects_root.join(&candidate_dir).exists() {
+            candidate_dir = format!("{dir_base}-{suffix}");
+            suffix += 1;
+        }
+        let relative_path = format!("projects/{candidate_dir}");
+        let project_root = storage_root.join(&relative_path);
+
+        let mut project = workspace_store::create_default_project(
+            &valid_code,
+            &display_name,
+            default_port.unwrap_or(DEFAULT_UNIFIED_GATEWAY_PORT),
+        );
+        if let Some(bp) = base_path.map(|s| s.trim().to_string()) {
+            project.project.base_path = bp;
+        }
+        let save_root = project_root.clone();
+        let save_project = project.clone();
+        tokio::task::spawn_blocking(move || {
+            workspace_store::save_workspace_with_options(
+                &save_root,
+                &save_project,
+                standalone_port,
+                keep_prefix,
+                None,
+            )?;
+            workspace_store::ensure_global_bank_set_file(&save_root, None)?;
+            Ok::<_, DesktopHostError>(())
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("创建 Mock 项目目录任务异常中断：{err}"),
+                format!("Mock project creation task panicked: {err}"),
+            )
+        })??;
+
+        let record = MockProjectRecord {
+            id: Uuid::new_v4().to_string(),
+            project_code: valid_code,
+            name: display_name,
+            relative_path,
+            enabled: true,
+            standalone_port,
+            standalone_keep_prefix: keep_prefix,
+            remote_server_url: None,
+            remote_project_id: None,
+            last_sync_hashes_json: "{}".to_string(),
+            updated_at: now_utc_rfc3339(),
+        };
+        let persisted = self.inner.db.upsert_mock_project(&record).await?;
+
+        if let Some(port) = standalone_port {
+            let loaded = self.load_mock_project_dir(&storage_root, &persisted).await?;
+            match gateway_manager::start_standalone_listener(
+                persisted.project_code.clone(),
+                loaded.0,
+                &loaded.1,
+                port,
+                keep_prefix,
+                Arc::clone(&self.inner.outbound_policy),
+                Arc::new(self.inner.vault.clone()),
+            )
+            .await
+            {
+                Ok(entry) => {
+                    let mut guard = self.inner.standalone_listeners.lock().await;
+                    guard.insert(persisted.id.clone(), entry);
+                }
+                Err(err) => {
+                    let _ = self.inner.db.delete_mock_project(&persisted.id).await;
+                    let _ = fs::remove_dir_all(&project_root);
+                    return Err(err);
+                }
+            }
+        }
+
+        {
+            let mut gw_guard = self.inner.unified_gateway.lock().await;
+            if let Some(gw) = gw_guard.as_mut() {
+                self.mount_project_on_gateway(gw, &storage_root, &persisted)
+                    .await?;
+            }
+        }
+        self.set_project_error(&persisted.id, None);
+        Ok(self.build_mock_project_summary(persisted).await)
+    }
+
+    /// Toggles a single Mock project on/off on the unified gateway (and its standalone listener)
+    /// without disrupting any other online project.
+    pub async fn mock_project_toggle_gateway(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<MockProjectSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let mut record = self
+            .inner
+            .db
+            .get_mock_project(id)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("Mock 项目 `{id}`"),
+                    format!("Mock project `{}`", sanitize_ascii(id)),
+                )
+            })?;
+        let storage_root = self.ensure_storage_root().await?;
+
+        if enabled {
+            {
+                let mut gw_guard = self.inner.unified_gateway.lock().await;
+                if let Some(gw) = gw_guard.as_mut() {
+                    self.mount_project_on_gateway(gw, &storage_root, &record)
+                        .await?;
+                }
+            }
+            if let Some(port) = record.standalone_port {
+                let already_ok = {
+                    let guard = self.inner.standalone_listeners.lock().await;
+                    guard.get(&record.id).is_some_and(|e| {
+                        e.port == port
+                            && e.keep_prefix == record.standalone_keep_prefix
+                            && e.project_code == record.project_code
+                    })
+                };
+                if !already_ok {
+                    let bind_res = async {
+                        self.check_standalone_port_available(&record.id, port).await?;
+                        let (project_root, loaded) =
+                            self.load_mock_project_dir(&storage_root, &record).await?;
+                        gateway_manager::start_standalone_listener(
+                            record.project_code.clone(),
+                            project_root,
+                            &loaded,
+                            port,
+                            record.standalone_keep_prefix,
+                            Arc::clone(&self.inner.outbound_policy),
+                            Arc::new(self.inner.vault.clone()),
+                        )
+                        .await
+                    }
+                    .await;
+                    let entry = match bind_res {
+                        Ok(e) => e,
+                        Err(err) => {
+                            let mut gw_guard = self.inner.unified_gateway.lock().await;
+                            if let Some(gw) = gw_guard.as_mut() {
+                                if let Some(code) = gw.mounted_by_id.remove(&record.id) {
+                                    if gw.id_by_code.get(&code).map(String::as_str)
+                                        == Some(record.id.as_str())
+                                    {
+                                        gw.id_by_code.remove(&code);
+                                        let _ = gw.handle.remove_project(&code).await;
+                                    }
+                                }
+                            }
+                            self.set_project_error(&record.id, Some(err.clone()));
+                            return Err(err);
+                        }
+                    };
+                    let prev = {
+                        let mut guard = self.inner.standalone_listeners.lock().await;
+                        guard.insert(record.id.clone(), entry)
+                    };
+                    if let Some(old) = prev {
+                        old.shutdown().await;
+                    }
+                }
+            }
+            self.set_project_error(&record.id, None);
+        } else {
+            {
+                let mut gw_guard = self.inner.unified_gateway.lock().await;
+                if let Some(gw) = gw_guard.as_mut() {
+                    if let Some(code) = gw.mounted_by_id.remove(&record.id) {
+                        if gw.id_by_code.get(&code).map(String::as_str) == Some(record.id.as_str())
+                        {
+                            gw.id_by_code.remove(&code);
+                            let _ = gw.handle.remove_project(&code).await;
+                        }
+                    }
+                }
+            }
+            let removed_standalone = {
+                let mut guard = self.inner.standalone_listeners.lock().await;
+                guard.remove(&record.id)
+            };
+            if let Some(entry) = removed_standalone {
+                entry.shutdown().await;
+            }
+            self.set_project_error(&record.id, None);
+        }
+
+        record.enabled = enabled;
+        record.updated_at = now_utc_rfc3339();
+        let persisted = self.inner.db.upsert_mock_project(&record).await?;
+        Ok(self.build_mock_project_summary(persisted).await)
+    }
+
+    /// Configures or clears a project's optional standalone listener (`port: Some(0)` rejected).
+    /// Port conflicts are strictly isolated to this project without disrupting the unified gateway
+    /// or other online projects.
+    pub async fn mock_project_set_standalone(
+        &self,
+        id: &str,
+        port: Option<u16>,
+        keep_prefix: bool,
+    ) -> Result<MockProjectSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        if let Some(p) = port {
+            gateway_manager::validate_nonzero_port(p, "独立监听端口", "Standalone port")?;
+        }
+        let mut record = self
+            .inner
+            .db
+            .get_mock_project(id)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("Mock 项目 `{id}`"),
+                    format!("Mock project `{}`", sanitize_ascii(id)),
+                )
+            })?;
+        let storage_root = self.ensure_storage_root().await?;
+        let (project_root, loaded) = self.load_mock_project_dir(&storage_root, &record).await?;
+
+        match port {
+            None => {
+                let removed = {
+                    let mut guard = self.inner.standalone_listeners.lock().await;
+                    guard.remove(&record.id)
+                };
+                if let Some(entry) = removed {
+                    entry.shutdown().await;
+                }
+            }
+            Some(target_port) => {
+                self.check_standalone_port_available(&record.id, target_port)
+                    .await?;
+                if record.enabled {
+                    // Stop only this project's existing listener if it holds `target_port`.
+                    let same_port_prev = {
+                        let mut guard = self.inner.standalone_listeners.lock().await;
+                        if guard.get(&record.id).is_some_and(|e| e.port == target_port) {
+                            guard.remove(&record.id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = same_port_prev {
+                        old.shutdown().await;
+                    }
+                    let entry = match gateway_manager::start_standalone_listener(
+                        record.project_code.clone(),
+                        project_root.clone(),
+                        &loaded,
+                        target_port,
+                        keep_prefix,
+                        Arc::clone(&self.inner.outbound_policy),
+                        Arc::new(self.inner.vault.clone()),
+                    )
+                    .await
+                    {
+                        Ok(e) => e,
+                        Err(err) => {
+                            self.set_project_error(&record.id, Some(err.clone()));
+                            return Err(err);
+                        }
+                    };
+                    let prev = {
+                        let mut guard = self.inner.standalone_listeners.lock().await;
+                        guard.insert(record.id.clone(), entry)
+                    };
+                    if let Some(old) = prev {
+                        old.shutdown().await;
+                    }
+                }
+            }
+        }
+
+        let manifest_root = project_root.clone();
+        let tracker = self.inner.watcher.tracker();
+        tokio::task::spawn_blocking(move || {
+            workspace_store::update_manifest_standalone_options(
+                &manifest_root,
+                port,
+                keep_prefix,
+                Some(&tracker),
+            )
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("更新独立端口配置任务异常中断：{err}"),
+                format!("Standalone manifest update task panicked: {err}"),
+            )
+        })??;
+
+        record.standalone_port = port;
+        record.standalone_keep_prefix = keep_prefix;
+        record.updated_at = now_utc_rfc3339();
+        let persisted = self.inner.db.upsert_mock_project(&record).await?;
+        self.set_project_error(&persisted.id, None);
+        Ok(self.build_mock_project_summary(persisted).await)
+    }
+
+    /// Imports a legacy `simmock.project.json` folder into `<storage_root>/projects/` without
+    /// modifying the source directory. Mount/port conflicts are isolated to `last_error`.
+    pub async fn mock_project_import_legacy(
+        &self,
+        source_dir: &Path,
+    ) -> Result<MockProjectSummary, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        let persisted = self
+            .inner
+            .storage_manager
+            .import_legacy_project(&self.inner.db, source_dir)
+            .await?;
+
+        if persisted.enabled {
+            let mount_res = {
+                let mut gw_guard = self.inner.unified_gateway.lock().await;
+                if let Some(gw) = gw_guard.as_mut() {
+                    self.mount_project_on_gateway(gw, &storage_root, &persisted)
+                        .await
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(err) = mount_res {
+                self.set_project_error(&persisted.id, Some(err));
+            } else {
+                self.set_project_error(&persisted.id, None);
+            }
+        }
+        Ok(self.build_mock_project_summary(persisted).await)
+    }
+
+    /// Lists Personal Domain environments from `<storage_root>/environments/`.
+    pub async fn personal_env_list(&self) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || personal_domain::list_personal_envs(&storage_root))
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("加载个人环境任务异常中断：{err}"),
+                    format!("Personal env list task panicked: {err}"),
+                )
+            })?
+    }
+
+    /// Validates and saves a Personal Domain environment under `<storage_root>/environments/`.
+    pub async fn personal_env_save(
+        &self,
+        env: EnvironmentSpec,
+    ) -> Result<EnvironmentSpec, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || personal_domain::save_personal_env(&storage_root, env))
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("保存个人环境任务异常中断：{err}"),
+                    format!("Personal env save task panicked: {err}"),
+                )
+            })?
+    }
+
+    /// Deletes a Personal Domain environment under `<storage_root>/environments/`.
+    pub async fn personal_env_delete(&self, slug: &str) -> Result<bool, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let owned = slug.to_string();
+        tokio::task::spawn_blocking(move || {
+            personal_domain::delete_personal_env(&storage_root, &owned)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("删除个人环境任务异常中断：{err}"),
+                format!("Personal env delete task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Lists Personal Domain Data Bank variable sets with local runtime overrides overlaid.
+    pub async fn personal_bank_set_list(
+        &self,
+    ) -> Result<Vec<BankVariableSetSpec>, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        personal_domain::list_personal_bank_sets(&storage_root, &self.inner.db).await
+    }
+
+    /// Validates and saves a Personal Domain Data Bank variable set.
+    pub async fn personal_bank_set_save(
+        &self,
+        set: BankVariableSetSpec,
+    ) -> Result<BankVariableSetSpec, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        personal_domain::save_personal_bank_set(&storage_root, &self.inner.db, set).await
+    }
+
+    /// Deletes a Personal Domain Data Bank variable set (built-in `global` is protected).
+    pub async fn personal_bank_set_delete(&self, slug: &str) -> Result<bool, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let owned = slug.to_string();
+        tokio::task::spawn_blocking(move || {
+            personal_domain::delete_personal_bank_set(&storage_root, &owned)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("删除个人变量集任务异常中断：{err}"),
+                format!("Personal bank set delete task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Executes a Personal Domain Data Bank operation with local runtime capture persistence.
+    pub async fn personal_bank_op_run(
+        &self,
+        set_slug: &str,
+        operation_key: &str,
+        env_slug: Option<&str>,
+        extra_vars: BTreeMap<String, Value>,
+    ) -> Result<BankOperationResult, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let local_mock_port = self.unified_gateway_bound_port().await;
+        personal_domain::run_personal_bank_operation(
+            &storage_root,
+            &self.inner.db,
+            &self.inner.vault,
+            Arc::clone(&self.inner.outbound_policy),
+            local_mock_port,
+            set_slug,
+            operation_key,
+            env_slug,
+            extra_vars,
+        )
+        .await
+    }
+
+    /// Lists Personal Domain saved requests and collection folders.
+    pub async fn personal_request_list(
+        &self,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || personal_domain::list_personal_requests(&storage_root))
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("加载个人请求任务异常中断：{err}"),
+                    format!("Personal request list task panicked: {err}"),
+                )
+            })?
+    }
+
+    /// Validates and saves a Personal Domain saved request (including `pre_steps`/`post_steps`).
+    pub async fn personal_request_save(
+        &self,
+        request: SavedRequestSpec,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || {
+            personal_domain::save_personal_request(&storage_root, request)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存个人请求任务异常中断：{err}"),
+                format!("Personal request save task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Deletes a Personal Domain saved request by `id`.
+    pub async fn personal_request_delete(&self, id: &str) -> Result<bool, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let owned = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            personal_domain::delete_personal_request(&storage_root, &owned)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("删除个人请求任务异常中断：{err}"),
+                format!("Personal request delete task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Computes the canonical SHA-256 hash of Personal Domain files on disk.
+    pub async fn personal_space_canonical_hash(&self) -> Result<String, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || {
+            personal_domain::compute_personal_space_canonical_hash(&storage_root)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("计算个人空间哈希任务异常中断：{err}"),
+                format!("Personal space hash task panicked: {err}"),
+            )
+        })?
+    }
+
+    // =========================================================================
     // Shutdown & Lifecycle Cleanup
     // =========================================================================
 
@@ -3864,6 +4959,22 @@ impl DesktopHostRuntime {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             idx.clear();
+        }
+
+        let drained_gw = {
+            let mut guard = self.inner.unified_gateway.lock().await;
+            guard.take()
+        };
+        if let Some(gw) = drained_gw {
+            gw.handle.shutdown().await;
+        }
+
+        let drained_standalone: Vec<StandaloneListenerEntry> = {
+            let mut guard = self.inner.standalone_listeners.lock().await;
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in drained_standalone {
+            entry.shutdown().await;
         }
 
         {
@@ -4005,8 +5116,8 @@ impl DesktopHostRuntime {
                 layout: snap.layout,
                 requests: snap.requests,
                 request_directories: snap.request_directories,
-                standalone_port: None,
-                standalone_keep_prefix: true,
+                standalone_port: snap.standalone_port,
+                standalone_keep_prefix: snap.standalone_keep_prefix,
             },
         })
     }
@@ -4208,8 +5319,8 @@ impl DesktopHostRuntime {
         extra_vars: &BTreeMap<String, Value>,
     ) -> Result<ResolvedDebugVars, DesktopHostError> {
         let mut vars = BTreeMap::new();
-        let mut global_map = serde_json::Map::new();
-        let mut interface_map = serde_json::Map::new();
+        let mut env_map = serde_json::Map::new();
+        let mut set_slugs = std::collections::HashSet::new();
         let mut secrets = Vec::new();
         let mut locale = None;
 
@@ -4218,17 +5329,33 @@ impl DesktopHostRuntime {
             let project = &state.load_result.project;
             locale = Some(project.project.faker_locale.clone());
 
-            // 1. Global Data Bank variables (lowest precedence)
-            if let Some(global_set) = project.bank.sets.iter().find(|s| s.slug == "global") {
-                for bank_var in &global_set.variables {
+            // 1. Multi-set Data Bank variables (`vars.<set_slug>.<name>`) with local runtime
+            //    captured overrides overlaid in memory (Mock gateway never reads these overrides).
+            let mut bank_sets = project.bank.sets.clone();
+            let runtime_key = personal_domain::runtime_var_overrides_project_key(ws_id);
+            let overrides =
+                personal_domain::load_runtime_var_overrides(&self.inner.db, &runtime_key).await?;
+            personal_domain::apply_runtime_var_overrides_to_sets(&mut bank_sets, &overrides);
+
+            for set in &bank_sets {
+                set_slugs.insert(set.slug.clone());
+            }
+
+            for set in &bank_sets {
+                let mut set_map = serde_json::Map::new();
+                for bank_var in &set.variables {
                     let symbol = if bank_var.name.trim().is_empty() {
-                        bank_var.key.as_str()
+                        bank_var.key.trim()
                     } else {
-                        bank_var.name.as_str()
+                        bank_var.name.trim()
                     };
+                    if symbol.is_empty() {
+                        continue;
+                    }
                     if bank_var.is_secret {
                         let candidates = [
-                            format!("bank-set/global/{symbol}"),
+                            format!("bank-set/{}/{symbol}", set.slug),
+                            format!("bank/{}/{}", set.slug, bank_var.key),
                             format!("bank/{}", bank_var.key),
                             format!("bank/{symbol}"),
                             format!("{}/{}", project.project.code, bank_var.key),
@@ -4245,8 +5372,8 @@ impl DesktopHostRuntime {
                                     secrets.push(val.clone());
                                 }
                                 let jv = Value::String(val);
-                                global_map.insert(symbol.to_string(), jv.clone());
-                                if symbol != "global" && symbol != "interface" {
+                                set_map.insert(symbol.to_string(), jv.clone());
+                                if set.slug == "global" && !set_slugs.contains(symbol) {
                                     vars.insert(symbol.to_string(), jv);
                                 }
                                 break;
@@ -4254,15 +5381,17 @@ impl DesktopHostRuntime {
                         }
                     } else if let Some(val) = &bank_var.value {
                         let jv = Value::String(val.clone());
-                        global_map.insert(symbol.to_string(), jv.clone());
-                        if symbol != "global" && symbol != "interface" {
+                        set_map.insert(symbol.to_string(), jv.clone());
+                        if set.slug == "global" && !set_slugs.contains(symbol) {
                             vars.insert(symbol.to_string(), jv);
                         }
                     }
                 }
+                vars.insert(set.slug.clone(), Value::Object(set_map));
             }
 
-            // 2. Active environment variables (override global bank variables)
+            // 2. Active environment variables -> top-level `env.*` (plus non-colliding flat
+            //    compatibility slots under `vars.*`).
             let target_slug = env_slug_override
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -4291,8 +5420,8 @@ impl DesktopHostRuntime {
                                     secrets.push(val.clone());
                                 }
                                 let jv = Value::String(val);
-                                global_map.insert(env_var.key.clone(), jv.clone());
-                                if env_var.key != "global" && env_var.key != "interface" {
+                                env_map.insert(env_var.key.clone(), jv.clone());
+                                if !set_slugs.contains(&env_var.key) {
                                     vars.insert(env_var.key.clone(), jv);
                                 }
                                 break;
@@ -4300,8 +5429,8 @@ impl DesktopHostRuntime {
                         }
                     } else if let Some(val) = &env_var.default_value {
                         let jv = Value::String(val.clone());
-                        global_map.insert(env_var.key.clone(), jv.clone());
-                        if env_var.key != "global" && env_var.key != "interface" {
+                        env_map.insert(env_var.key.clone(), jv.clone());
+                        if !set_slugs.contains(&env_var.key) {
                             vars.insert(env_var.key.clone(), jv);
                         }
                     }
@@ -4311,20 +5440,17 @@ impl DesktopHostRuntime {
 
         // 3. Explicit per-call extra_vars (highest precedence)
         for (k, v) in extra_vars {
-            interface_map.insert(k.clone(), v.clone());
-            if k != "global" && k != "interface" {
+            if !set_slugs.contains(k) {
                 vars.insert(k.clone(), v.clone());
             }
         }
-
-        vars.insert("global".to_string(), Value::Object(global_map));
-        vars.insert("interface".to_string(), Value::Object(interface_map));
 
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
 
         Ok(ResolvedDebugVars {
             vars,
+            env: env_map,
             secrets,
             locale,
         })
@@ -4411,6 +5537,7 @@ struct OpenWorkspaceStateSnapshot {
 
 struct ResolvedDebugVars {
     vars: BTreeMap<String, Value>,
+    env: serde_json::Map<String, Value>,
     secrets: Vec<String>,
     locale: Option<String>,
 }
@@ -4631,11 +5758,16 @@ fn compute_project_entity_hashes(
             environment_canonical_sha256(env).map_err(DesktopHostError::from)?,
         );
     }
-    if !(project.bank.datasources.is_empty() && project.bank.sets.is_empty())
-    {
+    for ds in &project.bank.datasources {
         hashes.insert(
-            "bank:bank".to_string(),
-            bank_canonical_sha256(&project.bank).map_err(DesktopHostError::from)?,
+            format!("bank_ds:{}", ds.key),
+            bank_datasource_canonical_sha256(ds).map_err(DesktopHostError::from)?,
+        );
+    }
+    for set in &project.bank.sets {
+        hashes.insert(
+            format!("bank_set:{}", set.slug),
+            bank_set_canonical_sha256(set).map_err(DesktopHostError::from)?,
         );
     }
     for api in &project.apis {
@@ -4823,11 +5955,20 @@ fn maybe_rewrite_mock_not_running_error(
     err
 }
 
+#[cfg(test)]
 fn build_expanded_tpl_ctx(
     engine: &mut TemplateEngine,
     vars: &BTreeMap<String, Value>,
 ) -> Result<Value, DesktopHostError> {
-    let ctx = json!({ "vars": vars });
+    build_expanded_tpl_ctx_with_env(engine, vars, &serde_json::Map::new())
+}
+
+fn build_expanded_tpl_ctx_with_env(
+    engine: &mut TemplateEngine,
+    vars: &BTreeMap<String, Value>,
+    env: &serde_json::Map<String, Value>,
+) -> Result<Value, DesktopHostError> {
+    let ctx = json!({ "vars": vars, "env": env });
     engine
         .expand_context_vars(&ctx, VarExpandOptions::default())
         .map_err(DesktopHostError::from)
@@ -5745,7 +6886,7 @@ service Greeter {
         let mut http_stub = default_stub(
             "default-order",
             200,
-            r#"{"order_id":"ord-100","env":"${vars.ENV_TAG}"}"#,
+            r#"{"order_id":"ord-100","env":"${env.ENV_TAG}"}"#,
         );
         http_stub
             .response_headers
@@ -7467,7 +8608,7 @@ service Greeter {
         });
         let mut local_updated = remote_managed.clone();
         // Simulate local edit that strips the server-managed preset while base matches remote,
-        // so `bank:bank` is LocalModified (pull_count == 0) and push MUST re-preserve it.
+        // so `bank_ds:server_preset_pg` is LocalModified (pull_count == 0) and push MUST re-preserve it.
         local_updated.bank.datasources.clear();
         let mut seeded_hashes =
             compute_project_entity_hashes(&remote_managed, true).expect("seeded hashes");
@@ -8056,7 +9197,7 @@ service Greeter {
                 workspace_id: snap.record.id.clone(),
                 merged_project: tampered_merged,
                 remote_project,
-                acknowledged_entity_keys: vec!["bank:bank".to_string()],
+                acknowledged_entity_keys: vec!["bank_ds:server_preset_pg".to_string()],
                 include_local_envs: false,
             })
             .await
@@ -8094,7 +9235,7 @@ service Greeter {
                 workspace_id: snap.record.id.clone(),
                 merged_project: forged_merged,
                 remote_project: snap.project.clone(),
-                acknowledged_entity_keys: vec!["bank:bank".to_string()],
+                acknowledged_entity_keys: vec!["bank_ds:forged_managed".to_string()],
                 include_local_envs: false,
             })
             .await
@@ -9024,12 +10165,12 @@ service Greeter {
 
         let mut ns_vars = BTreeMap::new();
         ns_vars.insert("token".to_string(), json!("tok-42"));
-        ns_vars.insert(
-            "global".to_string(),
-            json!({ "token": "tok-42" }),
-        );
-        ns_vars.insert("interface".to_string(), json!({ "order_id": "ord-9" }));
-        let ns_ctx = build_expanded_tpl_ctx(&mut engine, &ns_vars).expect("expand ns vars");
+        ns_vars.insert("global".to_string(), json!({ "token": "tok-42" }));
+        ns_vars.insert("orders".to_string(), json!({ "order_id": "ord-9" }));
+        let mut ns_env = serde_json::Map::new();
+        ns_env.insert("BASE_URL".to_string(), json!("http://127.0.0.1:9000"));
+        let ns_ctx = build_expanded_tpl_ctx_with_env(&mut engine, &ns_vars, &ns_env)
+            .expect("expand ns vars and env");
         assert_eq!(
             engine.render_text("${vars.global.token}", &ns_ctx).unwrap(),
             "tok-42"
@@ -9046,9 +10187,13 @@ service Greeter {
         );
         assert_eq!(
             engine
-                .render_text("${vars.interface.order_id}", &ns_ctx)
+                .render_text("${vars.orders.order_id}", &ns_ctx)
                 .unwrap(),
             "ord-9"
+        );
+        assert_eq!(
+            engine.render_text("${env.BASE_URL}", &ns_ctx).unwrap(),
+            "http://127.0.0.1:9000"
         );
 
         let mut bad_headers = BTreeMap::new();
@@ -9260,5 +10405,861 @@ service Greeter {
             None,
         );
         assert_eq!(unchanged_tls.code, "runner.connect_failed");
+    }
+
+    async fn setup_runtime_with_storage() -> (TempDir, DesktopHostRuntime, PathBuf) {
+        let dir = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&dir.path().join("app-data").join("runtime.db"))
+            .await
+            .expect("open runtime db");
+        let vault = KeyringVault::encrypted_only(dir.path().join("app-data").join("vault"));
+        let docs_dir = dir.path().join("docs");
+        let home_dir = dir.path().join("home");
+        fs::create_dir_all(&docs_dir).expect("mkdir docs");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let storage_mgr = crate::storage_manager::StorageManager::with_default_dirs(
+            Some(docs_dir.clone()),
+            Some(home_dir),
+        );
+        let runtime =
+            DesktopHostRuntime::with_storage_manager(db, vault, storage_mgr, 80)
+                .expect("create host runtime with storage manager");
+        let status = runtime
+            .storage_get_status()
+            .await
+            .expect("init storage status");
+        assert!(status.initialized);
+        (dir, runtime, PathBuf::from(status.root))
+    }
+
+    fn pick_free_local_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        listener.local_addr().expect("local addr").port()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_simple_http_mock_project(
+        storage_root: &Path,
+        rel_dir: &str,
+        code: &str,
+        base_path: &str,
+        api_path: &str,
+        response_body: &str,
+        standalone_port: Option<u16>,
+        standalone_keep_prefix: bool,
+    ) -> PathBuf {
+        let project_root = storage_root.join(rel_dir);
+        let mut project = workspace_store::create_default_project(code, code, 9000);
+        project.project.base_path = base_path.to_string();
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: api_path.to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: format!("{code} ping"),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, response_body)],
+        });
+        workspace_store::save_workspace_with_options(
+            &project_root,
+            &project,
+            standalone_port,
+            standalone_keep_prefix,
+            None,
+        )
+        .expect("save mock project");
+        project_root
+    }
+
+    #[tokio::test]
+    async fn unified_gateway_routes_multiple_projects_and_isolates_toggle_and_duplicate_codes() {
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        let proj_a = runtime
+            .mock_project_create("proj_a", "Project A", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_a");
+        let proj_b = runtime
+            .mock_project_create("proj_b", "Project B", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_b");
+
+        write_simple_http_mock_project(
+            &storage_root,
+            &proj_a.record.relative_path,
+            "proj_a",
+            "/api",
+            "/ping",
+            r#"{"project":"a"}"#,
+            None,
+            true,
+        );
+        write_simple_http_mock_project(
+            &storage_root,
+            &proj_b.record.relative_path,
+            "proj_b",
+            "/api",
+            "/ping",
+            r#"{"project":"b"}"#,
+            None,
+            true,
+        );
+
+        let port_zero_err = runtime
+            .gateway_set_port(0)
+            .await
+            .expect_err("gateway port 0 must be rejected");
+        assert_eq!(port_zero_err.code, "desktop.invalid_input");
+
+        let gw = runtime
+            .gateway_start(Some(0))
+            .await
+            .expect("start unified gateway on ephemeral port");
+        let gw_port = gw.bound_port.expect("bound port");
+        assert!(gw.running);
+        assert_eq!(gw.mounted_projects, vec!["proj_a".to_string(), "proj_b".to_string()]);
+
+        let client = reqwest::Client::new();
+        let res_a = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_a/api/ping"))
+            .send()
+            .await
+            .expect("hit proj_a");
+        assert_eq!(res_a.status(), 200);
+        assert_eq!(
+            res_a.json::<Value>().await.unwrap(),
+            json!({ "project": "a" })
+        );
+
+        let res_b = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_b/api/ping"))
+            .send()
+            .await
+            .expect("hit proj_b");
+        assert_eq!(res_b.status(), 200);
+        assert_eq!(
+            res_b.json::<Value>().await.unwrap(),
+            json!({ "project": "b" })
+        );
+
+        // Toggle B off -> B returns 404, A remains 200 uninterrupted.
+        let toggled_b = runtime
+            .mock_project_toggle_gateway(&proj_b.record.id, false)
+            .await
+            .expect("toggle proj_b off");
+        assert!(!toggled_b.record.enabled);
+        assert!(!toggled_b.mounted_on_gateway);
+
+        let res_b_after = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_b/api/ping"))
+            .send()
+            .await
+            .expect("hit disabled proj_b");
+        assert_eq!(res_b_after.status(), 404);
+
+        let res_a_after = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_a/api/ping"))
+            .send()
+            .await
+            .expect("hit proj_a after B toggled off");
+        assert_eq!(res_a_after.status(), 200);
+
+        // Duplicate project_code conflict rejected cleanly without clobbering proj_a.
+        let dup_dir = write_simple_http_mock_project(
+            &storage_root,
+            "projects/proj_a_dup",
+            "proj_a",
+            "/api",
+            "/ping",
+            r#"{"project":"dup"}"#,
+            None,
+            true,
+        );
+        let dup_rec = runtime
+            .db()
+            .upsert_mock_project(&crate::runtime_db::MockProjectRecord {
+                id: "dup-proj-a".to_string(),
+                project_code: "proj_a".to_string(),
+                name: "Duplicate A".to_string(),
+                relative_path: "projects/proj_a_dup".to_string(),
+                enabled: false,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                remote_server_url: None,
+                remote_project_id: None,
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: String::new(),
+            })
+            .await
+            .expect("register disabled dup project");
+        assert!(dup_dir.is_dir());
+
+        let conflict = runtime
+            .mock_project_toggle_gateway(&dup_rec.id, true)
+            .await
+            .expect_err("duplicate project_code must be rejected");
+        assert_eq!(conflict.code, "desktop.project_code_conflict");
+
+        let res_a_still = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_a/api/ping"))
+            .send()
+            .await
+            .expect("proj_a still responds");
+        assert_eq!(res_a_still.status(), 200);
+        assert_eq!(
+            res_a_still.json::<Value>().await.unwrap(),
+            json!({ "project": "a" })
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_port_prefix_toggle_preserves_base_path_and_isolates_conflicts() {
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        let proj_a = runtime
+            .mock_project_create("proj_a", "Project A", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_a");
+        let proj_b = runtime
+            .mock_project_create("proj_b", "Project B", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_b");
+
+        let proj_a_root = write_simple_http_mock_project(
+            &storage_root,
+            &proj_a.record.relative_path,
+            "proj_a",
+            "/api",
+            "/ping",
+            r#"{"from":"proj_a"}"#,
+            None,
+            true,
+        );
+        write_simple_http_mock_project(
+            &storage_root,
+            &proj_b.record.relative_path,
+            "proj_b",
+            "/api",
+            "/ping",
+            r#"{"from":"proj_b"}"#,
+            None,
+            true,
+        );
+
+        let gw = runtime
+            .gateway_start(Some(0))
+            .await
+            .expect("start unified gateway");
+        let gw_port = gw.bound_port.expect("gw bound port");
+
+        // Port 0 rejected for standalone listener.
+        let zero_err = runtime
+            .mock_project_set_standalone(&proj_a.record.id, Some(0), false)
+            .await
+            .expect_err("standalone port 0 must fail");
+        assert_eq!(zero_err.code, "desktop.invalid_input");
+
+        let standalone_port = pick_free_local_port();
+        let updated = runtime
+            .mock_project_set_standalone(&proj_a.record.id, Some(standalone_port), false)
+            .await
+            .expect("bind standalone port with keep_prefix = false");
+        assert_eq!(updated.record.standalone_port, Some(standalone_port));
+        assert!(!updated.record.standalone_keep_prefix);
+        assert_eq!(updated.standalone_bound_port, Some(standalone_port));
+
+        // Verify disk contract preserves pure relative ApiSpec.path and standalone options.
+        let reloaded = workspace_store::load_workspace(&proj_a_root).expect("load proj_a");
+        assert_eq!(reloaded.standalone_port, Some(standalone_port));
+        assert!(!reloaded.standalone_keep_prefix);
+        assert_eq!(reloaded.project.apis[0].path, "/ping");
+
+        let client = reqwest::Client::new();
+        // keep_prefix = false strips ONLY /mock/proj_a while preserving project.base_path (/api).
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{standalone_port}/api/ping"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!(
+                    "http://127.0.0.1:{standalone_port}/mock/proj_a/api/ping"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{standalone_port}/ping"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .get(format!(
+                    "http://127.0.0.1:{standalone_port}/mock/proj_a_extra/api/ping"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        // Switch same port to keep_prefix = true -> requires /mock/proj_a prefix.
+        let kept = runtime
+            .mock_project_set_standalone(&proj_a.record.id, Some(standalone_port), true)
+            .await
+            .expect("switch standalone listener to keep_prefix = true");
+        assert!(kept.record.standalone_keep_prefix);
+        assert_eq!(
+            client
+                .get(format!(
+                    "http://127.0.0.1:{standalone_port}/mock/proj_a/api/ping"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{standalone_port}/api/ping"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        // External port conflict isolates proj_b without interrupting unified gateway or proj_a.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupy port");
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let conflict_err = runtime
+            .mock_project_set_standalone(&proj_b.record.id, Some(occupied_port), false)
+            .await
+            .expect_err("occupied standalone port must return conflict error");
+        assert_eq!(conflict_err.code, "desktop.port_in_use");
+        assert!(conflict_err.message_zh.contains(&occupied_port.to_string()));
+        drop(occupied);
+
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{gw_port}/mock/proj_a/api/ping"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!(
+                    "http://127.0.0.1:{standalone_port}/mock/proj_a/api/ping"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // WorkspaceSnapshot & OpenWorkspaceStateSnapshot expose real standalone_port / keep_prefix.
+        let open_snap = runtime
+            .open_workspace(&proj_a_root)
+            .await
+            .expect("open proj_a");
+        assert_eq!(open_snap.standalone_port, Some(standalone_port));
+        assert!(open_snap.standalone_keep_prefix);
+
+        let loaded_state = runtime
+            .get_or_load_open_workspace(&open_snap.record.id)
+            .await
+            .expect("reload open workspace state");
+        assert_eq!(loaded_state.load_result.standalone_port, Some(standalone_port));
+        assert!(loaded_state.load_result.standalone_keep_prefix);
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dual_domain_isolation_and_personal_crud_protect_global_and_secrets() {
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        // Save a personal-only bank set containing a marker value.
+        runtime
+            .personal_bank_set_save(simmock_protocol::BankVariableSetSpec {
+                slug: "personal_only".to_string(),
+                name: "Personal Only".to_string(),
+                description: String::new(),
+                is_builtin: false,
+                variables: vec![simmock_protocol::BankVariableSpec {
+                    key: "secret_name".to_string(),
+                    name: "secret_name".to_string(),
+                    value: Some("PERSONAL-ONLY-VALUE".to_string()),
+                    is_secret: false,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            })
+            .await
+            .expect("save personal_only set");
+
+        // Built-in global set cannot be deleted.
+        let del_global = runtime
+            .personal_bank_set_delete("global")
+            .await
+            .expect_err("deleting global set must fail");
+        assert_eq!(del_global.code, "desktop.builtin_bank_set_protected");
+
+        // Plaintext smp_ token rejected in personal bank set.
+        let bad_set = runtime
+            .personal_bank_set_save(simmock_protocol::BankVariableSetSpec {
+                slug: "leak".to_string(),
+                name: "Leak".to_string(),
+                description: String::new(),
+                is_builtin: false,
+                variables: vec![simmock_protocol::BankVariableSpec {
+                    key: "tok".to_string(),
+                    name: "tok".to_string(),
+                    value: Some("smp_0123456789abcdef0123456789".to_string()),
+                    is_secret: false,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            })
+            .await
+            .expect_err("smp_ token in personal bank set must be rejected");
+        assert_eq!(bad_set.code, "protocol.secret_plaintext_forbidden");
+
+        // Personal env CRUD works and stays under <storage_root>/environments/.
+        runtime
+            .personal_env_save(EnvironmentSpec {
+                slug: "dev".to_string(),
+                name: "Dev".to_string(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "API_HOST".to_string(),
+                    default_value: Some("http://127.0.0.1:9000".to_string()),
+                    is_secret: false,
+                    description: String::new(),
+                }],
+            })
+            .await
+            .expect("save personal env");
+        assert!(storage_root.join("environments/dev.env.json").is_file());
+        assert_eq!(runtime.personal_env_list().await.unwrap().len(), 1);
+
+        // Personal request CRUD preserves pre_steps / post_steps under <storage_root>/requests/.
+        let req = SavedRequestSpec {
+            id: "req-1".to_string(),
+            name: "Get Profile".to_string(),
+            directory_path: "auth".to_string(),
+            sort_order: 0,
+            protocol: ProtocolKind::Http,
+            method: "GET".to_string(),
+            url: "${env.API_HOST}/profile".to_string(),
+            params: Vec::new(),
+            path_params: Vec::new(),
+            headers: Vec::new(),
+            disabled_auto_headers: Vec::new(),
+            body_mode: RequestBodyMode::None,
+            body_text: String::new(),
+            multipart_fields: Vec::new(),
+            binary_file_path: String::new(),
+            auth: RequestAuthSpec::default(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            graphql_operation_name: String::new(),
+            grpc_service: String::new(),
+            grpc_method: String::new(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: String::new(),
+            grpc_metadata: Vec::new(),
+            ws_send_text: String::new(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            pre_steps: vec![ScenarioStepSpec {
+                id: "pre-1".to_string(),
+                kind: ScenarioStepKind::SetVar,
+                api_key: None,
+                operation_key: None,
+                override_body: None,
+                var_name: Some("tmp".to_string()),
+                value: Some(json!("ok")),
+                delay_ms: None,
+                extract: Vec::new(),
+                assertions: Vec::new(),
+                target_set_slug: Some("personal_only".to_string()),
+            }],
+            post_steps: Vec::new(),
+            settings: crate::workspace_store::RequestSettingsSpec::default(),
+            description: String::new(),
+        };
+        let saved_reqs = runtime
+            .personal_request_save(req)
+            .await
+            .expect("save personal request");
+        assert_eq!(saved_reqs.requests.len(), 1);
+        assert_eq!(saved_reqs.requests[0].pre_steps.len(), 1);
+        assert!(runtime.personal_request_delete("req-1").await.unwrap());
+        assert!(runtime.personal_request_list().await.unwrap().requests.is_empty());
+
+        // Mock project rule referencing ${vars.personal_only.secret_name} cannot read personal set.
+        let proj_iso = runtime
+            .mock_project_create("proj_iso", "Iso", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_iso");
+        write_simple_http_mock_project(
+            &storage_root,
+            &proj_iso.record.relative_path,
+            "proj_iso",
+            "/api",
+            "/check",
+            r#"{"val":"${default(vars.personal_only, 'MISSING')}"}"#,
+            None,
+            true,
+        );
+
+        let gw = runtime.gateway_start(Some(0)).await.expect("start gateway");
+        let gw_port = gw.bound_port.expect("gw port");
+        let body: Value = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_iso/api/check"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body, json!({ "val": "MISSING" }));
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn writeback_separation_local_runtime_vs_memory_only_mock() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        // Spawn tiny local echo server returning incrementing counter and a secret field.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo server");
+        let echo_port = listener.local_addr().unwrap().port();
+        let hit_counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&hit_counter);
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"token":"cap-{c}","secret_val":"top-secret-xyz-{c}"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Personal bank op writeback persists non-secret runtime value WITHOUT dirtying disk hash.
+        runtime
+            .personal_bank_set_save(simmock_protocol::BankVariableSetSpec {
+                slug: "session".to_string(),
+                name: "Session".to_string(),
+                description: String::new(),
+                is_builtin: false,
+                variables: vec![
+                    simmock_protocol::BankVariableSpec {
+                        key: "captured_token".to_string(),
+                        name: "captured_token".to_string(),
+                        value: Some("initial".to_string()),
+                        is_secret: false,
+                        source: "manual".to_string(),
+                    },
+                    simmock_protocol::BankVariableSpec {
+                        key: "captured_secret".to_string(),
+                        name: "captured_secret".to_string(),
+                        value: None,
+                        is_secret: true,
+                        source: "manual".to_string(),
+                    },
+                ],
+                operations: vec![BankOperationSpec {
+                    key: "fetch-session".to_string(),
+                    name: "Fetch Session".to_string(),
+                    op_type: BankOperationType::HttpCall,
+                    datasource_key: String::new(),
+                    sql_text: None,
+                    redis_command: None,
+                    redis_args: None,
+                    http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                        method: "GET".to_string(),
+                        url: format!("http://127.0.0.1:{echo_port}/session"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        timeout_ms: Some(3_000),
+                        follow_redirects: false,
+                    }),
+                    timeout_ms: 3_000,
+                    max_rows: None,
+                    is_write: false,
+                    capture_rules: vec![
+                        CaptureRuleSpec {
+                            var: "captured_token".to_string(),
+                            path: "$.body.token".to_string(),
+                            regex: None,
+                            target_set_slug: Some("session".to_string()),
+                        },
+                        CaptureRuleSpec {
+                            var: "captured_secret".to_string(),
+                            path: "$.body.secret_val".to_string(),
+                            regex: None,
+                            target_set_slug: Some("session".to_string()),
+                        },
+                    ],
+                }],
+            })
+            .await
+            .expect("save personal session set");
+
+        let before_hash = runtime
+            .personal_space_canonical_hash()
+            .await
+            .expect("hash before run");
+        let op_res = runtime
+            .personal_bank_op_run("session", "fetch-session", None, BTreeMap::new())
+            .await
+            .expect("run personal bank http op");
+        assert_eq!(op_res.captured_vars.get("captured_token"), Some(&json!("cap-1")));
+
+        let after_hash = runtime
+            .personal_space_canonical_hash()
+            .await
+            .expect("hash after run");
+        assert_eq!(
+            before_hash, after_hash,
+            "personal canonical sync hash must stay unchanged after local runtime capture"
+        );
+
+        let sets_after = runtime
+            .personal_bank_set_list()
+            .await
+            .expect("list personal sets");
+        let auth_set = sets_after.iter().find(|s| s.slug == "session").unwrap();
+        let tok_var = auth_set
+            .variables
+            .iter()
+            .find(|v| v.key == "captured_token")
+            .unwrap();
+        assert_eq!(tok_var.value.as_deref(), Some("cap-1"));
+        assert_eq!(tok_var.source, "extracted");
+        let sec_var = auth_set
+            .variables
+            .iter()
+            .find(|v| v.key == "captured_secret")
+            .unwrap();
+        assert_eq!(sec_var.value, None, "secret captured value must never persist");
+
+        let all_settings = runtime.db().list_app_settings().await.unwrap();
+        for row in &all_settings {
+            assert!(
+                !row.value_json.contains("top-secret-xyz"),
+                "SQLite app_settings must never store plaintext secret values"
+            );
+        }
+
+        // 2. Mock gateway requests strictly run with allow_persistent_writeback = false.
+        let proj_mock = runtime
+            .mock_project_create("proj_mem", "Mem", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create proj_mem");
+        let proj_root = storage_root.join(&proj_mock.record.relative_path);
+        let mut project = workspace_store::create_default_project("proj_mem", "Mem", 9000);
+        project.project.base_path = "/api".to_string();
+        project.bank.sets.push(simmock_protocol::BankVariableSetSpec {
+            slug: "session".to_string(),
+            name: "Session".to_string(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![simmock_protocol::BankVariableSpec {
+                key: "counter".to_string(),
+                name: "counter".to_string(),
+                value: Some("init".to_string()),
+                is_secret: false,
+                source: "manual".to_string(),
+            }],
+            operations: vec![BankOperationSpec {
+                key: "bump".to_string(),
+                name: "Bump".to_string(),
+                op_type: BankOperationType::HttpCall,
+                datasource_key: String::new(),
+                sql_text: None,
+                redis_command: None,
+                redis_args: None,
+                http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                    method: "GET".to_string(),
+                    url: format!("http://127.0.0.1:{echo_port}/bump"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(3_000),
+                    follow_redirects: false,
+                }),
+                timeout_ms: 3_000,
+                max_rows: None,
+                is_write: false,
+                capture_rules: vec![CaptureRuleSpec {
+                    var: "counter".to_string(),
+                    path: "$.body.token".to_string(),
+                    regex: None,
+                    target_set_slug: Some("session".to_string()),
+                }],
+            }],
+        });
+        let mut bump_stub = default_stub("bump", 200, r#"{"counter":"${vars.session.counter}"}"#);
+        bump_stub.pre_steps = vec![ScenarioStepSpec {
+            id: "pre-bump".to_string(),
+            kind: ScenarioStepKind::BankOp,
+            api_key: None,
+            operation_key: Some("bump".to_string()),
+            override_body: None,
+            var_name: None,
+            value: None,
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+            target_set_slug: Some("session".to_string()),
+        }];
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/bump".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Bump".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![bump_stub],
+        });
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/read".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Read".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub(
+                "read",
+                200,
+                r#"{"counter":"${vars.session.counter}"}"#,
+            )],
+        });
+        workspace_store::save_workspace(&proj_root, &project, None).expect("save proj_mem");
+        let before_proj_hash =
+            simmock_protocol::project_canonical_sha256(&project).expect("project hash before");
+
+        let gw = runtime.gateway_start(Some(0)).await.expect("start gw");
+        let gw_port = gw.bound_port.expect("gw port");
+        let client = reqwest::Client::new();
+        let bump_body: Value = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_mem/api/bump"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bump_body, json!({ "counter": "init" }));
+
+        // Project debugger bank op persists captured value to local SQLite runtime state
+        // WITHOUT modifying disk files or dirtying the project canonical sync hash,
+        // and the live Mock gateway remains strictly isolated on the disk snapshot (`"init"`).
+        let proj_ws = runtime
+            .open_workspace(&proj_root)
+            .await
+            .expect("open proj_mem workspace");
+        let dbg_op = runtime
+            .execute_bank_operation(&proj_ws.record.id, "bump", BTreeMap::new())
+            .await
+            .expect("execute project bank op in debugger");
+        assert_eq!(dbg_op.captured_vars.get("counter"), Some(&json!("cap-2")));
+
+        let dbg_vars = runtime
+            .resolve_debug_vars(Some(&proj_ws.record.id), None, &BTreeMap::new())
+            .await
+            .expect("resolve project debug vars");
+        assert_eq!(
+            dbg_vars.vars.get("session").and_then(|s| s.get("counter")),
+            Some(&json!("cap-2"))
+        );
+
+        let read_body: Value = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_mem/api/read"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_body,
+            json!({ "counter": "init" }),
+            "Mock gateway must remain strictly read-only and memory-only across requests"
+        );
+
+        let reloaded_proj = workspace_store::load_workspace(&proj_root)
+            .expect("reload proj_mem")
+            .project;
+        let after_proj_hash =
+            simmock_protocol::project_canonical_sha256(&reloaded_proj).expect("project hash after");
+        assert_eq!(before_proj_hash, after_proj_hash);
+
+        echo_task.abort();
+        runtime.shutdown_all().await;
     }
 }

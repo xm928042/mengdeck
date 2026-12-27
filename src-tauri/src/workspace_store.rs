@@ -1353,6 +1353,50 @@ pub fn save_workspace(
     save_workspace_with_options(root, project, standalone_port, standalone_keep_prefix, tracker)
 }
 
+/// Updates only desktop-local `standalone_port` and `standalone_keep_prefix` fields in
+/// `simmock.project.json`, preserving all project contract fields and split entity files.
+pub(crate) fn update_manifest_standalone_options(
+    root: &Path,
+    standalone_port: Option<u16>,
+    standalone_keep_prefix: bool,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<(), DesktopHostError> {
+    if standalone_port == Some(0) {
+        return Err(DesktopHostError::invalid_input(
+            "独立监听端口不能为 0，请输入 1..=65535 的端口",
+            "Standalone port cannot be 0; provide a port in 1..=65535",
+        ));
+    }
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let manifest_path = resolve_safe_workspace_path(&canonical_root, "simmock.project.json")?;
+    let mut raw_value = read_and_parse_json_value(&manifest_path, "simmock.project.json")?;
+    validate_no_smp_tokens_in_json(&raw_value, "simmock.project.json")?;
+    let obj = raw_value.as_object_mut().ok_or_else(|| {
+        DesktopHostError::new(
+            "desktop.invalid_json",
+            "项目清单 `simmock.project.json` 必须是 JSON 对象",
+            "Project manifest `simmock.project.json` must be a JSON object",
+        )
+    })?;
+    match standalone_port {
+        Some(p) => {
+            obj.insert("standalone_port".to_string(), json!(p));
+        }
+        None => {
+            obj.remove("standalone_port");
+        }
+    }
+    obj.insert(
+        "standalone_keep_prefix".to_string(),
+        json!(standalone_keep_prefix),
+    );
+    atomic_write_bytes(
+        &manifest_path,
+        to_pretty_json_deterministic(&raw_value)?.as_bytes(),
+        tracker,
+    )
+}
+
 fn read_existing_standalone_options(root: &Path) -> (Option<u16>, bool) {
     let Ok(canonical_root) = canonicalize_workspace_root(root) else {
         return (None, true);
@@ -1919,7 +1963,7 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
     })
 }
 
-fn load_split_environments(
+pub(crate) fn load_split_environments(
     canonical_root: &Path,
     parse_errors: &mut Vec<WorkspaceParseError>,
 ) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
@@ -1967,7 +2011,7 @@ fn load_split_environments(
     Ok(environments)
 }
 
-fn load_split_bank(
+pub(crate) fn load_split_bank(
     canonical_root: &Path,
     parse_errors: &mut Vec<WorkspaceParseError>,
 ) -> Result<BankSpec, DesktopHostError> {
@@ -2196,7 +2240,7 @@ fn load_split_apis(
     Ok(loaded.into_iter().map(|(_, _, api)| api).collect())
 }
 
-fn load_split_requests(
+pub(crate) fn load_split_requests(
     canonical_root: &Path,
     parse_errors: &mut Vec<WorkspaceParseError>,
 ) -> Result<(Vec<SavedRequestSpec>, Vec<String>), DesktopHostError> {
@@ -2654,7 +2698,7 @@ fn load_manifest_proto_sources(
     Ok(proto_sources)
 }
 
-fn canonicalize_workspace_root(root: &Path) -> Result<PathBuf, DesktopHostError> {
+pub(crate) fn canonicalize_workspace_root(root: &Path) -> Result<PathBuf, DesktopHostError> {
     let canonical = fs::canonicalize(root).map_err(|err| {
         DesktopHostError::io(
             format!("无法解析工作区根目录 `{}`", root.display()),
@@ -3059,7 +3103,7 @@ fn read_and_parse_json_value(path: &Path, display_rel: &str) -> Result<Value, De
     serde_json::from_str(&raw).map_err(|err| invalid_json_error(display_rel, err))
 }
 
-fn validate_single_environment_secrets(env: &EnvironmentSpec) -> Result<(), DesktopHostError> {
+pub(crate) fn validate_single_environment_secrets(env: &EnvironmentSpec) -> Result<(), DesktopHostError> {
     for var in &env.variables {
         if var.is_secret && var.default_value.is_some() {
             return Err(DesktopHostError::new(
@@ -3316,7 +3360,7 @@ pub fn validate_saved_request_secrets(
     Ok(())
 }
 
-fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -> Result<(), DesktopHostError> {
+pub(crate) fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -> Result<(), DesktopHostError> {
     match value {
         Value::String(s) => validate_no_smp_tokens_in_str(s, display_rel),
         Value::Array(items) => {
@@ -3559,7 +3603,7 @@ fn template_extension_for_stub(stub: &ExampleStub) -> &'static str {
     }
 }
 
-fn to_pretty_json_deterministic<T: Serialize>(value: &T) -> Result<String, DesktopHostError> {
+pub(crate) fn to_pretty_json_deterministic<T: Serialize>(value: &T) -> Result<String, DesktopHostError> {
     let val = serde_json::to_value(value).map_err(|err| {
         DesktopHostError::internal(
             format!("JSON 序列化失败：{err}"),
@@ -3593,7 +3637,7 @@ fn sort_json_value(value: Value) -> Value {
     }
 }
 
-fn ensure_dir_all_tracked(
+pub(crate) fn ensure_dir_all_tracked(
     dir: &Path,
     tracker: Option<&SelfWriteTracker>,
 ) -> Result<(), DesktopHostError> {

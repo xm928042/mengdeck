@@ -3,10 +3,12 @@
 pub mod capture;
 pub mod commands;
 pub mod error;
+pub mod gateway_manager;
 pub mod host_runtime;
 pub mod keyring;
 pub mod load_worker;
 pub mod menu;
+pub mod personal_domain;
 pub mod process_util;
 pub mod runtime_db;
 pub mod storage_manager;
@@ -685,6 +687,28 @@ pub fn run() {
             commands::capture_save_rewrite_rule,
             commands::capture_delete_rewrite_rule,
             commands::capture_get_lan_info,
+            // Storage Root, Unified Multi-Project Gateway & Personal Domain
+            commands::storage_get_status,
+            commands::storage_change_root,
+            commands::gateway_start,
+            commands::gateway_stop,
+            commands::gateway_status,
+            commands::gateway_set_port,
+            commands::mock_project_list,
+            commands::mock_project_create,
+            commands::mock_project_toggle_gateway,
+            commands::mock_project_set_standalone,
+            commands::mock_project_import_legacy,
+            commands::personal_env_list,
+            commands::personal_env_save,
+            commands::personal_env_delete,
+            commands::personal_bank_set_list,
+            commands::personal_bank_set_save,
+            commands::personal_bank_set_delete,
+            commands::personal_bank_op_run,
+            commands::personal_request_list,
+            commands::personal_request_save,
+            commands::personal_request_delete,
         ])
         .build(tauri::generate_context!())
     {

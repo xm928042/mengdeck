@@ -7,8 +7,9 @@ use simmock_matcher::{
     SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
 };
 use simmock_protocol::{
-    AssetManifestEntry, ExampleStub, GrpcCallType, ImportFormat, ImportOptions, ImportReport,
-    LoadReportEnvelope, SimMockProjectEnvelope, SyncPlan,
+    AssetManifestEntry, BankVariableSetSpec, EnvironmentSpec, ExampleStub, GrpcCallType,
+    ImportFormat, ImportOptions, ImportReport, LoadReportEnvelope, SimMockProjectEnvelope,
+    SyncPlan,
 };
 use simmock_runner::{
     BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry, GraphQlClientResponse,
@@ -28,6 +29,7 @@ use crate::capture::types::{
     SysProxySnapshot, UpstreamProxyProbeResult,
 };
 use crate::error::DesktopHostError;
+use crate::gateway_manager::{MockProjectSummary, UnifiedGatewayStatus};
 use crate::host_runtime::{
     CsvAssetPreview, DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult,
     DebugSseRequest, DebugWsConnectRequest, DebugWsConnectResponse, DebugWsLiveEvent,
@@ -37,6 +39,7 @@ use crate::host_runtime::{
     WorkspaceSnapshot, WorkspaceSummary,
 };
 use crate::keyring::KeyringVault;
+use crate::personal_domain::{PersonalRequestsSnapshot, StorageStatus};
 use crate::load_worker::{
     ActiveLoadRunSummary, LoadStartReceipt, LoadStartRequest, LoadStreamEvent, LoadWorkerManager,
 };
@@ -1768,6 +1771,232 @@ pub async fn capture_get_lan_info(
                 format!("LAN info task panicked: {err}"),
             )
         })
+}
+
+// =============================================================================
+// Storage Root, Unified Multi-Project Gateway & Personal Domain
+// =============================================================================
+
+/// Ensures the unified `MengDeck` storage root is initialized and returns its status.
+#[tauri::command]
+pub async fn storage_get_status(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<StorageStatus, DesktopHostError> {
+    runtime.storage_get_status().await
+}
+
+/// Switches the unified `MengDeck` storage root directory (optionally migrating existing files).
+#[tauri::command]
+pub async fn storage_change_root(
+    runtime: State<'_, DesktopHostRuntime>,
+    target_path: String,
+    migrate: bool,
+) -> Result<StorageStatus, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&target_path, "目标存储目录路径", "target_path")?;
+    runtime.storage_change_root(Path::new(trimmed), migrate).await
+}
+
+/// Starts the unified multi-project Mock gateway (defaulting to `app_settings.unified_gateway_port`).
+#[tauri::command]
+pub async fn gateway_start(
+    runtime: State<'_, DesktopHostRuntime>,
+    port_override: Option<u16>,
+) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+    runtime.gateway_start(port_override).await
+}
+
+/// Stops the unified multi-project Mock gateway cleanly.
+#[tauri::command]
+pub async fn gateway_stop(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+    runtime.gateway_stop().await
+}
+
+/// Returns the live status of the unified multi-project Mock gateway.
+#[tauri::command]
+pub async fn gateway_status(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+    runtime.gateway_status().await
+}
+
+/// Persists the unified gateway listen port (rejecting `0`) and rebinds atomically if running.
+#[tauri::command]
+pub async fn gateway_set_port(
+    runtime: State<'_, DesktopHostRuntime>,
+    port: u16,
+) -> Result<UnifiedGatewayStatus, DesktopHostError> {
+    runtime.gateway_set_port(port).await
+}
+
+/// Lists all registered Mock projects enriched with live gateway/standalone status.
+#[tauri::command]
+pub async fn mock_project_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<MockProjectSummary>, DesktopHostError> {
+    runtime.mock_project_list().await
+}
+
+/// Creates a new isolated Mock project under `<storage_root>/projects/`.
+#[tauri::command]
+pub async fn mock_project_create(
+    runtime: State<'_, DesktopHostRuntime>,
+    code: String,
+    name: String,
+    base_path: Option<String>,
+    default_port: Option<u16>,
+    standalone_port: Option<u16>,
+    standalone_keep_prefix: Option<bool>,
+) -> Result<MockProjectSummary, DesktopHostError> {
+    runtime
+        .mock_project_create(
+            &code,
+            &name,
+            base_path,
+            default_port,
+            standalone_port,
+            standalone_keep_prefix,
+        )
+        .await
+}
+
+/// Enables or disables a single Mock project on the unified gateway without interrupting others.
+#[tauri::command]
+pub async fn mock_project_toggle_gateway(
+    runtime: State<'_, DesktopHostRuntime>,
+    id: String,
+    enabled: bool,
+) -> Result<MockProjectSummary, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&id, "Mock 项目 ID", "id")?;
+    runtime.mock_project_toggle_gateway(trimmed, enabled).await
+}
+
+/// Configures or clears a Mock project's optional standalone listener (`port: Some(0)` rejected).
+#[tauri::command]
+pub async fn mock_project_set_standalone(
+    runtime: State<'_, DesktopHostRuntime>,
+    id: String,
+    port: Option<u16>,
+    keep_prefix: bool,
+) -> Result<MockProjectSummary, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&id, "Mock 项目 ID", "id")?;
+    runtime
+        .mock_project_set_standalone(trimmed, port, keep_prefix)
+        .await
+}
+
+/// Imports a legacy `simmock.project.json` folder into `<storage_root>/projects/`.
+#[tauri::command]
+pub async fn mock_project_import_legacy(
+    runtime: State<'_, DesktopHostRuntime>,
+    source_dir: String,
+) -> Result<MockProjectSummary, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&source_dir, "源项目目录", "source_dir")?;
+    runtime.mock_project_import_legacy(Path::new(trimmed)).await
+}
+
+/// Lists Personal Domain environments from `<storage_root>/environments/`.
+#[tauri::command]
+pub async fn personal_env_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
+    runtime.personal_env_list().await
+}
+
+/// Validates and saves a Personal Domain environment under `<storage_root>/environments/`.
+#[tauri::command]
+pub async fn personal_env_save(
+    runtime: State<'_, DesktopHostRuntime>,
+    env: EnvironmentSpec,
+) -> Result<EnvironmentSpec, DesktopHostError> {
+    runtime.personal_env_save(env).await
+}
+
+/// Deletes a Personal Domain environment by slug.
+#[tauri::command]
+pub async fn personal_env_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    slug: String,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&slug, "个人环境 slug", "slug")?;
+    runtime.personal_env_delete(trimmed).await
+}
+
+/// Lists Personal Domain Data Bank variable sets with local runtime overrides overlaid.
+#[tauri::command]
+pub async fn personal_bank_set_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<BankVariableSetSpec>, DesktopHostError> {
+    runtime.personal_bank_set_list().await
+}
+
+/// Validates and saves a Personal Domain Data Bank variable set (protecting built-in `global`).
+#[tauri::command]
+pub async fn personal_bank_set_save(
+    runtime: State<'_, DesktopHostRuntime>,
+    set: BankVariableSetSpec,
+) -> Result<BankVariableSetSpec, DesktopHostError> {
+    runtime.personal_bank_set_save(set).await
+}
+
+/// Deletes a Personal Domain Data Bank variable set (forbidding deletion of `global`).
+#[tauri::command]
+pub async fn personal_bank_set_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    slug: String,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&slug, "个人变量集 slug", "slug")?;
+    runtime.personal_bank_set_delete(trimmed).await
+}
+
+/// Executes a Personal Domain Data Bank operation, persisting non-secret captures locally without
+/// dirtying cloud sync hashes.
+#[tauri::command]
+pub async fn personal_bank_op_run(
+    runtime: State<'_, DesktopHostRuntime>,
+    set_slug: String,
+    operation_key: String,
+    env_slug: Option<String>,
+    extra_vars: Option<BTreeMap<String, Value>>,
+) -> Result<BankOperationResult, DesktopHostError> {
+    let valid_set = require_non_empty_arg(&set_slug, "个人变量集 slug", "set_slug")?;
+    let valid_op = require_non_empty_arg(&operation_key, "操作 key", "operation_key")?;
+    runtime
+        .personal_bank_op_run(
+            valid_set,
+            valid_op,
+            env_slug.as_deref(),
+            extra_vars.unwrap_or_default(),
+        )
+        .await
+}
+
+/// Lists Personal Domain saved requests and folders from `<storage_root>/requests/`.
+#[tauri::command]
+pub async fn personal_request_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime.personal_request_list().await
+}
+
+/// Validates and saves a Personal Domain saved request (including `pre_steps`/`post_steps`).
+#[tauri::command]
+pub async fn personal_request_save(
+    runtime: State<'_, DesktopHostRuntime>,
+    request: SavedRequestSpec,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime.personal_request_save(request).await
+}
+
+/// Deletes a Personal Domain saved request by `id`.
+#[tauri::command]
+pub async fn personal_request_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    id: String,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&id, "个人请求 ID", "id")?;
+    runtime.personal_request_delete(trimmed).await
 }
 
 #[cfg(test)]
