@@ -760,7 +760,26 @@ fn inspect_steps_for_non_loopback(
                         .flat_map(|s| &s.operations)
                         .find(|o| o.key == op_key)
                     {
-                        if let Some(ds) = project
+                        if op.op_type == simmock_protocol::BankOperationType::HttpCall {
+                            match op
+                                .http_config
+                                .as_ref()
+                                .map(|c| c.url.trim())
+                                .filter(|u| !u.is_empty())
+                            {
+                                Some(url) if has_url_scheme(url) => {
+                                    if !is_loopback_url(url) {
+                                        non_loopback.insert(format!("bank_op:{}:{url}", op.key));
+                                    }
+                                }
+                                Some(url) => {
+                                    non_loopback.insert(format!("bank_op:{}:{url}", op.key));
+                                }
+                                None => {
+                                    non_loopback.insert(format!("<unresolved http_call {}>", op.key));
+                                }
+                            }
+                        } else if let Some(ds) = project
                             .bank
                             .datasources
                             .iter()
@@ -4115,6 +4134,74 @@ mod tests {
         )
         .expect_err("api.post_steps BankOp capture_rules writing BASE_URL must be blocked");
         assert_eq!(err_post_bank.code, "desktop.load_confirm_required");
+
+        // 6. BankOp HttpCall with non-loopback URL is flagged by inspect_steps_for_non_loopback.
+        let mut http_op_proj = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            10,
+            200,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        http_op_proj.bank.sets.push(simmock_protocol::BankVariableSetSpec {
+            slug: "global".to_string(),
+            name: "Global".to_string(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: vec![simmock_protocol::BankOperationSpec {
+                key: "op_ext_http".to_string(),
+                name: "External HTTP Call".to_string(),
+                op_type: simmock_protocol::BankOperationType::HttpCall,
+                datasource_key: String::new(),
+                sql_text: None,
+                redis_command: None,
+                redis_args: None,
+                http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                    method: "GET".to_string(),
+                    url: "https://external.example.com/hook".to_string(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(1_000),
+                    follow_redirects: false,
+                }),
+                timeout_ms: 1_000,
+                max_rows: None,
+                is_write: false,
+                capture_rules: Vec::new(),
+            }],
+        });
+        let http_steps = vec![ScenarioStepSpec {
+            id: "step-ext-http".to_string(),
+            kind: ScenarioStepKind::BankOp,
+            api_key: None,
+            operation_key: Some("op_ext_http".to_string()),
+            override_body: None,
+            var_name: None,
+            value: None,
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+            target_set_slug: None,
+        }];
+        let mut visited = HashSet::new();
+        let mut saw_api = false;
+        let mut non_loopback = BTreeSet::new();
+        inspect_steps_for_non_loopback(
+            &http_op_proj,
+            &http_steps,
+            Some("http://127.0.0.1:8787"),
+            &mut visited,
+            &mut saw_api,
+            &mut non_loopback,
+        );
+        assert!(
+            non_loopback
+                .iter()
+                .any(|entry| entry.contains("external.example.com")),
+            "expected external HttpCall to be flagged, got: {non_loopback:?}"
+        );
     }
 
     #[tokio::test]

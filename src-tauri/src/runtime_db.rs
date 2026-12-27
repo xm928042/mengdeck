@@ -561,7 +561,8 @@ impl RuntimeDb {
                 last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
                 last_revision INTEGER NULL,
                 last_synced_at TEXT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (profile_id) REFERENCES server_profiles(id) ON DELETE CASCADE
             )",
             "CREATE TABLE IF NOT EXISTS mock_projects (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -3199,6 +3200,7 @@ impl RuntimeDb {
         value_json: &str,
     ) -> Result<AppSettingRecord, DesktopHostError> {
         let key = require_non_empty(key, "设置键名", "setting key")?;
+        reject_token_leak(&key, "app_settings.key")?;
         let parsed: Value = serde_json::from_str(value_json).map_err(|err| {
             DesktopHostError::invalid_input(
                 format!("设置 `{key}` 的 JSON 值非法：{err}"),
@@ -3339,20 +3341,27 @@ impl RuntimeDb {
         }
         let token_secret_ref =
             require_non_empty(&profile.token_secret_ref, "令牌引用", "token_secret_ref")?;
+        let ref_suffix = token_secret_ref
+            .strip_prefix("server-profile/")
+            .or_else(|| token_secret_ref.strip_prefix("keychain://"));
         if contains_smp_token(&token_secret_ref)
-            || !(token_secret_ref.starts_with("server-profile/")
-                || token_secret_ref.starts_with("keychain://"))
+            || ref_suffix.is_none_or(|suffix| suffix.trim().is_empty())
         {
             return Err(DesktopHostError::new(
                 "protocol.secret_plaintext_forbidden",
-                "token_secret_ref 必须是钥匙串引用（server-profile/... 或 keychain://...），禁止存储明文令牌",
-                "token_secret_ref must be a keychain reference (server-profile/... or keychain://...); plaintext tokens are forbidden",
+                "token_secret_ref 必须是非空的钥匙串引用（server-profile/<id> 或 keychain://<ref>），禁止存储明文令牌",
+                "token_secret_ref must be a non-empty keychain reference (server-profile/<id> or keychain://<ref>); plaintext tokens are forbidden",
             ));
         }
         let user_id = normalize_optional_str(profile.user_id.as_deref());
         let username = normalize_optional_str(profile.username.as_deref());
         let display_name = normalize_optional_str(profile.display_name.as_deref());
         let avatar_url = normalize_optional_str(profile.avatar_url.as_deref());
+        reject_token_leak(&name, "server_profiles.name")?;
+        reject_opt_token_leak(user_id.as_deref(), "server_profiles.user_id")?;
+        reject_opt_token_leak(username.as_deref(), "server_profiles.username")?;
+        reject_opt_token_leak(display_name.as_deref(), "server_profiles.display_name")?;
+        reject_opt_token_leak(avatar_url.as_deref(), "server_profiles.avatar_url")?;
         let last_verified_at = profile
             .last_verified_at
             .as_deref()
@@ -3454,6 +3463,11 @@ impl RuntimeDb {
     ) -> Result<PersonalSyncStateRecord, DesktopHostError> {
         let profile_id = require_non_empty(&state.profile_id, "配置 ID", "profile_id")?;
         let last_sync_hashes_json = normalize_sync_hashes_json(&state.last_sync_hashes_json)?;
+        reject_token_leak(&profile_id, "personal_sync_state.profile_id")?;
+        reject_token_leak(
+            &last_sync_hashes_json,
+            "personal_sync_state.last_sync_hashes_json",
+        )?;
         let last_synced_at = state
             .last_synced_at
             .as_deref()
@@ -3557,10 +3571,15 @@ impl RuntimeDb {
             require_non_empty(&project.project_code, "项目标识", "mock project project_code")?;
         let name = require_non_empty(&project.name, "项目名称", "mock project name")?;
         let relative_path =
-            require_non_empty(&project.relative_path, "项目相对路径", "mock project relative_path")?;
+            validate_mock_project_relative_path(&project.relative_path)?;
         let remote_server_url = validate_remote_server_url(project.remote_server_url.as_deref())?;
         let remote_project_id = normalize_optional_str(project.remote_project_id.as_deref());
         let last_sync_hashes_json = normalize_sync_hashes_json(&project.last_sync_hashes_json)?;
+        reject_token_leak(&project_code, "mock_projects.project_code")?;
+        reject_token_leak(&name, "mock_projects.name")?;
+        reject_token_leak(&relative_path, "mock_projects.relative_path")?;
+        reject_opt_token_leak(remote_project_id.as_deref(), "mock_projects.remote_project_id")?;
+        reject_token_leak(&last_sync_hashes_json, "mock_projects.last_sync_hashes_json")?;
         let updated_at = normalize_timestamp_or_now(&project.updated_at);
         let enabled_i64 = i64::from(project.enabled);
         let standalone_port_i64 = project.standalone_port.map(i64::from);
@@ -3679,6 +3698,59 @@ impl RuntimeDb {
             .map_err(|err| db_error("删除 Mock 项目索引失败", "Failed to delete mock project", err))?;
         Ok(res.rows_affected() > 0)
     }
+}
+
+fn reject_token_leak(value: &str, field: &str) -> Result<(), DesktopHostError> {
+    if contains_smp_token(value) {
+        return Err(DesktopHostError::new(
+            "protocol.secret_leak_detected",
+            format!("字段 `{field}` 禁止写入明文 `smp_` 或 `smu_` 令牌"),
+            format!("Field `{field}` must not contain plaintext `smp_` or `smu_` tokens"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_opt_token_leak(value: Option<&str>, field: &str) -> Result<(), DesktopHostError> {
+    if let Some(v) = value {
+        reject_token_leak(v, field)?;
+    }
+    Ok(())
+}
+
+fn validate_mock_project_relative_path(raw: &str) -> Result<String, DesktopHostError> {
+    let trimmed = require_non_empty(raw, "项目相对路径", "mock project relative_path")?;
+    if trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('/')
+        || Path::new(&trimmed).is_absolute()
+    {
+        return Err(DesktopHostError::invalid_input(
+            format!("Mock 项目相对路径 `{trimmed}` 禁止使用绝对路径、反斜杠或 NUL 字符"),
+            format!("Mock project relative_path `{trimmed}` must be a safe relative path"),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(DesktopHostError::invalid_input(
+            format!("Mock 项目相对路径 `{trimmed}` 禁止包含盘符前缀"),
+            format!("Mock project relative_path `{trimmed}` must not include a drive prefix"),
+        ));
+    }
+    for comp in Path::new(&trimmed).components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(DesktopHostError::invalid_input(
+                    format!("Mock 项目相对路径 `{trimmed}` 禁止包含路径穿越段"),
+                    format!("Mock project relative_path `{trimmed}` must not contain traversal segments"),
+                ));
+            }
+        }
+    }
+    Ok(trimmed)
 }
 
 fn parse_server_profile_row(
@@ -5522,15 +5594,47 @@ mod tests {
                 .code,
             "protocol.secret_plaintext_forbidden"
         );
+        for empty_ref in ["server-profile/", "server-profile/   ", "keychain://", "keychain://  "] {
+            let empty_suffix_profile = ServerProfileRecord {
+                token_secret_ref: empty_ref.to_string(),
+                ..profile.clone()
+            };
+            assert_eq!(
+                db.upsert_server_profile(&empty_suffix_profile)
+                    .await
+                    .expect_err("empty token_secret_ref suffix must fail")
+                    .code,
+                "protocol.secret_plaintext_forbidden"
+            );
+        }
+        let leaked_profile_name = ServerProfileRecord {
+            name: "smu_live_1234567890".to_string(),
+            ..profile.clone()
+        };
+        assert_eq!(
+            db.upsert_server_profile(&leaked_profile_name)
+                .await
+                .expect_err("token in profile name must fail")
+                .code,
+            "protocol.secret_leak_detected"
+        );
         let bad_kind = ServerProfileRecord {
             auth_kind: "oauth_unknown".to_string(),
             ..profile.clone()
         };
         assert!(db.upsert_server_profile(&bad_kind).await.is_err());
         assert_eq!(db.list_server_profiles().await.expect("list").len(), 1);
-        assert!(db.delete_server_profile("prof-1").await.expect("delete"));
 
-        // 3. personal_sync_state CRUD.
+        // 3. personal_sync_state CRUD + FK ON DELETE CASCADE.
+        let orphan_sync = PersonalSyncStateRecord {
+            profile_id: "missing-prof".to_string(),
+            last_sync_hashes_json: "{}".to_string(),
+            last_revision: Some(1),
+            last_synced_at: None,
+            updated_at: now_utc_rfc3339(),
+        };
+        assert!(db.upsert_personal_sync_state(&orphan_sync).await.is_err());
+
         let sync_state = PersonalSyncStateRecord {
             profile_id: "prof-1".to_string(),
             last_sync_hashes_json: r#"{"request:r1":"abc123"}"#.to_string(),
@@ -5541,18 +5645,42 @@ mod tests {
         db.upsert_personal_sync_state(&sync_state)
             .await
             .expect("upsert personal sync state");
+        let leaked_sync = PersonalSyncStateRecord {
+            last_sync_hashes_json: r#"{"k":"smp_live_1234567890"}"#.to_string(),
+            ..sync_state.clone()
+        };
+        assert_eq!(
+            db.upsert_personal_sync_state(&leaked_sync)
+                .await
+                .expect_err("token in sync hashes must fail")
+                .code,
+            "protocol.secret_leak_detected"
+        );
         let loaded_sync = db
             .get_personal_sync_state("prof-1")
             .await
             .expect("get personal sync state")
             .expect("present");
         assert_eq!(loaded_sync.last_revision, Some(7));
-        assert!(db
-            .delete_personal_sync_state("prof-1")
-            .await
-            .expect("delete sync state"));
 
-        // 4. mock_projects CRUD.
+        // Deleting parent server_profile cascades to personal_sync_state.
+        assert!(db.delete_server_profile("prof-1").await.expect("delete"));
+        assert!(db
+            .get_personal_sync_state("prof-1")
+            .await
+            .expect("query after cascade")
+            .is_none());
+
+        // Also test app_settings key token guard.
+        assert_eq!(
+            db.set_app_setting("smu_key_123456", "\"ok\"")
+                .await
+                .expect_err("token in app_settings key must fail")
+                .code,
+            "protocol.secret_leak_detected"
+        );
+
+        // 4. mock_projects CRUD + path traversal + token guards.
         let mock_proj = MockProjectRecord {
             id: "mp-1".to_string(),
             project_code: "orders".to_string(),
@@ -5566,6 +5694,30 @@ mod tests {
             last_sync_hashes_json: "{}".to_string(),
             updated_at: now_utc_rfc3339(),
         };
+        for bad_rel in ["/abs/orders", "../escape", "projects/../escape", r"projects\win", "C:/orders"] {
+            let bad_proj = MockProjectRecord {
+                relative_path: bad_rel.to_string(),
+                ..mock_proj.clone()
+            };
+            assert_eq!(
+                db.upsert_mock_project(&bad_proj)
+                    .await
+                    .expect_err("unsafe relative_path must fail")
+                    .code,
+                "desktop.invalid_input"
+            );
+        }
+        let leaked_proj = MockProjectRecord {
+            name: "smp_live_1234567890".to_string(),
+            ..mock_proj.clone()
+        };
+        assert_eq!(
+            db.upsert_mock_project(&leaked_proj)
+                .await
+                .expect_err("token in mock_project name must fail")
+                .code,
+            "protocol.secret_leak_detected"
+        );
         db.upsert_mock_project(&mock_proj)
             .await
             .expect("upsert mock project");

@@ -1823,14 +1823,8 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
     if raw_value.get("apis").and_then(Value::as_array).is_some() && !has_split_apis_dir {
         validate_project_json_secrets(&raw_value).map_err(DesktopHostError::from)?;
         validate_no_smp_tokens_in_json(&raw_value, "simmock.project.json")?;
-        let standalone_port = raw_value
-            .get("standalone_port")
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok());
-        let standalone_keep_prefix = raw_value
-            .get("standalone_keep_prefix")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let (standalone_port, standalone_keep_prefix) =
+            parse_optional_standalone_options(&raw_value)?;
         let project: SimMockProjectEnvelope = serde_json::from_value(raw_value).map_err(|err| {
             DesktopHostError::new(
                 "desktop.invalid_json",
@@ -2051,6 +2045,27 @@ fn load_split_bank(
                 continue;
             }
         };
+        let file_stem = abs_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| name.strip_suffix(".set.json"));
+        if file_stem != Some(set.slug.as_str()) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path.clone(),
+                error: DesktopHostError::new(
+                    "protocol.invalid_bank_set_slug",
+                    format!(
+                        "变量集文件名 `{rel_path}` 与内部 slug `{}` 不一致",
+                        set.slug
+                    ),
+                    format!(
+                        "Bank variable set filename `{rel_path}` does not match declared slug `{}`",
+                        set.slug
+                    ),
+                ),
+            });
+            continue;
+        }
         if let Err(err) = validate_bank_variable_set_strict(&set) {
             parse_errors.push(WorkspaceParseError {
                 relative_path: rel_path,
@@ -2958,7 +2973,49 @@ fn collect_recursive_files_with_suffix(
     Ok(())
 }
 
-fn read_text_file_limited(path: &Path, display_rel: &str) -> Result<String, DesktopHostError> {
+fn parse_optional_standalone_options(
+    raw_value: &Value,
+) -> Result<(Option<u16>, bool), DesktopHostError> {
+    let standalone_port = match raw_value.get("standalone_port") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(num)) => match num.as_u64() {
+            Some(p) if (1..=u16::MAX as u64).contains(&p) => Some(p as u16),
+            _ => {
+                return Err(DesktopHostError::new(
+                    "desktop.invalid_json",
+                    "项目清单 `standalone_port` 必须是 1..=65535 的整数或 null",
+                    "Project manifest `standalone_port` must be an integer in 1..=65535 or null",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(DesktopHostError::new(
+                "desktop.invalid_json",
+                "项目清单 `standalone_port` 必须是 1..=65535 的整数或 null",
+                "Project manifest `standalone_port` must be an integer in 1..=65535 or null",
+            ));
+        }
+    };
+
+    let standalone_keep_prefix = match raw_value.get("standalone_keep_prefix") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(DesktopHostError::new(
+                "desktop.invalid_json",
+                "项目清单 `standalone_keep_prefix` 必须是布尔值",
+                "Project manifest `standalone_keep_prefix` must be a boolean",
+            ));
+        }
+    };
+
+    Ok((standalone_port, standalone_keep_prefix))
+}
+
+pub(crate) fn read_text_file_limited(
+    path: &Path,
+    display_rel: &str,
+) -> Result<String, DesktopHostError> {
     let file = fs::File::open(path).map_err(|err| {
         DesktopHostError::io(
             format!("无法打开工作区文件 `{display_rel}`"),
@@ -5642,12 +5699,29 @@ mod tests {
         // Corrupted .set.json is fault-isolated into parse_errors without breaking healthy sets.
         fs::write(root.join("bank/sets/broken.set.json"), "{ not valid json")
             .expect("write corrupted set");
-        let loaded = load_workspace(&root).expect("load workspace with broken set");
-        assert_eq!(loaded.parse_errors.len(), 1);
-        assert_eq!(
-            loaded.parse_errors[0].relative_path,
-            "bank/sets/broken.set.json"
-        );
+        // Mismatched filename stem claiming global slug must be isolated into parse_errors.
+        let spoofed = BankVariableSetSpec {
+            slug: "global".to_string(),
+            name: "Spoofed Global".to_string(),
+            description: String::new(),
+            is_builtin: true,
+            variables: Vec::new(),
+            operations: Vec::new(),
+        };
+        fs::write(
+            root.join("bank/sets/foo.set.json"),
+            serde_json::to_string_pretty(&spoofed).expect("serialize spoofed"),
+        )
+        .expect("write spoofed set");
+        let loaded = load_workspace(&root).expect("load workspace with broken and spoofed sets");
+        assert_eq!(loaded.parse_errors.len(), 2);
+        let err_paths: Vec<&str> = loaded
+            .parse_errors
+            .iter()
+            .map(|e| e.relative_path.as_str())
+            .collect();
+        assert!(err_paths.contains(&"bank/sets/broken.set.json"));
+        assert!(err_paths.contains(&"bank/sets/foo.set.json"));
         assert_eq!(loaded.project.bank.sets.len(), 2);
         assert_eq!(loaded.project.bank.sets[0].slug, "global");
         assert_eq!(loaded.project.bank.sets[1].slug, "checkout");
@@ -5737,5 +5811,28 @@ mod tests {
         let auth_err = save_workspace_requests(&root, &[bad_auth_req], &[], None)
             .expect_err("plaintext auth.token must be rejected");
         assert_eq!(auth_err.code, "protocol.secret_plaintext_forbidden");
+
+        // Monolithic load_workspace rejects invalid standalone_port / standalone_keep_prefix.
+        let mono_dir = temp.path().join("mono-invalid-standalone");
+        fs::create_dir_all(&mono_dir).expect("mkdir mono");
+        for (field, bad_val) in [
+            ("standalone_port", json!(99999)),
+            ("standalone_port", json!("abc")),
+            ("standalone_port", json!(0)),
+            ("standalone_keep_prefix", json!("yes")),
+        ] {
+            let mut mono_val = serde_json::to_value(&proj).expect("to_value");
+            mono_val
+                .as_object_mut()
+                .expect("obj")
+                .insert(field.to_string(), bad_val);
+            fs::write(
+                mono_dir.join("simmock.project.json"),
+                serde_json::to_string_pretty(&mono_val).expect("ser mono"),
+            )
+            .expect("write mono");
+            let err = load_workspace(&mono_dir).expect_err("invalid standalone field must fail");
+            assert_eq!(err.code, "desktop.invalid_json");
+        }
     }
 }
