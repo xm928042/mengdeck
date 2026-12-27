@@ -407,6 +407,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     storageRoot: string,
     relativePath: string,
   ): Promise<WorkspaceSnapshot | null> {
+    if (!storageRoot.trim()) {
+      lastError.value = {
+        code: 'desktop.invalid_input',
+        message_zh: '存储根目录尚未初始化，无法打开 Mock 项目',
+        message_en: 'Storage root is not initialized; cannot open Mock project',
+      }
+      return null
+    }
+    if (!relativePath.trim()) {
+      lastError.value = {
+        code: 'desktop.invalid_input',
+        message_zh: 'Mock 项目目录路径不能为空',
+        message_en: 'Mock project directory path must not be empty',
+      }
+      return null
+    }
     const resolvedPath = joinStoragePath(storageRoot, relativePath)
     if (!resolvedPath) {
       lastError.value = {

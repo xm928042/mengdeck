@@ -1,4 +1,5 @@
-import type { CloudProjectItem, MockProjectSummary } from '../types/host.ts'
+import type { CloudProjectItem, DesktopHostError, MockProjectSummary } from '../types/host.ts'
+import { normalizePathForCompare } from './workspacePath.ts'
 
 export type MockHubSyncStatus = 'local_only' | 'synced' | 'cloud_only'
 
@@ -61,6 +62,48 @@ export function classifyLocalProjectSyncStatus(project: MockProjectSummary): Moc
 
 export function standalonePrefixMode(keepPrefix: boolean): 'prefix_only' | 'dual_match' {
   return keepPrefix ? 'prefix_only' : 'dual_match'
+}
+
+export interface ResolvedGatewayProjectError {
+  id: string
+  code: string
+  error: DesktopHostError
+}
+
+export function resolveGatewayProjectErrors(
+  projectErrors: Record<string, DesktopHostError> | null | undefined,
+  projects: MockProjectSummary[],
+): ResolvedGatewayProjectError[] {
+  if (!projectErrors) return []
+  const codeById = new Map<string, string>()
+  for (const item of projects) {
+    codeById.set(item.record.id, item.record.project_code)
+  }
+  return Object.entries(projectErrors)
+    .map(([id, error]) => ({
+      id,
+      code: codeById.get(id) ?? id,
+      error,
+    }))
+    .sort((a, b) => a.code.localeCompare(b.code))
+}
+
+export function resolveEditingProjectIdForWorkspace(
+  editingProjectId: string | null,
+  projects: MockProjectSummary[],
+  storageRoot: string,
+  activeRootPath: string | null | undefined,
+): string | null {
+  if (!editingProjectId) return null
+  if (!storageRoot.trim() || !activeRootPath?.trim()) return null
+  const project = projects.find((item) => item.record.id === editingProjectId)
+  if (!project) return null
+  const expectedPath = normalizePathForCompare(joinStoragePath(storageRoot, project.record.relative_path))
+  const actualPath = normalizePathForCompare(activeRootPath)
+  if (!expectedPath || expectedPath !== actualPath) {
+    return null
+  }
+  return editingProjectId
 }
 
 export function buildMockHubEntries(

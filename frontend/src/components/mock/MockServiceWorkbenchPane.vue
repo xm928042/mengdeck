@@ -23,6 +23,7 @@ import StepPipelineEditor from '../api/StepPipelineEditor.vue'
 import SmSelect from '../common/SmSelect.vue'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useStorageStore } from '../../stores/storage.ts'
+import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -43,27 +44,71 @@ import {
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import { joinStoragePath } from '../../utils/mockHub.ts'
 import { openMockRouteInApiCaller } from '../../utils/apiCallerLaunch.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 import { httpMethodTone, type SmSelectOption } from '../../utils/selectMenu.ts'
+import { normalizePathForCompare } from '../../utils/workspacePath.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const tabs = useTabsStore()
 
 const showProjectHub = computed(
   () => !mockProjects.editingProjectId || !workspace.activeWorkspaceId,
 )
 
 async function handleOpenProjectFromHub(project: MockProjectSummary): Promise<void> {
-  const snap = await workspace.openMockProjectFolder(storage.root, project.record.relative_path)
+  if (!storage.root.trim()) {
+    await storage.refreshStorageStatus()
+  }
+  const activeRoot = storage.root.trim()
+  if (!activeRoot) {
+    const err = await workspace.openMockProjectFolder('', project.record.relative_path)
+    if (!err && workspace.lastError) {
+      showToast('danger', formatHostError(workspace.lastError, workbench.locale))
+    }
+    return
+  }
+
+  const targetPath = joinStoragePath(activeRoot, project.record.relative_path)
+  const currentPath = workspace.snapshot?.record.root_path ?? ''
+  const isSameWorkspace =
+    Boolean(workspace.activeWorkspaceId) &&
+    Boolean(currentPath) &&
+    normalizePathForCompare(currentPath) === normalizePathForCompare(targetPath)
+
+  if (!isSameWorkspace && workspace.hasUnsavedChanges) {
+    const accepted = await workbench.requestConfirm({
+      title: t('mockHub.actionOpenRoutes'),
+      message: t('workbench.confirmDiscardUnsavedSwitch'),
+      detail: project.record.name || project.record.project_code,
+      confirmText: t('confirm.confirmAction'),
+      tone: 'warning',
+    })
+    if (!accepted) {
+      return
+    }
+  }
+
+  const prevWorkspaceId = workspace.activeWorkspaceId
+  if (isSameWorkspace && prevWorkspaceId) {
+    mockProjects.enterProjectEditor(project.record.id)
+    return
+  }
+
+  const snap = await workspace.openMockProjectFolder(activeRoot, project.record.relative_path)
   if (!snap) {
     if (workspace.lastError) {
       showToast('danger', formatHostError(workspace.lastError, workbench.locale))
     }
     return
+  }
+  if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
+    tabs.closeWorkspaceTabs(prevWorkspaceId)
   }
   mockProjects.enterProjectEditor(project.record.id)
 }

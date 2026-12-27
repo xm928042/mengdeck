@@ -8,7 +8,11 @@ import type {
   MockProjectSummary,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
-import { buildMockHubEntries, type MockHubEntry } from '../utils/mockHub.ts'
+import {
+  buildMockHubEntries,
+  resolveEditingProjectIdForWorkspace,
+  type MockHubEntry,
+} from '../utils/mockHub.ts'
 import { useStorageStore } from './storage.ts'
 
 export const useMockProjectsStore = defineStore('mockProjects', () => {
@@ -202,6 +206,15 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     editingProjectId.value = null
   }
 
+  function syncEditingProjectWithWorkspace(activeRootPath: string | null | undefined): void {
+    editingProjectId.value = resolveEditingProjectIdForWorkspace(
+      editingProjectId.value,
+      projects.value,
+      storage.root,
+      activeRootPath,
+    )
+  }
+
   return {
     projects,
     cloudProjects,
@@ -229,5 +242,6 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     publishLocalProject,
     enterProjectEditor,
     backToHub,
+    syncEditingProjectWithWorkspace,
   }
 })

@@ -21,7 +21,10 @@ import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvironmentSpec } from '../../types/host.ts'
 import { formatHostError } from '../../utils/hostError.ts'
-import { validateOptionalStandalonePort } from '../../utils/mockHub.ts'
+import {
+  resolveGatewayProjectErrors,
+  validateOptionalStandalonePort,
+} from '../../utils/mockHub.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 
 const { t } = useI18n()
@@ -46,7 +49,9 @@ const isGatewayRunning = computed(() => storage.isGatewayRunning)
 const displayGatewayPort = computed(() => storage.gatewayPort)
 const mountedProjects = computed(() => mockProjects.mountedProjects)
 const standaloneProjects = computed(() => mockProjects.standaloneProjects)
-const gatewayErrors = computed(() => Object.entries(storage.gatewayStatus?.project_errors ?? {}))
+const gatewayErrors = computed(() =>
+  resolveGatewayProjectErrors(storage.gatewayStatus?.project_errors, mockProjects.projects),
+)
 
 const runtimeEnvs = computed<EnvironmentSpec[]>(() =>
   workspace.activeWorkspaceId ? workspace.activeEnvironments : storage.personalEnvs,
@@ -352,9 +357,9 @@ function handleOpenAccountOrSync(): void {
             <template v-if="gatewayErrors.length > 0">
               <div class="popover-divider" />
               <div class="popover-section-label">{{ t('topbar.gatewayProjectErrorsTitle') }}</div>
-              <div v-for="[code, err] in gatewayErrors" :key="code" class="popover-error">
-                <strong class="sm-mono">{{ code }}:</strong>
-                {{ formatHostError(err, workbench.locale) }}
+              <div v-for="item in gatewayErrors" :key="item.id" class="popover-error">
+                <strong class="sm-mono">{{ item.code }}:</strong>
+                {{ formatHostError(item.error, workbench.locale) }}
               </div>
             </template>
 

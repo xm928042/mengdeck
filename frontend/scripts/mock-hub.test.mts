@@ -10,11 +10,14 @@ import zhCN from '../src/i18n/zh-CN.ts'
 import { HostClient, createBrowserDemoTransport } from '../src/services/hostClient.ts'
 import { useMockProjectsStore } from '../src/stores/mockProjects.ts'
 import { useStorageStore } from '../src/stores/storage.ts'
+import { useWorkspaceStore } from '../src/stores/workspace.ts'
 import type { CloudProjectItem, MockProjectSummary } from '../src/types/host.ts'
 import {
   buildMockHubEntries,
   classifyLocalProjectSyncStatus,
   joinStoragePath,
+  resolveEditingProjectIdForWorkspace,
+  resolveGatewayProjectErrors,
   standalonePrefixMode,
   validateMockProjectCode,
   validateOptionalStandalonePort,
@@ -225,4 +228,109 @@ test('Mock Hub UI wiring and bilingual dual-match standalone hints stay accurate
   assert.equal(zhCN.mockHub.statusLocalOnly, '仅本地')
   assert.equal(zhCN.mockHub.statusSynced, '已同步')
   assert.equal(zhCN.mockHub.statusCloudOnly, '仅云端')
+})
+
+test('openMockProjectFolder rejects empty storageRoot without invoking workspace_open', async () => {
+  setActivePinia(createPinia())
+  let invokedOpen = false
+  const client = new HostClient({
+    async invoke<T>(cmd: string): Promise<T> {
+      if (cmd === 'workspace_open') invokedOpen = true
+      throw new Error(`unexpected command: ${cmd}`)
+    },
+  })
+  const workspace = useWorkspaceStore()
+  workspace.setClient(client)
+
+  const emptyRootResult = await workspace.openMockProjectFolder('   ', 'projects/orders')
+  assert.equal(emptyRootResult, null)
+  assert.equal(invokedOpen, false)
+  assert.equal(workspace.lastError?.code, 'desktop.invalid_input')
+
+  const emptyRelResult = await workspace.openMockProjectFolder('/Users/dev/MengDeck', '  ')
+  assert.equal(emptyRelResult, null)
+  assert.equal(invokedOpen, false)
+  assert.equal(workspace.lastError?.code, 'desktop.invalid_input')
+})
+
+test('resolveGatewayProjectErrors maps opaque project IDs to project_code with fallback', () => {
+  const projects = [
+    makeLocal({ id: 'uuid-1', project_code: 'orders' }),
+    makeLocal({ id: 'uuid-2', project_code: 'alpha' }),
+  ]
+  const resolved = resolveGatewayProjectErrors(
+    {
+      'uuid-1': { code: 'desktop.port_in_use', message_zh: '端口冲突', message_en: 'Port in use' },
+      'unknown-id': { code: 'desktop.internal', message_zh: '失败', message_en: 'Failed' },
+      'uuid-2': { code: 'desktop.invalid_input', message_zh: '无效', message_en: 'Invalid' },
+    },
+    projects,
+  )
+  assert.deepEqual(
+    resolved.map((item) => ({ id: item.id, code: item.code })),
+    [
+      { id: 'uuid-2', code: 'alpha' },
+      { id: 'uuid-1', code: 'orders' },
+      { id: 'unknown-id', code: 'unknown-id' },
+    ],
+  )
+  assert.deepEqual(resolveGatewayProjectErrors(null, projects), [])
+})
+
+test('syncEditingProjectWithWorkspace clears stale editingProjectId on external switch and retains matching Hub project', async () => {
+  setActivePinia(createPinia())
+  const client = new HostClient(createBrowserDemoTransport())
+  const storage = useStorageStore()
+  const mockProjects = useMockProjectsStore()
+  storage.setClient(client)
+  mockProjects.setClient(client)
+
+  await storage.initialize()
+  const created = await mockProjects.createProject({
+    code: 'orders',
+    name: 'Orders',
+  })
+  assert.ok(created)
+  mockProjects.enterProjectEditor(created.record.id)
+
+  const matchingPath = joinStoragePath(storage.root, created.record.relative_path)
+  assert.equal(
+    resolveEditingProjectIdForWorkspace(
+      created.record.id,
+      mockProjects.projects,
+      storage.root,
+      matchingPath,
+    ),
+    created.record.id,
+  )
+  mockProjects.syncEditingProjectWithWorkspace(matchingPath)
+  assert.equal(mockProjects.editingProjectId, created.record.id)
+
+  mockProjects.syncEditingProjectWithWorkspace('/other/workspace/demo')
+  assert.equal(mockProjects.editingProjectId, null)
+
+  mockProjects.enterProjectEditor(created.record.id)
+  mockProjects.syncEditingProjectWithWorkspace(null)
+  assert.equal(mockProjects.editingProjectId, null)
+
+  const appSource = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/App.vue'), 'utf8')
+  const paneSource = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/components/mock/MockServiceWorkbenchPane.vue'),
+    'utf8',
+  )
+  const hubSource = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/components/mock/MockProjectListView.vue'),
+    'utf8',
+  )
+  const topbarSource = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/components/workbench/TopWorkbenchBar.vue'),
+    'utf8',
+  )
+  assert.ok(appSource.includes('mockProjects.syncEditingProjectWithWorkspace('))
+  assert.ok(paneSource.includes('workspace.hasUnsavedChanges'))
+  assert.ok(paneSource.includes('workbench.requestConfirm('))
+  assert.ok(paneSource.includes('tabs.closeWorkspaceTabs(prevWorkspaceId)'))
+  assert.ok(hubSource.includes('input.checked = project.record.enabled'))
+  assert.ok(hubSource.includes('handleToggleGateway(entry.local, $event)'))
+  assert.ok(topbarSource.includes('resolveGatewayProjectErrors('))
 })

@@ -104,11 +104,21 @@ async function handleRefresh(): Promise<void> {
   await mockProjects.refreshAll()
 }
 
-async function handleToggleGateway(project: MockProjectSummary): Promise<void> {
+async function handleToggleGateway(project: MockProjectSummary, event: Event): Promise<void> {
+  const input = event.target instanceof HTMLInputElement ? event.target : null
   const nextEnabled = !project.record.enabled
   const updated = await mockProjects.toggleGateway(project.record.id, nextEnabled)
-  if (!updated && mockProjects.lastError) {
-    showToast('danger', formatHostError(mockProjects.lastError, workbench.locale))
+  if (!updated) {
+    if (input) {
+      input.checked = project.record.enabled
+    }
+    if (mockProjects.lastError) {
+      showToast('danger', formatHostError(mockProjects.lastError, workbench.locale))
+    }
+    return
+  }
+  if (input) {
+    input.checked = updated.record.enabled
   }
 }
 
@@ -504,7 +514,7 @@ onBeforeUnmount(() => {
                   :checked="entry.local.record.enabled"
                   :disabled="mockProjects.isProjectBusy(entry.local.record.id)"
                   :data-testid="`mock-hub-gateway-toggle-${entry.code}`"
-                  @change="handleToggleGateway(entry.local)"
+                  @change="handleToggleGateway(entry.local, $event)"
                 />
                 <span>{{ t('topbar.gatewayLabel') }}</span>
               </label>

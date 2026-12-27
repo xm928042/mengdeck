@@ -293,6 +293,7 @@ watch(
   () => workspace.activeWorkspaceId,
   (nextWsId, prevWsId) => {
     if (nextWsId !== prevWsId) {
+      mockProjects.syncEditingProjectWithWorkspace(workspace.snapshot?.record.root_path ?? null)
       workbench.selectMockApiKey(null)
       sync.syncFromActiveWorkspace()
       bank.resetForWorkspace()
