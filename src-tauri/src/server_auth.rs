@@ -988,10 +988,14 @@ impl ServerAuthManager {
             "base_hashes": base_hashes,
             "include_local_envs": true,
         });
-        if is_initial_publish {
+        if is_initial_publish || base_hashes.is_empty() {
             if let Some(obj) = push_body.as_object_mut() {
-                // `simmock-server` accepts only `"fail" | "local" | "force_local"`; initial publish
-                // overrides the auto-seeded empty `global` bank set created by `POST /api/projects`.
+                // `simmock-server` accepts only `"fail" | "local" | "force_local"`.
+                // Sending `"force_local"` whenever `base_hashes` is empty handles both the first
+                // publish and any retry after a failed initial `POST /sync/push`, overriding the
+                // auto-seeded empty `global` bank set created by `POST /api/projects`. Real server
+                // projects always return non-empty `base_hashes` (at least `bank_set:global`) after
+                // any completed pull/push, so subsequent syncs preserve conflict detection.
                 obj.insert("conflict_strategy".to_string(), json!("force_local"));
             }
         }
@@ -4250,6 +4254,198 @@ mod tests {
                 .await
                 .unwrap_or(0);
         assert_eq!(capture_count_before, capture_count_after);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn initial_project_publish_retries_with_force_local_without_recreating_remote_project() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let create_hits = Arc::new(AtomicUsize::new(0));
+        let push_hits = Arc::new(AtomicUsize::new(0));
+        let seen_strategies: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let create_clone = Arc::clone(&create_hits);
+        let push_clone = Arc::clone(&push_hits);
+        let strat_clone = Arc::clone(&seen_strategies);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, body| {
+            let creates = Arc::clone(&create_clone);
+            let pushes = Arc::clone(&push_clone);
+            let strats = Arc::clone(&strat_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-pub", "username": "publisher" } }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/projects" {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    return (
+                        StatusCode::CREATED,
+                        json!({ "project": { "id": "proj-retry-uuid", "code": v["code"] } }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/projects/proj-retry-uuid/sync/push" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let strategy = v
+                        .get("conflict_strategy")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(ref s) = strategy {
+                        if !matches!(s.as_str(), "fail" | "local" | "force_local") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                json!({
+                                    "error": {
+                                        "code": "server.validation_failed",
+                                        "message_zh": "conflict_strategy 仅支持 fail、local 或 force_local",
+                                        "message_en": "`conflict_strategy` must be one of fail, local, or force_local"
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    let base_empty = v
+                        .get("base_hashes")
+                        .and_then(Value::as_object)
+                        .is_none_or(|m| m.is_empty());
+                    if base_empty && strategy.as_deref() != Some("force_local") {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": {
+                                    "code": "server.sync_conflict",
+                                    "message_zh": "与服务端自动初始化的 global 变量集冲突",
+                                    "message_en": "Conflict with auto-seeded global bank set"
+                                }
+                            }),
+                        );
+                    }
+                    let attempt = pushes.fetch_add(1, Ordering::SeqCst);
+                    strats.lock().expect("lock").push(strategy);
+                    if attempt == 0 {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({
+                                "error": {
+                                    "code": "server.transient_error",
+                                    "message_zh": "临时写入失败",
+                                    "message_en": "Transient write failure"
+                                }
+                            }),
+                        );
+                    }
+                    let env_obj: SimMockProjectEnvelope =
+                        serde_json::from_value(v["project"].clone()).expect("project");
+                    let hashes = compute_project_entity_hashes(&env_obj, true).expect("hashes");
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "base_hashes": hashes,
+                            "project_revision": format!("rev-{}", attempt + 1)
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        mgr.login_token(
+            &db,
+            &vault,
+            TokenLoginRequest {
+                server_url: server_url.clone(),
+                token: "smu_retry_publish_token".to_string(),
+                profile_name: Some("Retry Server".to_string()),
+                project_code: None,
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .expect("login");
+
+        let local_dir = storage_root.join("projects/retry-proj");
+        workspace_store::save_workspace_with_options(
+            &local_dir,
+            &sample_project_envelope("retry-proj", "Retry Proj"),
+            None,
+            true,
+            None,
+        )
+        .expect("save retry-proj");
+        workspace_store::ensure_global_bank_set_file(&local_dir, None).expect("global set");
+        let local_rec = db
+            .upsert_mock_project(&MockProjectRecord {
+                id: "local-retry-proj".to_string(),
+                project_code: "retry-proj".to_string(),
+                name: "Retry Proj".to_string(),
+                relative_path: "projects/retry-proj".to_string(),
+                enabled: true,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                remote_server_url: None,
+                remote_project_id: None,
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("insert retry-proj");
+
+        // 1. First publish: POST /api/projects succeeds, first /sync/push returns HTTP 500.
+        let first_err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect_err("first push fails with 500");
+        assert_eq!(first_err.code, "server.transient_error");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 1);
+        let mid_rec = db
+            .get_mock_project(&local_rec.id)
+            .await
+            .expect("get mid")
+            .expect("exists");
+        assert_eq!(mid_rec.remote_server_url.as_deref(), Some(server_url.as_str()));
+        assert_eq!(mid_rec.remote_project_id.as_deref(), Some("proj-retry-uuid"));
+        assert_eq!(mid_rec.last_sync_hashes_json, "{}");
+
+        // 2. Retry publish: must NOT call POST /api/projects again, must still send `force_local`,
+        //    and persists non-empty `last_sync_hashes_json`.
+        let published = mgr
+            .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect("retry publish succeeds");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 2);
+        let persisted_hashes: BTreeMap<String, String> =
+            serde_json::from_str(&published.last_sync_hashes_json).expect("parse hashes");
+        assert!(
+            !persisted_hashes.is_empty(),
+            "last_sync_hashes_json must be non-empty after successful retry publish"
+        );
+        assert!(persisted_hashes.contains_key("bank_set:global"));
+
+        // 3. Subsequent publish with non-empty `base_hashes` omits `conflict_strategy` so real
+        //    server conflict detection remains enabled.
+        mgr.local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect("third publish succeeds");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 3);
+
+        let recorded = seen_strategies.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                Some("force_local".to_string()),
+                Some("force_local".to_string()),
+                None,
+            ]
+        );
 
         server_task.abort();
     }
