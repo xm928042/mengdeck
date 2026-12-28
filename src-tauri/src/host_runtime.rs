@@ -167,6 +167,9 @@ pub struct WorkspaceSnapshot {
     /// Whether standalone listener keeps `/mock/{project_code}` prefix (defaults to `true`).
     #[serde(default = "default_true")]
     pub standalone_keep_prefix: bool,
+    /// Whether saving/reloading this workspace hot-reloaded an active Mock listener/gateway.
+    #[serde(default)]
+    pub hot_reloaded: bool,
 }
 
 /// Live status summary of a workspace's single-port five-protocol mock server.
@@ -1066,6 +1069,7 @@ impl DesktopHostRuntime {
             request_directories: load_result.request_directories,
             standalone_port: load_result.standalone_port,
             standalone_keep_prefix: load_result.standalone_keep_prefix,
+            hot_reloaded: false,
         })
     }
 
@@ -1201,13 +1205,15 @@ impl DesktopHostRuntime {
             }
         }
 
-        // Hot-reload active mock server if one is running for this workspace.
-        self.hot_reload_running_mock(
-            &persisted.id,
-            &load_result.project,
-            &load_result.proto_sources,
-        )
-        .await?;
+        // Hot-reload active mock server, unified gateway, and standalone listeners if running.
+        let hot_reloaded = self
+            .hot_reload_running_mock(
+                &persisted.id,
+                &root_path,
+                &load_result,
+                persisted.active_env_slug.clone(),
+            )
+            .await?;
 
         let mock_status = self.mock_status_for(&persisted.id);
         Ok(WorkspaceSnapshot {
@@ -1221,6 +1227,7 @@ impl DesktopHostRuntime {
             request_directories: load_result.request_directories,
             standalone_port: load_result.standalone_port,
             standalone_keep_prefix: load_result.standalone_keep_prefix,
+            hot_reloaded,
         })
     }
 
@@ -1288,6 +1295,7 @@ impl DesktopHostRuntime {
             request_directories: load_result.request_directories,
             standalone_port: load_result.standalone_port,
             standalone_keep_prefix: load_result.standalone_keep_prefix,
+            hot_reloaded: false,
         })
     }
 
@@ -1386,6 +1394,7 @@ impl DesktopHostRuntime {
             request_directories: state.load_result.request_directories,
             standalone_port: state.load_result.standalone_port,
             standalone_keep_prefix: state.load_result.standalone_keep_prefix,
+            hot_reloaded: false,
         })
     }
 
@@ -1432,11 +1441,28 @@ impl DesktopHostRuntime {
         }
 
         // MockServerHandle binds active_env_slug at start time, so restart on the same bound port
-        // when the workspace mock server is active so `${vars.*}` immediately reflects the new env.
+        // when the legacy single-workspace mock server is active.
         if let Some(current_port) = self.running_mock_port(workspace_id) {
             let _ = self
                 .start_mock_server(workspace_id, Some(current_port))
                 .await?;
+        }
+        // Also hot-reload unified gateway / standalone listeners with the newly active env.
+        let root_and_loaded = {
+            let guard = self.inner.open_workspaces.read().await;
+            guard
+                .get(workspace_id)
+                .map(|o| (o.root_path.clone(), o.load_result.clone()))
+        };
+        if let Some((root_path, loaded)) = root_and_loaded {
+            let _ = self
+                .hot_reload_running_mock(
+                    workspace_id,
+                    &root_path,
+                    &loaded,
+                    updated.active_env_slug.clone(),
+                )
+                .await;
         }
 
         Ok(updated)
@@ -4372,6 +4398,7 @@ impl DesktopHostRuntime {
     ) -> Result<StorageStatus, DesktopHostError> {
         self.ensure_not_shutdown()?;
         let _lock = self.inner.storage_change_lock.lock().await;
+        let prev_root = self.inner.db.get_storage_root().await.ok().flatten();
         let switch_res = self
             .inner
             .storage_manager
@@ -4386,9 +4413,26 @@ impl DesktopHostRuntime {
             skipped_symlinks: switch_res.skipped_symlinks,
         };
 
-        if !migrate {
-            let _ = self.rescan_projects_for_root(&new_root).await?;
+        if migrate {
+            if let Some(old_root) = prev_root {
+                let old_str = old_root.trim_end_matches('/').to_string();
+                let new_str = new_root.to_string_lossy().trim_end_matches('/').to_string();
+                if !old_str.is_empty() && old_str != new_str {
+                    let _ = sqlx::query(
+                        "UPDATE workspaces
+                         SET storage_root = ?,
+                             root_path = ? || '/' || relative_path
+                         WHERE storage_root = ? AND relative_path != ''",
+                    )
+                    .bind(&new_str)
+                    .bind(&new_str)
+                    .bind(&old_str)
+                    .execute(self.inner.db.pool())
+                    .await;
+                }
+            }
         }
+        let _ = self.rescan_projects_for_root(&new_root).await?;
 
         self.rebind_gateways_after_root_change(&new_root).await?;
         let _ = self.inner.storage_root_tx.send(status.clone());
@@ -4635,20 +4679,24 @@ impl DesktopHostRuntime {
         storage_root: &Path,
         record: &MockProjectRecord,
     ) -> Result<(), DesktopHostError> {
-        if let Some(existing_owner) = gw.id_by_code.get(&record.project_code) {
+        let mut route_slug = {
+            let raw = record.local_route_slug.trim();
+            if raw.is_empty() {
+                record.project_code.clone()
+            } else {
+                raw.to_string()
+            }
+        };
+        let mut slug_changed = route_slug != record.local_route_slug;
+        if let Some(existing_owner) = gw.id_by_code.get(&route_slug) {
             if existing_owner != &record.id {
-                return Err(DesktopHostError::new(
-                    "desktop.project_code_conflict",
-                    format!(
-                        "统一网关已挂载相同 project_code `{}` 的项目 `{existing_owner}`，禁止重复挂载 `{}`",
-                        record.project_code, record.id
-                    ),
-                    format!(
-                        "Unified gateway already mounts project `{existing_owner}` with project_code `{}`; refusing to clobber it with `{}`",
-                        sanitize_ascii(&record.project_code),
-                        sanitize_ascii(&record.id)
-                    ),
-                ));
+                let candidate = pick_unique_route_slug(
+                    &record.project_code,
+                    &record.id,
+                    |s| gw.id_by_code.get(s).is_some_and(|owner| owner != &record.id),
+                );
+                route_slug = candidate;
+                slug_changed = true;
             }
         }
 
@@ -4667,6 +4715,14 @@ impl DesktopHostRuntime {
                 ),
             ));
         }
+
+        if slug_changed {
+            let mut updated = record.clone();
+            updated.local_route_slug = route_slug.clone();
+            updated.updated_at = now_utc_rfc3339();
+            let _ = self.inner.db.upsert_mock_project(&updated).await?;
+        }
+
         let base_path = loaded.project.project.base_path.clone();
         let active_env_slug = self
             .inner
@@ -4683,21 +4739,20 @@ impl DesktopHostRuntime {
             Arc::new(self.inner.vault.clone()),
         );
         gw.handle
-            .upsert_project(record.project_code.clone(), base_path, snapshot)
+            .upsert_project(route_slug.clone(), base_path, snapshot)
             .await
             .map_err(DesktopHostError::from)?;
 
-        if let Some(prev_code) = gw
+        if let Some(prev_slug) = gw
             .mounted_by_id
-            .insert(record.id.clone(), record.project_code.clone())
+            .insert(record.id.clone(), route_slug.clone())
         {
-            if prev_code != record.project_code {
-                gw.id_by_code.remove(&prev_code);
-                let _ = gw.handle.remove_project(&prev_code).await;
+            if prev_slug != route_slug {
+                gw.id_by_code.remove(&prev_slug);
+                let _ = gw.handle.remove_project(&prev_slug).await;
             }
         }
-        gw.id_by_code
-            .insert(record.project_code.clone(), record.id.clone());
+        gw.id_by_code.insert(route_slug, record.id.clone());
         Ok(())
     }
 
@@ -4998,27 +5053,18 @@ impl DesktopHostRuntime {
         };
         if let Some(p) = standalone_port {
             gateway_manager::validate_nonzero_port(p, "独立监听端口", "Standalone port")?;
-            self.check_standalone_port_available("", p).await?;
         }
         let keep_prefix = standalone_keep_prefix.unwrap_or(true);
         let storage_root = self.ensure_storage_root().await?;
-
-        // Reject duplicate project_code early if unified gateway is already running with that code.
-        {
-            let guard = self.inner.unified_gateway.lock().await;
-            if let Some(gw) = guard.as_ref() {
-                if let Some(owner) = gw.id_by_code.get(&valid_code) {
-                    return Err(DesktopHostError::new(
-                        "desktop.project_code_conflict",
-                        format!("统一网关已挂载相同 project_code `{valid_code}` 的项目 `{owner}`"),
-                        format!(
-                            "Unified gateway already mounts project `{owner}` with project_code `{}`",
-                            sanitize_ascii(&valid_code)
-                        ),
-                    ));
-                }
-            }
-        }
+        let root_str = storage_root.to_string_lossy().into_owned();
+        let existing_records = self.inner.db.list_mock_projects_for_root(&root_str).await?;
+        let used_slugs: BTreeSet<String> = existing_records
+            .into_iter()
+            .map(|r| r.local_route_slug)
+            .collect();
+        let new_id = Uuid::new_v4().to_string();
+        let local_route_slug =
+            pick_unique_route_slug(&valid_code, &new_id, |s| used_slugs.contains(s));
 
         let dir_base = workspace_store::sanitize_workspace_dir_name(&valid_code, &valid_code);
         let projects_root = storage_root.join("projects");
@@ -5062,13 +5108,13 @@ impl DesktopHostRuntime {
             )
         })??;
 
-        let record = MockProjectRecord {
-            id: Uuid::new_v4().to_string(),
-            project_code: valid_code.clone(),
+        let mut record = MockProjectRecord {
+            id: new_id,
+            project_code: valid_code,
             name: display_name,
             relative_path,
-            storage_root: storage_root.to_string_lossy().into_owned(),
-            local_route_slug: valid_code,
+            storage_root: root_str,
+            local_route_slug,
             enabled: true,
             standalone_port,
             standalone_keep_prefix: keep_prefix,
@@ -5078,7 +5124,7 @@ impl DesktopHostRuntime {
             last_sync_hashes_json: "{}".to_string(),
             updated_at: now_utc_rfc3339(),
         };
-        let persisted = match self.inner.db.upsert_mock_project(&record).await {
+        let mut persisted = match self.inner.db.upsert_mock_project(&record).await {
             Ok(rec) => rec,
             Err(err) => {
                 let _ = fs::remove_dir_all(&project_root);
@@ -5086,34 +5132,47 @@ impl DesktopHostRuntime {
             }
         };
 
+        let mut port_err: Option<DesktopHostError> = None;
         if let Some(port) = standalone_port {
-            let loaded = match self.load_mock_project_dir(&storage_root, &persisted).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let _ = self.inner.db.delete_mock_project(&persisted.id).await;
-                    let _ = fs::remove_dir_all(&project_root);
-                    return Err(err);
-                }
-            };
-            match gateway_manager::start_standalone_listener(
-                persisted.project_code.clone(),
-                loaded.0,
-                &loaded.1,
-                port,
-                keep_prefix,
-                Arc::clone(&self.inner.outbound_policy),
-                Arc::new(self.inner.vault.clone()),
-            )
-            .await
-            {
+            let bind_res = async {
+                self.check_standalone_port_available(&persisted.id, port)
+                    .await?;
+                let loaded = self.load_mock_project_dir(&storage_root, &persisted).await?;
+                gateway_manager::start_standalone_listener(
+                    persisted.local_route_slug.clone(),
+                    loaded.0,
+                    &loaded.1,
+                    port,
+                    keep_prefix,
+                    Arc::clone(&self.inner.outbound_policy),
+                    Arc::new(self.inner.vault.clone()),
+                )
+                .await
+            }
+            .await;
+            match bind_res {
                 Ok(entry) => {
                     let mut guard = self.inner.standalone_listeners.lock().await;
                     guard.insert(persisted.id.clone(), entry);
                 }
                 Err(err) => {
-                    let _ = self.inner.db.delete_mock_project(&persisted.id).await;
-                    let _ = fs::remove_dir_all(&project_root);
-                    return Err(err);
+                    // Preserve project directory and DB record on port conflict (never delete!).
+                    record.standalone_port = None;
+                    record.updated_at = now_utc_rfc3339();
+                    if let Ok(updated) = self.inner.db.upsert_mock_project(&record).await {
+                        persisted = updated;
+                    }
+                    let manifest_root = project_root.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        workspace_store::update_manifest_standalone_options(
+                            &manifest_root,
+                            None,
+                            keep_prefix,
+                            None,
+                        )
+                    })
+                    .await;
+                    port_err = Some(err);
                 }
             }
         }
@@ -5128,19 +5187,167 @@ impl DesktopHostRuntime {
             }
         };
         if let Err(err) = mount_res {
-            let removed = {
-                let mut guard = self.inner.standalone_listeners.lock().await;
-                guard.remove(&persisted.id)
-            };
-            if let Some(entry) = removed {
-                entry.shutdown().await;
+            self.set_project_error(&persisted.id, Some(err.clone()));
+            if port_err.is_none() {
+                return Err(err);
             }
-            let _ = self.inner.db.delete_mock_project(&persisted.id).await;
-            let _ = fs::remove_dir_all(&project_root);
+        }
+        if let Some(err) = port_err {
+            self.set_project_error(&persisted.id, Some(err.clone()));
             return Err(err);
         }
         self.set_project_error(&persisted.id, None);
         Ok(self.build_mock_project_summary(persisted).await)
+    }
+
+    /// Removes a Mock project record (unmounting gateway & standalone listeners) and optionally
+    /// deletes its directory strictly inside `<storage_root>/projects/`.
+    pub async fn mock_project_delete(
+        &self,
+        project_record_id: &str,
+        delete_files: bool,
+    ) -> Result<bool, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let Some(record) = self.inner.db.get_mock_project(project_record_id).await? else {
+            return Ok(false);
+        };
+        let storage_root = self.ensure_storage_root().await?;
+
+        // Unmount from unified gateway if mounted.
+        {
+            let mut gw_guard = self.inner.unified_gateway.lock().await;
+            if let Some(gw) = gw_guard.as_mut() {
+                if let Some(slug) = gw.mounted_by_id.remove(&record.id) {
+                    if gw.id_by_code.get(&slug).map(String::as_str) == Some(record.id.as_str()) {
+                        gw.id_by_code.remove(&slug);
+                    }
+                    let _ = gw.handle.remove_project(&slug).await;
+                }
+            }
+        }
+        // Stop standalone listener if running.
+        let removed_standalone = {
+            let mut guard = self.inner.standalone_listeners.lock().await;
+            guard.remove(&record.id)
+        };
+        if let Some(entry) = removed_standalone {
+            entry.shutdown().await;
+        }
+        // Close legacy open workspace cache / watcher / mock server if open.
+        let _ = self.close_workspace(&record.id).await;
+
+        let deleted = self.inner.db.delete_mock_project(&record.id).await?;
+        self.set_project_error(&record.id, None);
+
+        if delete_files && !record.relative_path.trim().is_empty() {
+            let canonical_root = workspace_store::canonicalize_workspace_root(&storage_root)?;
+            let projects_dir = canonical_root.join("projects");
+            let target = gateway_manager::resolve_project_root_dir(&canonical_root, &record.relative_path)?;
+            if target.exists() {
+                let canon_target = fs::canonicalize(&target).map_err(|err| {
+                    DesktopHostError::io("解析项目目录路径失败", "Failed to canonicalize project path", err)
+                })?;
+                if !canon_target.starts_with(&projects_dir) || canon_target == projects_dir {
+                    return Err(DesktopHostError::new(
+                        "desktop.invalid_workspace_path",
+                        "拒绝删除 `projects/` 目录以外或目录本身的路径",
+                        "Refusing to delete path outside `projects/` or the `projects/` root itself",
+                    ));
+                }
+                let code = record.project_code.clone();
+                if let Ok(loaded) = workspace_store::load_workspace(&canon_target) {
+                    for env in &loaded.project.environments {
+                        let _ = self
+                            .inner
+                            .vault
+                            .delete_scope_secrets(&format!("project/{code}/env/{}", env.slug));
+                    }
+                    for set in &loaded.project.bank.sets {
+                        let _ = self
+                            .inner
+                            .vault
+                            .delete_scope_secrets(&format!("project/{code}/bank-set/{}", set.slug));
+                    }
+                    for ds in &loaded.project.bank.datasources {
+                        let _ = self
+                            .inner
+                            .vault
+                            .delete_scope_secrets(&format!("project/{code}/ds/{}", ds.key));
+                    }
+                }
+                fs::remove_dir_all(&canon_target).map_err(|err| {
+                    DesktopHostError::io(
+                        "删除项目目录失败",
+                        "Failed to delete project directory",
+                        err,
+                    )
+                })?;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Returns lightweight cloud-binding and dirty status summaries for active-root Mock projects.
+    pub async fn mock_project_sync_statuses(
+        &self,
+    ) -> Result<Vec<MockProjectSyncStatus>, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let root_str = storage_root.to_string_lossy().into_owned();
+        let records = self.inner.db.list_mock_projects_for_root(&root_str).await?;
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let base_map: BTreeMap<String, String> =
+                serde_json::from_str(&rec.last_sync_hashes_json).unwrap_or_default();
+            let has_baseline = !base_map.is_empty();
+            let synced_entity_count = base_map.len();
+            let root = storage_root.clone();
+            let rec_clone = rec.clone();
+            let dirty_count = tokio::task::spawn_blocking(move || {
+                let Ok(dir) =
+                    gateway_manager::resolve_project_root_dir(&root, &rec_clone.relative_path)
+                else {
+                    return 0usize;
+                };
+                let Ok(loaded) = workspace_store::load_workspace(&dir) else {
+                    return 0usize;
+                };
+                let Ok(plan) = simmock_protocol::compute_project_sync_plan(
+                    &base_map,
+                    &loaded.project,
+                    &loaded.project,
+                    false,
+                ) else {
+                    return 0usize;
+                };
+                plan.push_count
+            })
+            .await
+            .unwrap_or(0);
+            out.push(MockProjectSyncStatus {
+                id: rec.id,
+                project_code: rec.project_code,
+                local_route_slug: rec.local_route_slug,
+                remote_server_url: rec.remote_server_url,
+                remote_project_id: rec.remote_project_id,
+                has_baseline,
+                synced_entity_count,
+                is_dirty: dirty_count > 0,
+                dirty_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn personal_storage_root(&self) -> Result<PathBuf, DesktopHostError> {
+        self.ensure_storage_root().await
+    }
+
+    pub(crate) fn vault_clone(&self) -> KeyringVault {
+        self.inner.vault.clone()
+    }
+
+    pub(crate) fn outbound_policy_clone(&self) -> Arc<DesktopLocalPolicy> {
+        Arc::clone(&self.inner.outbound_policy)
     }
 
     /// Toggles a single Mock project on/off on the unified gateway (and its standalone listener)
@@ -5786,7 +5993,7 @@ impl DesktopHostRuntime {
                     format!("Personal env save task panicked: {err}"),
                 )
             })?;
-            if let Err(err) = save_res.and_then(|_| Ok(())) {
+            if let Err(err) = save_res {
                 let _ = self.inner.vault.delete_secret(&scope, &var_key);
                 return Err(err);
             }
@@ -6394,33 +6601,92 @@ impl DesktopHostRuntime {
     async fn hot_reload_running_mock(
         &self,
         workspace_id: &str,
-        project: &SimMockProjectEnvelope,
-        proto_sources: &BTreeMap<String, String>,
+        project_root: &Path,
+        loaded: &WorkspaceLoadResult,
+        active_env_slug: Option<String>,
     ) -> Result<bool, DesktopHostError> {
-        let Some(ws_slot) = self.find_mock_slot(workspace_id) else {
-            return Ok(false);
-        };
-        let mut slot_guard = ws_slot.lock().await;
-        let Some(entry) = slot_guard.as_mut() else {
-            return Ok(false);
-        };
+        let mut any_reloaded = false;
+        let project = &loaded.project;
+        let proto_sources = &loaded.proto_sources;
 
-        entry
-            .handle
-            .reload_project(project.clone(), proto_sources.clone())
-            .await
-            .map_err(DesktopHostError::from)?;
-
-        let mut idx = self
-            .inner
-            .mock_status_index
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(meta) = idx.get_mut(workspace_id) {
-            meta.project_code = project.project.code.clone();
-            meta.name = project.project.name.clone();
+        if let Some(ws_slot) = self.find_mock_slot(workspace_id) {
+            let mut slot_guard = ws_slot.lock().await;
+            if let Some(entry) = slot_guard.as_mut() {
+                entry
+                    .handle
+                    .reload_project(project.clone(), proto_sources.clone())
+                    .await
+                    .map_err(DesktopHostError::from)?;
+                let mut idx = self
+                    .inner
+                    .mock_status_index
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(meta) = idx.get_mut(workspace_id) {
+                    meta.project_code = project.project.code.clone();
+                    meta.name = project.project.name.clone();
+                }
+                any_reloaded = true;
+            }
         }
-        Ok(true)
+
+        // Hot-reload unified multi-project gateway if this project is currently mounted.
+        {
+            let mut gw_guard = self.inner.unified_gateway.lock().await;
+            if let Some(gw) = gw_guard.as_mut() {
+                if let Some(route_slug) = gw.mounted_by_id.get(workspace_id).cloned() {
+                    let snapshot = gateway_manager::build_project_runtime_snapshot(
+                        project_root.to_path_buf(),
+                        loaded,
+                        active_env_slug.clone(),
+                        Arc::new(self.inner.vault.clone()),
+                    );
+                    gw.handle
+                        .upsert_project(
+                            route_slug,
+                            project.project.base_path.clone(),
+                            snapshot,
+                        )
+                        .await
+                        .map_err(DesktopHostError::from)?;
+                    any_reloaded = true;
+                }
+            }
+        }
+
+        // Hot-reload standalone listener for this project if active.
+        {
+            let mut st_guard = self.inner.standalone_listeners.lock().await;
+            if let Some(entry) = st_guard.get_mut(workspace_id) {
+                match &entry.backend {
+                    gateway_manager::StandaloneBackend::PrefixKept(handle) => {
+                        let snapshot = gateway_manager::build_project_runtime_snapshot(
+                            project_root.to_path_buf(),
+                            loaded,
+                            active_env_slug,
+                            Arc::new(self.inner.vault.clone()),
+                        );
+                        handle
+                            .upsert_project(
+                                entry.project_code.clone(),
+                                project.project.base_path.clone(),
+                                snapshot,
+                            )
+                            .await
+                            .map_err(DesktopHostError::from)?;
+                    }
+                    gateway_manager::StandaloneBackend::PrefixStripped { backend, .. } => {
+                        backend
+                            .reload_project(project.clone(), proto_sources.clone())
+                            .await
+                            .map_err(DesktopHostError::from)?;
+                    }
+                }
+                any_reloaded = true;
+            }
+        }
+
+        Ok(any_reloaded)
     }
 
     async fn handle_external_workspace_change(&self, event: WorkspaceChangedEvent) {
@@ -6501,6 +6767,7 @@ impl DesktopHostRuntime {
             )
             .await;
 
+        let active_env_slug = persisted.active_env_slug.clone();
         {
             let mut guard = self.inner.open_workspaces.write().await;
             if let Some(open) = guard.get_mut(&event.workspace_id) {
@@ -6522,8 +6789,9 @@ impl DesktopHostRuntime {
             match self
                 .hot_reload_running_mock(
                     &event.workspace_id,
-                    &load_result.project,
-                    &load_result.proto_sources,
+                    &root_path,
+                    &load_result,
+                    active_env_slug,
                 )
                 .await
             {
@@ -8407,6 +8675,65 @@ fn parse_csv_preview(raw: &str, max_rows: usize) -> (Vec<String>, Vec<Vec<String
     (headers.unwrap_or_default(), rows, has_more_rows)
 }
 
+/// Lightweight cloud-binding and dirty state summary for `mock_project_sync_statuses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockProjectSyncStatus {
+    pub id: String,
+    pub project_code: String,
+    pub local_route_slug: String,
+    pub remote_server_url: Option<String>,
+    pub remote_project_id: Option<String>,
+    pub has_baseline: bool,
+    pub synced_entity_count: usize,
+    pub is_dirty: bool,
+    pub dirty_count: usize,
+}
+
+/// Probes and returns an available localhost TCP port starting near `preferred` (default `9000`).
+pub fn suggest_available_port_local(preferred: Option<u16>) -> Result<u16, DesktopHostError> {
+    let start = preferred.filter(|p| *p > 0).unwrap_or(DEFAULT_UNIFIED_GATEWAY_PORT);
+    for offset in 0..=200u16 {
+        let Some(candidate) = start.checked_add(offset) else {
+            break;
+        };
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, candidate)).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|err| {
+        DesktopHostError::io("无法分配可用本地端口", "Failed to probe available local port", err)
+    })?;
+    Ok(listener.local_addr().map_err(|err| {
+        DesktopHostError::io("无法读取探测到的端口", "Failed to read probed local port", err)
+    })?.port())
+}
+
+fn pick_unique_route_slug<F>(project_code: &str, record_id: &str, is_taken: F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    if !is_taken(project_code) {
+        return project_code.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(record_id.as_bytes());
+    let digest = hasher.finalize();
+    let hash4 = format!("{:02x}{:02x}", digest[0], digest[1]);
+    let base = format!("{project_code}-{hash4}");
+    if !is_taken(&base) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let cand = format!("{base}-{idx}");
+        if !is_taken(&cand) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
 /// Request payload for `auth_secret_store_and_bind`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthSecretStoreAndBindRequest {
@@ -8825,7 +9152,7 @@ service Greeter {
         // Store a secret in KeyringVault to verify debug env resolution + scrubbing.
         runtime
             .vault()
-            .set_secret("env/local-mock", "API_TOKEN", "smp_live_supersecret999")
+            .set_secret("project/five-proto/env/local-mock", "API_TOKEN", "smp_live_supersecret999")
             .expect("store secret");
 
         let saved = runtime
@@ -10149,7 +10476,7 @@ service Greeter {
         let raw_secret = "TopSecret_Unpatternable_Val_778899";
         runtime
             .vault()
-            .set_secret("env/local-mock", "MY_SECRET", raw_secret)
+            .set_secret("project/scrub-demo/env/local-mock", "MY_SECRET", raw_secret)
             .expect("set secret");
 
         // 1. Failing URL error must scrub the exact secret value.
@@ -10426,6 +10753,19 @@ service Greeter {
                 let _ = sock.shutdown().await;
             }
         });
+
+        let mut ws_for_server2 = runtime
+            .db()
+            .get_workspace(&snap.record.id)
+            .await
+            .expect("get workspace")
+            .expect("workspace exists");
+        ws_for_server2.remote_server_url = Some(format!("http://{addr2}"));
+        runtime
+            .db()
+            .upsert_workspace(&ws_for_server2)
+            .await
+            .expect("rebind remote server URL for case 2");
 
         let pushed = runtime
             .sync_push_to_server(
@@ -11534,7 +11874,7 @@ service Greeter {
             .save_workspace_requests(&snap.record.id, vec![bad_req], vec!["billing".to_string()])
             .await
             .expect_err("must reject plaintext secret");
-        assert_eq!(secret_err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(secret_err.code, "protocol.secret_plaintext_forbidden");
 
         let reloaded = runtime
             .get_workspace_snapshot(&snap.record.id)
@@ -12198,6 +12538,7 @@ service Greeter {
     ) -> PathBuf {
         let project_root = storage_root.join(rel_dir);
         let mut project = workspace_store::create_default_project(code, code, 9000);
+        project.project.code = code.to_string();
         project.project.base_path = base_path.to_string();
         project.apis.push(ApiSpec {
             protocol: ProtocolKind::Http,
@@ -12353,11 +12694,12 @@ service Greeter {
             .expect("register disabled dup project");
         assert!(dup_dir.is_dir());
 
-        let conflict = runtime
+        let toggled_dup = runtime
             .mock_project_toggle_gateway(&dup_rec.id, true)
             .await
-            .expect_err("duplicate project_code must be rejected");
-        assert_eq!(conflict.code, "desktop.project_code_conflict");
+            .expect("duplicate project_code must coexist via distinct local_route_slug");
+        assert!(toggled_dup.mounted_on_gateway);
+        assert_eq!(toggled_dup.record.local_route_slug, "proj_a_dup");
 
         let res_a_still = client
             .get(format!("http://127.0.0.1:{gw_port}/mock/proj_a/api/ping"))
@@ -12368,6 +12710,17 @@ service Greeter {
         assert_eq!(
             res_a_still.json::<Value>().await.unwrap(),
             json!({ "project": "a" })
+        );
+
+        let res_dup = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/proj_a_dup/api/ping"))
+            .send()
+            .await
+            .expect("proj_a_dup responds independently");
+        assert_eq!(res_dup.status(), 200);
+        assert_eq!(
+            res_dup.json::<Value>().await.unwrap(),
+            json!({ "project": "dup" })
         );
 
         runtime.shutdown_all().await;
@@ -13121,8 +13474,17 @@ service Greeter {
             .await
             .expect("send bad hop");
         assert_eq!(bad_hop.status(), 403);
+        assert_eq!(
+            bad_hop
+                .headers()
+                .get("x-simmock-error-code")
+                .and_then(|v| v.to_str().ok()),
+            Some("outbound.self_loop")
+        );
         let bad_json: Value = bad_hop.json().await.expect("parse bad hop error");
-        assert_eq!(bad_json["error"]["code"], "outbound.self_loop");
+        assert_eq!(bad_json["error"]["code"], 403);
+        assert!(bad_json["error"]["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert_eq!(bad_json["error"].as_object().unwrap().len(), 2);
 
         // Valid hop count is incremented on forward to backend.
         let ok_hop: Value = client
@@ -13336,13 +13698,23 @@ service Greeter {
         assert_eq!(sa_rebound, json!({ "root": "gw-new" }));
 
         // Relocate root while unified gateway IS running to an empty root (migrate = false)
-        // must propagate standalone rebind error instead of returning Ok.
+        // isolates storage roots: old root projects are NOT mounted and the new root mounts 0.
         let empty_root = dir.path().join("empty-root-missing-proj");
-        let rebind_err = runtime
+        runtime
             .storage_change_root(&empty_root, false)
             .await
-            .expect_err("storage_change_root must propagate standalone rebind failure");
-        assert_eq!(rebind_err.code, "desktop.not_found");
+            .expect("switch to isolated empty root succeeds");
+        let gw_after = runtime.gateway_status().await.expect("gateway status");
+        assert!(gw_after.mounted_projects.is_empty());
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{gw_port}/mock/proj_mv/api/ping"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
 
         runtime.shutdown_all().await;
     }
@@ -13602,11 +13974,15 @@ service Greeter {
             .await
             .expect("bind echo");
         let echo_port = listener.local_addr().unwrap().port();
+        let captured_headers: Arc<tokio::sync::Mutex<(String, String)>> =
+            Arc::new(tokio::sync::Mutex::new((String::new(), String::new())));
+        let captured_srv = Arc::clone(&captured_headers);
         let echo_task = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let captured_conn = Arc::clone(&captured_srv);
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 2048];
@@ -13634,6 +14010,7 @@ service Greeter {
                             }
                         }
                     }
+                    *captured_conn.lock().await = (auth.clone(), by_key.clone());
                     let body = json!({ "auth": auth, "by_key": by_key }).to_string();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -13745,12 +14122,12 @@ service Greeter {
         )
         .await
         .expect("personal bank op resolves bank-set/<slug>/<var.key>");
+        let (seen_auth, seen_by_key) = captured_headers.lock().await.clone();
+        assert_eq!(seen_auth, "Bearer sk-personal-bank-set-key-secret-7788");
+        assert_eq!(seen_by_key, secret_val);
         let body = &ok_res.http.as_ref().expect("http result").body;
-        assert_eq!(
-            body.get("auth").and_then(Value::as_str),
-            Some("Bearer sk-personal-bank-set-key-secret-7788")
-        );
-        assert_eq!(body.get("by_key").and_then(Value::as_str), Some(secret_val));
+        assert_eq!(body.get("auth").and_then(Value::as_str), Some("[REDACTED]"));
+        assert_eq!(body.get("by_key").and_then(Value::as_str), Some("[REDACTED]"));
 
         let err = personal_domain::run_personal_bank_operation(
             &storage_root,
@@ -14300,6 +14677,102 @@ service Greeter {
         assert!(!runtime
             .vault()
             .has_secret("project/bind-proj/env/local", "BEARER_KEY"));
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn unified_gateway_hot_reloads_on_save_and_coexists_with_duplicate_project_code() {
+        let (temp, runtime) = setup_runtime().await;
+        let storage_root = temp.path().join("storage-w22");
+        std::fs::create_dir_all(&storage_root).expect("create root");
+        runtime
+            .storage_change_root(&storage_root, false)
+            .await
+            .expect("switch root");
+        let gw_port = pick_free_local_port();
+        runtime
+            .gateway_start(Some(gw_port))
+            .await
+            .expect("start gateway");
+
+        // Create two projects with identical project_code -> distinct local_route_slugs!
+        let p1 = runtime
+            .mock_project_create("dup-code", "Dup One", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create p1");
+        let p2 = runtime
+            .mock_project_create("dup-code", "Dup Two", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create p2");
+        assert_eq!(p1.record.local_route_slug, "dup-code");
+        assert!(p2.record.local_route_slug.starts_with("dup-code-"));
+        assert_ne!(p1.record.local_route_slug, p2.record.local_route_slug);
+        assert!(p1.record.standalone_port.is_none());
+
+        // Save p1 with a new stub -> unified gateway returns it immediately WITHOUT restart!
+        let mut snap = runtime
+            .open_workspace(&storage_root.join(&p1.record.relative_path))
+            .await
+            .expect("open p1");
+        snap.project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/hello".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Hello".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"ver":"v1"}"#)],
+        });
+        let saved = runtime
+            .save_workspace_project(&p1.record.id, snap.project.clone())
+            .await
+            .expect("save p1");
+        assert!(saved.hot_reloaded, "saving mounted project must hot-reload unified gateway");
+
+        let client = reqwest::Client::new();
+        let r1 = client
+            .get(format!("http://127.0.0.1:{gw_port}/mock/dup-code/api/hello"))
+            .send()
+            .await
+            .expect("hit hot-reloaded p1");
+        assert_eq!(r1.status(), 200);
+        assert_eq!(r1.json::<Value>().await.unwrap(), json!({ "ver": "v1" }));
+
+        // Reserved `/mock/` api.path must be rejected cleanly on save.
+        let mut bad_proj = snap.project.clone();
+        bad_proj.apis[0].path = "/mock/evil".to_string();
+        let err = runtime
+            .save_workspace_project(&p1.record.id, bad_proj)
+            .await
+            .expect_err("reserved /mock/ prefix must fail");
+        assert_eq!(err.code, "desktop.reserved_mock_prefix");
+
+        // Port conflict during mock_project_create preserves the project directory!
+        let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("occupy port");
+        let busy_port = occupied.local_addr().unwrap().port();
+        let conflict = runtime
+            .mock_project_create("kept-dir", "Kept", None, None, Some(busy_port), Some(false))
+            .await
+            .expect_err("busy port returns conflict error");
+        assert_eq!(conflict.code, "desktop.port_in_use");
+        assert!(storage_root.join("projects/kept-dir/simmock.project.json").exists());
+        drop(occupied);
+
+        // Suggest port + sync statuses + delete with files cleanup.
+        let suggested = suggest_available_port_local(Some(gw_port)).expect("suggest port");
+        assert_ne!(suggested, gw_port);
+        let statuses = runtime.mock_project_sync_statuses().await.expect("sync statuses");
+        assert_eq!(statuses.len(), 3);
+        assert!(runtime.mock_project_delete(&p2.record.id, true).await.expect("delete p2"));
+        assert!(!storage_root.join(&p2.record.relative_path).exists());
 
         runtime.shutdown_all().await;
     }

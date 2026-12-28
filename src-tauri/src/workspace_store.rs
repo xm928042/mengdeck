@@ -1491,6 +1491,18 @@ pub fn save_workspace_with_options(
         let _ = sanitize_logical_directory_segments(dir)?;
     }
     for api in &project.apis {
+        let trimmed_path = api.path.trim();
+        if trimmed_path == "/mock" || trimmed_path.starts_with("/mock/") {
+            return Err(DesktopHostError::new(
+                "desktop.reserved_mock_prefix",
+                format!(
+                    "接口路径 `{trimmed_path}` 不能以系统保留前缀 `/mock/` 开头（统一网关会自动挂载 `/mock/{{slug}}`）"
+                ),
+                format!(
+                    "API path `{trimmed_path}` cannot start with reserved prefix `/mock/` (unified gateway prepends `/mock/{{slug}}`)"
+                ),
+            ));
+        }
         planned_api_dirs.push(sanitize_logical_directory_segments(&api.directory_path)?);
     }
     for asset in &project.assets_manifest {
@@ -3575,8 +3587,47 @@ pub fn validate_saved_request_secrets(
     Ok(())
 }
 
+/// Detects raw `smp_`/`smu_` token literals of length >= 14 (prefix + >=10 token chars containing
+/// at least one digit) in addition to `simmock-protocol`'s `>= 44` check so pasted or truncated
+/// tokens never hit plain-text disk without false-positiving on prose identifiers.
+fn contains_desktop_prefixed_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_tok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let prefix_ok =
+            (&bytes[i..i + 4] == b"smp_" || &bytes[i..i + 4] == b"smu_")
+                && (i == 0 || !is_tok(bytes[i - 1]));
+        if prefix_ok {
+            let mut end = i + 4;
+            while end < bytes.len() && is_tok(bytes[end]) {
+                end += 1;
+            }
+            let body = &bytes[i + 4..end];
+            if body.len() >= 10 && body.iter().any(u8::is_ascii_digit) {
+                return true;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn contains_desktop_prefixed_token_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(s) => contains_desktop_prefixed_token(s),
+        Value::Array(items) => items.iter().any(contains_desktop_prefixed_token_in_json),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            contains_desktop_prefixed_token(k) || contains_desktop_prefixed_token_in_json(v)
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -> Result<(), DesktopHostError> {
-    if contains_smp_or_smu_token_in_json(value) {
+    if contains_smp_or_smu_token_in_json(value) || contains_desktop_prefixed_token_in_json(value) {
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
             format!(
@@ -3591,7 +3642,7 @@ pub(crate) fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -
 }
 
 fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), DesktopHostError> {
-    if contains_smp_or_smu_token_in_str(text) {
+    if contains_smp_or_smu_token_in_str(text) || contains_desktop_prefixed_token(text) {
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
             format!(
@@ -5403,7 +5454,7 @@ mod tests {
         }];
         let err = save_workspace_requests(&root, &[bad_auth], &[], None, false)
             .expect_err("must reject raw Bearer token");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 2. Raw X-Api-Key literal.
         let mut bad_apikey = make_saved_request("req-bad-key", "Bad Key", ProtocolKind::Http);
@@ -5415,14 +5466,14 @@ mod tests {
         }];
         let err = save_workspace_requests(&root, &[bad_apikey], &[], None, false)
             .expect_err("must reject raw X-Api-Key");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 3. Raw smp_ token in body.
         let mut bad_smp = make_saved_request("req-bad-smp", "Bad SMP", ProtocolKind::Http);
         bad_smp.body_text = r#"{"token":"smp_live_123456"}"#.to_string();
         let err = save_workspace_requests(&root, &[bad_smp], &[], None, false)
             .expect_err("must reject raw smp_ token");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 4. PEM private key in body.
         let mut bad_pem = make_saved_request("req-bad-pem", "Bad PEM", ProtocolKind::Http);
@@ -5430,7 +5481,7 @@ mod tests {
             .to_string();
         let err = save_workspace_requests(&root, &[bad_pem], &[], None, false)
             .expect_err("must reject PEM private key");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 5. Templated placeholders (${vars.*} and {{ vars.* }}) are allowed.
         let clean = make_saved_request("req-clean", "Clean Templated", ProtocolKind::Http);

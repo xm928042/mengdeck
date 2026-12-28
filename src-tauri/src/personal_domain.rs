@@ -699,11 +699,23 @@ pub async fn run_personal_bank_operation(
             if key.is_empty() && symbol.is_empty() {
                 continue;
             }
-            let mut candidates = Vec::with_capacity(4);
+            let mut candidates = Vec::with_capacity(6);
             if !key.is_empty() {
+                candidates.push(simmock_protocol::bank_set_secret_ref(
+                    "personal",
+                    None,
+                    &set.slug,
+                    key,
+                ));
                 candidates.push(format!("bank-set/{}/{key}", set.slug));
             }
             if !symbol.is_empty() && symbol != key {
+                candidates.push(simmock_protocol::bank_set_secret_ref(
+                    "personal",
+                    None,
+                    &set.slug,
+                    symbol,
+                ));
                 candidates.push(format!("bank-set/{}/{symbol}", set.slug));
             }
             if !key.is_empty() {
@@ -778,7 +790,7 @@ pub async fn run_personal_bank_operation(
         .await;
     manager.close_all().await;
 
-    let result = res.map_err(|err| {
+    let mut result = res.map_err(|err| {
         let mut host_err = DesktopHostError::from(err);
         for secret in &secrets {
             if !secret.is_empty() {
@@ -791,6 +803,18 @@ pub async fn run_personal_bank_operation(
         }
         host_err
     })?;
+
+    // Workaround for simmock-core 6f6d2c5 bank_manager.rs:939 moving `http.body` into
+    // `result_json["body"]` without restoring it.
+    if let Some(http_res) = result.http.as_mut() {
+        if http_res.body.is_null() {
+            if let Some(moved_body) = result.result_json.get("body") {
+                if !moved_body.is_null() {
+                    http_res.body = moved_body.clone();
+                }
+            }
+        }
+    }
 
     persist_runtime_captured_mutations(
         db,

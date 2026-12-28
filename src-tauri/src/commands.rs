@@ -2015,6 +2015,34 @@ pub async fn mock_project_import_legacy(
     runtime.mock_project_import_legacy(Path::new(trimmed)).await
 }
 
+/// Deletes a Mock project record (unmounting gateway/standalone listeners) and optionally removes
+/// its project directory under `<storage_root>/projects/`.
+#[tauri::command]
+pub async fn mock_project_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    project_record_id: String,
+    delete_files: bool,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&project_record_id, "项目记录 ID", "project_record_id")?;
+    runtime.mock_project_delete(trimmed, delete_files).await
+}
+
+/// Probes and returns an available localhost TCP port starting near `preferred`.
+#[tauri::command]
+pub async fn suggest_available_port(
+    preferred: Option<u16>,
+) -> Result<u16, DesktopHostError> {
+    crate::host_runtime::suggest_available_port_local(preferred)
+}
+
+/// Returns lightweight cloud-binding and dirty status summaries for active-root Mock projects.
+#[tauri::command]
+pub async fn mock_project_sync_statuses(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<crate::host_runtime::MockProjectSyncStatus>, DesktopHostError> {
+    runtime.mock_project_sync_statuses().await
+}
+
 /// Lists Personal Domain environments from `<storage_root>/environments/`.
 #[tauri::command]
 pub async fn personal_env_list(

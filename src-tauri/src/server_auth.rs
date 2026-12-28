@@ -1270,7 +1270,8 @@ impl ServerAuthManager {
 
         let conflicts: Vec<String> = actions
             .iter()
-            .filter_map(|(k, act)| (*act == PersonalMergeAction::NeedsResolution).then(|| k.clone()))
+            .filter(|(_, act)| **act == PersonalMergeAction::NeedsResolution)
+            .map(|(k, _)| k.clone())
             .collect();
         if !conflicts.is_empty() {
             return Ok(PersonalSyncApplyPullResponse {

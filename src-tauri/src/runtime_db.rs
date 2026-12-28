@@ -820,7 +820,8 @@ impl RuntimeDb {
             let updated_at: String = row.try_get("updated_at").map_err(column_error)?;
 
             let root_path = compute_workspace_root_path(&active_root, &relative_path);
-            let matched_ws: Option<(String, Option<String>, Option<String>, String, Option<String>)> =
+            type MatchedWsRow = (String, Option<String>, Option<String>, String, Option<String>);
+            let matched_ws: Option<MatchedWsRow> =
                 sqlx::query_as(
                     "SELECT id, remote_server_url, remote_project_id, last_sync_hashes_json, local_route_slug
                      FROM workspaces

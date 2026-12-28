@@ -8,6 +8,7 @@ pub mod host_runtime;
 pub mod keyring;
 pub mod load_worker;
 pub mod menu;
+pub mod personal_commands;
 pub mod personal_domain;
 pub mod process_util;
 pub mod runtime_db;
@@ -748,6 +749,9 @@ pub fn run() {
             commands::mock_project_toggle_gateway,
             commands::mock_project_set_standalone,
             commands::mock_project_import_legacy,
+            commands::mock_project_delete,
+            commands::suggest_available_port,
+            commands::mock_project_sync_statuses,
             commands::personal_env_list,
             commands::personal_env_save,
             commands::personal_env_delete,
@@ -755,6 +759,10 @@ pub fn run() {
             commands::personal_bank_set_save,
             commands::personal_bank_set_delete,
             commands::personal_bank_op_run,
+            personal_commands::personal_bank_datasource_list,
+            personal_commands::personal_bank_datasource_save,
+            personal_commands::personal_bank_datasource_delete,
+            personal_commands::personal_bank_datasource_test,
             commands::personal_request_list,
             commands::personal_request_save,
             commands::personal_request_delete,

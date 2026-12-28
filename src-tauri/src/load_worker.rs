@@ -3451,7 +3451,7 @@ mod tests {
         // Store the secret strictly in KeyringVault (never on disk project JSON).
         runtime
             .vault()
-            .set_secret("env/local-mock", "LOAD_SECRET", secret_val)
+            .set_secret("project/load-demo/env/local-mock", "LOAD_SECRET", secret_val)
             .expect("store vault secret");
 
         let (tx, mut rx) = mpsc::channel::<LoadStreamEvent>(128);
@@ -3728,10 +3728,10 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
         vault
-            .set_secret("env/local-mock", "API_TOKEN", "env-secret-val-1")
+            .set_secret("project/load-demo/env/local-mock", "API_TOKEN", "env-secret-val-1")
             .expect("set env secret");
         vault
-            .set_secret("env/other-env", "OTHER_TOKEN", "other-env-secret")
+            .set_secret("project/load-demo/env/other-env", "OTHER_TOKEN", "other-env-secret")
             .expect("set other env secret");
         vault
             .set_secret("load-demo", "used-db", "used-db-password")
@@ -4211,10 +4211,10 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
         vault
-            .set_secret("env/local-mock", "SHORT_TOK", "tok")
+            .set_secret("project/load-demo/env/local-mock", "SHORT_TOK", "tok")
             .expect("set short secret");
         vault
-            .set_secret("env/local-mock", "LONG_TOK", "tok_prod_secret")
+            .set_secret("project/load-demo/env/local-mock", "LONG_TOK", "tok_prod_secret")
             .expect("set long secret");
 
         let mut project = make_load_test_project(
