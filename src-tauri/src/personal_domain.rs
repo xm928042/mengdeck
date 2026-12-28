@@ -98,21 +98,55 @@ pub fn runtime_var_overrides_project_key(project_id: &str) -> String {
     )
 }
 
-/// Reads non-secret local runtime variable overrides from SQLite `app_settings`.
+/// Special `set_slug` sentinel storing environment runtime variable overrides inside `runtime_var_overrides`.
+pub const ENV_OVERRIDE_SET_SLUG: &str = "__env__";
+
+fn normalize_domain_key(setting_or_domain: &str) -> String {
+    let trimmed = setting_or_domain.trim();
+    if let Some(rest) = trimmed.strip_prefix("runtime_var_overrides:") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Reads non-secret local runtime variable overrides from SQLite `runtime_var_overrides`.
 pub async fn load_runtime_var_overrides(
     db: &RuntimeDb,
     setting_key: &str,
 ) -> Result<RuntimeVarOverrides, DesktopHostError> {
-    let Some(rec) = db.get_app_setting(setting_key).await? else {
-        return Ok(BTreeMap::new());
-    };
-    let parsed: RuntimeVarOverrides = serde_json::from_str(&rec.value_json).map_err(|err| {
-        DesktopHostError::internal(
-            format!("解析本地运行时变量覆盖 `{setting_key}` 失败：{err}"),
-            format!("Failed to decode local runtime var overrides `{setting_key}`: {err}"),
-        )
-    })?;
-    Ok(parsed)
+    let domain_key = normalize_domain_key(setting_key);
+    db.get_runtime_var_overrides(&domain_key, "").await
+}
+
+/// Reads non-secret local runtime environment overrides for `(domain_key, env_slug)`.
+pub async fn load_runtime_env_overrides(
+    db: &RuntimeDb,
+    domain_key: &str,
+    env_slug: &str,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let grouped = db
+        .get_runtime_var_overrides(&normalize_domain_key(domain_key), env_slug.trim())
+        .await?;
+    Ok(grouped.get(ENV_OVERRIDE_SET_SLUG).cloned().unwrap_or_default())
+}
+
+/// Persists a single non-secret local runtime environment override (without modifying `.env.json`).
+pub async fn set_runtime_env_override(
+    db: &RuntimeDb,
+    domain_key: &str,
+    env_slug: &str,
+    var_key: &str,
+    value: &str,
+) -> Result<(), DesktopHostError> {
+    db.set_runtime_var_override(
+        &normalize_domain_key(domain_key),
+        env_slug.trim(),
+        ENV_OVERRIDE_SET_SLUG,
+        var_key.trim(),
+        value,
+    )
+    .await
 }
 
 /// Applies non-secret local runtime overrides onto mutable `sets` in memory, skipping any
@@ -150,8 +184,8 @@ pub fn apply_runtime_var_overrides_to_sets(
     }
 }
 
-/// Persists non-secret captured mutations into SQLite `app_settings` without modifying disk
-/// `.set.json` files (so canonical cloud sync hashes remain strictly unchanged).
+/// Persists non-secret captured mutations into SQLite `runtime_var_overrides` without modifying
+/// disk `.set.json` files (so canonical cloud sync hashes remain strictly unchanged).
 ///
 /// Any variable marked `is_secret == true` or containing `smp_`/`smu_` tokens or PEM private key
 /// headers is silently skipped to uphold the zero-plaintext-secret invariant.
@@ -165,7 +199,8 @@ pub async fn persist_runtime_captured_mutations(
         return Ok(false);
     }
 
-    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
+    let domain_key = normalize_domain_key(setting_key);
+    let existing = db.get_runtime_var_overrides(&domain_key, "").await?;
     let mut changed = false;
 
     for mutation in mutations {
@@ -183,23 +218,22 @@ pub async fn persist_runtime_captured_mutations(
         if contains_forbidden_plaintext_secret(&val_str) {
             continue;
         }
-        let entry = overrides
-            .entry(mutation.target_set_slug.clone())
-            .or_default();
-        if entry.get(&mutation.key).map(String::as_str) != Some(val_str.as_str()) {
-            entry.insert(mutation.key.clone(), val_str);
+        let already_same = existing
+            .get(&mutation.target_set_slug)
+            .and_then(|m| m.get(&mutation.key))
+            .map(String::as_str)
+            == Some(val_str.as_str());
+        if !already_same {
+            db.set_runtime_var_override(
+                &domain_key,
+                "",
+                &mutation.target_set_slug,
+                &mutation.key,
+                &val_str,
+            )
+            .await?;
             changed = true;
         }
-    }
-
-    if changed {
-        let encoded = serde_json::to_string(&overrides).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化运行时变量覆盖失败：{err}"),
-                format!("Failed to encode runtime var overrides: {err}"),
-            )
-        })?;
-        db.set_app_setting(setting_key, &encoded).await?;
     }
 
     Ok(changed)
@@ -212,34 +246,25 @@ pub async fn prune_runtime_overrides_for_saved_set(
     setting_key: &str,
     saved_set: &BankVariableSetSpec,
 ) -> Result<(), DesktopHostError> {
-    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
-    let Some(set_map) = overrides.get_mut(&saved_set.slug) else {
+    let domain_key = normalize_domain_key(setting_key);
+    let overrides = db.get_runtime_var_overrides(&domain_key, "").await?;
+    let Some(set_map) = overrides.get(&saved_set.slug) else {
         return Ok(());
     };
-    let before = set_map.len();
-    set_map.retain(|k, _| {
-        match saved_set
+    for key in set_map.keys() {
+        let keep = match saved_set
             .variables
             .iter()
-            .find(|v| v.name == *k || v.key == *k)
+            .find(|v| v.name == *key || v.key == *key)
         {
             Some(var) if var.is_secret => false,
             Some(var) => var.source == "extracted",
             None => false,
+        };
+        if !keep {
+            db.delete_runtime_var_override(&domain_key, "", &saved_set.slug, key)
+                .await?;
         }
-    });
-    let changed = set_map.len() != before;
-    if set_map.is_empty() {
-        overrides.remove(&saved_set.slug);
-    }
-    if changed {
-        let encoded = serde_json::to_string(&overrides).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化运行时变量覆盖失败：{err}"),
-                format!("Failed to encode runtime var overrides: {err}"),
-            )
-        })?;
-        db.set_app_setting(setting_key, &encoded).await?;
     }
     Ok(())
 }
@@ -251,17 +276,9 @@ pub async fn remove_runtime_overrides_for_set(
     setting_key: &str,
     slug: &str,
 ) -> Result<(), DesktopHostError> {
-    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
-    if overrides.remove(slug.trim()).is_some() {
-        let encoded = serde_json::to_string(&overrides).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化运行时变量覆盖失败：{err}"),
-                format!("Failed to encode runtime var overrides: {err}"),
-            )
-        })?;
-        db.set_app_setting(setting_key, &encoded).await?;
-    }
-    Ok(())
+    let domain_key = normalize_domain_key(setting_key);
+    db.delete_runtime_var_overrides_for_set(&domain_key, slug.trim())
+        .await
 }
 
 fn json_value_to_bank_string(val: &Value) -> String {

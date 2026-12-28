@@ -456,7 +456,7 @@ impl RuntimeDb {
     }
 
     async fn init_tables(&self) -> Result<(), DesktopHostError> {
-        const DDL_STATEMENTS: [&str; 14] = [
+        const DDL_STATEMENTS: [&str; 15] = [
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id TEXT PRIMARY KEY NOT NULL,
                 root_path TEXT NOT NULL UNIQUE,
@@ -586,6 +586,15 @@ impl RuntimeDb {
                 PRIMARY KEY (storage_root, profile_id),
                 FOREIGN KEY (profile_id) REFERENCES server_profiles(id) ON DELETE CASCADE
             )",
+            "CREATE TABLE IF NOT EXISTS runtime_var_overrides (
+                domain_key TEXT NOT NULL,
+                env_scope TEXT NOT NULL,
+                set_slug TEXT NOT NULL,
+                var_key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (domain_key, env_scope, set_slug, var_key)
+            )",
         ];
 
         for ddl in DDL_STATEMENTS {
@@ -634,6 +643,7 @@ impl RuntimeDb {
 
         self.migrate_legacy_mock_projects_table().await?;
         self.migrate_legacy_personal_sync_state_table().await?;
+        self.migrate_legacy_runtime_var_overrides().await?;
 
         sqlx::query(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_root_local_route
@@ -1121,6 +1131,231 @@ impl RuntimeDb {
                     )
                 })?;
         }
+        Ok(())
+    }
+
+    async fn migrate_legacy_runtime_var_overrides(&self) -> Result<(), DesktopHostError> {
+        let rows = sqlx::query(
+            "SELECT key, value_json, updated_at FROM app_settings WHERE key LIKE 'runtime_var_overrides:%'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "读取旧运行时变量覆盖失败",
+                "Failed to read legacy runtime_var_overrides settings",
+                err,
+            )
+        })?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self
+            .begin_write_tx(
+                "开启运行时变量覆盖迁移事务失败",
+                "Failed to begin runtime_var_overrides migration transaction",
+            )
+            .await?;
+
+        for row in rows {
+            let key: String = row.try_get("key").map_err(column_error)?;
+            let value_json: String = row.try_get("value_json").map_err(column_error)?;
+            let updated_at: String = row.try_get("updated_at").map_err(column_error)?;
+            let Some(domain_key) = key.strip_prefix("runtime_var_overrides:") else {
+                continue;
+            };
+            if let Ok(parsed) =
+                serde_json::from_str::<BTreeMap<String, BTreeMap<String, String>>>(&value_json)
+            {
+                for (set_slug, vars) in parsed {
+                    for (var_key, val_str) in vars {
+                        if contains_forbidden_runtime_override_secret(&val_str) {
+                            continue;
+                        }
+                        let encoded = serde_json::to_string(&val_str)
+                            .unwrap_or_else(|_| "\"\"".to_string());
+                        sqlx::query(
+                            "INSERT OR IGNORE INTO runtime_var_overrides (
+                                 domain_key, env_scope, set_slug, var_key, value_json, updated_at
+                             ) VALUES (?, '', ?, ?, ?, ?)",
+                        )
+                        .bind(domain_key)
+                        .bind(&set_slug)
+                        .bind(&var_key)
+                        .bind(&encoded)
+                        .bind(&updated_at)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| {
+                            db_error(
+                                "迁移运行时变量覆盖行失败",
+                                "Failed to insert migrated runtime_var_overrides row",
+                                err,
+                            )
+                        })?;
+                    }
+                }
+            }
+            sqlx::query("DELETE FROM app_settings WHERE key = ?")
+                .bind(&key)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "清理旧 app_settings 运行时变量键失败",
+                        "Failed to delete legacy runtime_var_overrides setting",
+                        err,
+                    )
+                })?;
+        }
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交运行时变量覆盖迁移事务失败",
+                "Failed to commit runtime_var_overrides migration transaction",
+                err,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Reads non-secret runtime variable overrides grouped as `set_slug -> { var_key -> string }`.
+    pub async fn get_runtime_var_overrides(
+        &self,
+        domain_key: &str,
+        env_scope: &str,
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>, DesktopHostError> {
+        let rows = sqlx::query(
+            "SELECT set_slug, var_key, value_json
+             FROM runtime_var_overrides
+             WHERE domain_key = ? AND env_scope = ?",
+        )
+        .bind(domain_key.trim())
+        .bind(env_scope.trim())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "读取运行时变量覆盖失败",
+                "Failed to read runtime_var_overrides",
+                err,
+            )
+        })?;
+
+        let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for row in rows {
+            let set_slug: String = row.try_get("set_slug").map_err(column_error)?;
+            let var_key: String = row.try_get("var_key").map_err(column_error)?;
+            let value_json: String = row.try_get("value_json").map_err(column_error)?;
+            let val_str = match serde_json::from_str::<Value>(&value_json) {
+                Ok(Value::String(s)) => s,
+                Ok(Value::Null) => String::new(),
+                Ok(other) => other.to_string(),
+                Err(_) => value_json,
+            };
+            out.entry(set_slug).or_default().insert(var_key, val_str);
+        }
+        Ok(out)
+    }
+
+    /// Upserts a single non-secret runtime variable override, rejecting high-confidence secrets.
+    pub async fn set_runtime_var_override(
+        &self,
+        domain_key: &str,
+        env_scope: &str,
+        set_slug: &str,
+        var_key: &str,
+        value: &str,
+    ) -> Result<(), DesktopHostError> {
+        if contains_forbidden_runtime_override_secret(value) {
+            return Err(DesktopHostError::new(
+                "protocol.secret_plaintext_forbidden",
+                "检测到高置信密钥（PEM 私钥、`smp_`、`smu_` 或明文 Bearer 令牌），禁止写入 runtime_var_overrides",
+                "High-confidence secret (PEM key, smp_/smu_ token, or Bearer literal) forbidden in runtime_var_overrides",
+            ));
+        }
+        let encoded = serde_json::to_string(value).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化运行时变量覆盖值失败：{err}"),
+                format!("Failed to encode runtime_var_overrides value: {err}"),
+            )
+        })?;
+        let now = now_utc_rfc3339();
+        sqlx::query(
+            "INSERT INTO runtime_var_overrides (
+                 domain_key, env_scope, set_slug, var_key, value_json, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(domain_key, env_scope, set_slug, var_key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(domain_key.trim())
+        .bind(env_scope.trim())
+        .bind(set_slug.trim())
+        .bind(var_key.trim())
+        .bind(&encoded)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "写入运行时变量覆盖失败",
+                "Failed to upsert runtime_var_overrides entry",
+                err,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Deletes a single runtime variable override entry.
+    pub async fn delete_runtime_var_override(
+        &self,
+        domain_key: &str,
+        env_scope: &str,
+        set_slug: &str,
+        var_key: &str,
+    ) -> Result<(), DesktopHostError> {
+        sqlx::query(
+            "DELETE FROM runtime_var_overrides
+             WHERE domain_key = ? AND env_scope = ? AND set_slug = ? AND var_key = ?",
+        )
+        .bind(domain_key.trim())
+        .bind(env_scope.trim())
+        .bind(set_slug.trim())
+        .bind(var_key.trim())
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "删除运行时变量覆盖项失败",
+                "Failed to delete runtime_var_overrides entry",
+                err,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Deletes all runtime variable overrides belonging to a bank variable set.
+    pub async fn delete_runtime_var_overrides_for_set(
+        &self,
+        domain_key: &str,
+        set_slug: &str,
+    ) -> Result<(), DesktopHostError> {
+        sqlx::query(
+            "DELETE FROM runtime_var_overrides WHERE domain_key = ? AND set_slug = ?",
+        )
+        .bind(domain_key.trim())
+        .bind(set_slug.trim())
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "清理变量集合运行时覆盖失败",
+                "Failed to delete runtime_var_overrides for set",
+                err,
+            )
+        })?;
         Ok(())
     }
 
@@ -3137,6 +3372,14 @@ fn contains_prefixed_token(input: &str, prefix: &str) -> bool {
         i += ch.len_utf8();
     }
     false
+}
+
+pub(crate) fn contains_forbidden_runtime_override_secret(raw: &str) -> bool {
+    simmock_protocol::contains_pem_private_key_in_str(raw)
+        || simmock_protocol::contains_smp_or_smu_token_in_str(raw)
+        || simmock_protocol::has_non_templated_bearer_literal(raw)
+        || contains_prefixed_token(raw, "smp_")
+        || contains_prefixed_token(raw, "smu_")
 }
 
 pub(crate) fn contains_smp_token(input: &str) -> bool {

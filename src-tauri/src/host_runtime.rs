@@ -288,6 +288,19 @@ pub struct DebugHttpRequest {
     /// Optional declarative response variable extraction rules applied to active local env or keyring.
     #[serde(default)]
     pub extract_rules: Vec<RequestExtractRuleSpec>,
+    /// Optional pre-request step pipeline executed via `ScenarioExecutor` before sending HTTP.
+    #[serde(default)]
+    pub pre_steps: Vec<simmock_protocol::ScenarioStepSpec>,
+    /// Optional post-request step pipeline executed via `ScenarioExecutor` after extract rules.
+    #[serde(default)]
+    pub post_steps: Vec<simmock_protocol::ScenarioStepSpec>,
+    /// Explicit execution domain (`"personal"` or `"project"`). Defaults to `"project"` when
+    /// `workspace_id` is present, otherwise `"personal"`.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Optional default bank variable set slug for `SetVar` / extract mutations.
+    #[serde(default)]
+    pub target_set_slug_default: Option<String>,
     /// Whether to persist a secret-scrubbed entry in SQLite `debug_history` (defaults to `true`).
     #[serde(default = "default_true")]
     pub record_history: bool,
@@ -321,6 +334,10 @@ impl Default for DebugHttpRequest {
             auto_decompress: true,
             assertions: Vec::new(),
             extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            domain: None,
+            target_set_slug_default: None,
             record_history: true,
             extra_vars: BTreeMap::new(),
         }
@@ -352,13 +369,16 @@ pub struct ExtractedVarOutcome {
     pub message_en: String,
 }
 
-/// Item passed to `apply_extracted_vars` to persist extracted values into local env or OS keyring.
+/// Item passed to `apply_extracted_vars` to persist extracted values into runtime overrides,
+/// local env file (when `persist_to_env_file == true`), or OS keyring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedVarApplyItem {
     pub variable_name: String,
     pub value: String,
     #[serde(default)]
     pub save_as_secret: bool,
+    #[serde(default)]
+    pub persist_to_env_file: bool,
 }
 
 /// Structured HTTP debug response with phase timings and assertion evaluation results.
@@ -406,6 +426,21 @@ pub struct DebugHttpResult {
     /// Outcomes for any configured single-request extract rules.
     #[serde(default)]
     pub extracted_vars: Vec<ExtractedVarOutcome>,
+    /// True when `pre_steps` failed and blocked sending the main HTTP request.
+    #[serde(default)]
+    pub pre_steps_failed: bool,
+    /// Execution trace of `pre_steps`.
+    #[serde(default)]
+    pub pre_step_outcomes: Vec<simmock_runner::StepExecutionOutcome>,
+    /// Execution trace of `post_steps`.
+    #[serde(default)]
+    pub post_step_outcomes: Vec<simmock_runner::StepExecutionOutcome>,
+    /// Non-secret (or redacted) runtime variable mutations persisted into `runtime_var_overrides`.
+    #[serde(default)]
+    pub persisted_mutations: Vec<simmock_runner::CapturedVarMutation>,
+    /// Structured error when `pre_steps_failed == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DesktopHostError>,
 }
 
 /// Outbound GraphQL debug request executed in-process via [`GraphQlClient`].
@@ -1986,45 +2021,100 @@ impl DesktopHostRuntime {
         Ok(len)
     }
 
-    /// Applies extracted variables to the active `local` workspace environment or OS keyring.
-    ///
-    /// Non-secret writes targeting a `server`-scoped environment are blocked with clear bilingual
-    /// feedback so local debugging never silently mutates shared server environments.
+    /// Applies extracted variables: sensitive names (or `save_as_secret == true`) are forced into
+    /// OS keyring under canonical `env_secret_ref`; non-secret values default to SQLite
+    /// `runtime_var_overrides` (never dirtying `.env.json`) unless `persist_to_env_file == true`.
     pub async fn apply_extracted_vars(
         &self,
         workspace_id: Option<&str>,
         env_slug: Option<&str>,
         items: Vec<ExtractedVarApplyItem>,
     ) -> Result<Vec<ExtractedVarOutcome>, DesktopHostError> {
+        self.apply_extracted_vars_for_domain(None, workspace_id, env_slug, items)
+            .await
+    }
+
+    pub async fn apply_extracted_vars_for_domain(
+        &self,
+        domain: Option<&str>,
+        workspace_id: Option<&str>,
+        env_slug: Option<&str>,
+        items: Vec<ExtractedVarApplyItem>,
+    ) -> Result<Vec<ExtractedVarOutcome>, DesktopHostError> {
+        let is_personal = domain
+            .map(|d| d.trim().eq_ignore_ascii_case("personal"))
+            .unwrap_or_else(|| {
+                workspace_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            });
+        let domain_str = if is_personal { "personal" } else { "project" };
+        let project_code_opt: Option<String> = if is_personal {
+            None
+        } else if let Some(ws_id) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.get_workspace_snapshot(ws_id)
+                .await
+                .ok()
+                .map(|s| s.project.project.code)
+        } else {
+            None
+        };
+        let domain_key = if is_personal {
+            "personal".to_string()
+        } else {
+            format!(
+                "project:{}",
+                workspace_id.map(str::trim).unwrap_or_default()
+            )
+        };
+
         let mut outcomes = Vec::with_capacity(items.len());
         let mut env_updates: Vec<(String, String)> = Vec::new();
+        let mut secret_env_markers: Vec<String> = Vec::new();
 
         for item in items {
             let var_name = item.variable_name.trim().to_string();
             if var_name.is_empty() {
                 continue;
             }
-            if item.save_as_secret {
-                let scope = env_slug
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!("env/{s}"))
-                    .unwrap_or_else(|| "debug-extract".to_string());
-                let res = self.inner.vault.set_secret(&scope, &var_name, &item.value);
+            let force_secret =
+                item.save_as_secret || simmock_protocol::is_secret_variable_name(&var_name);
+            let target_slug = env_slug
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+
+            if force_secret {
+                let canonical_ref = if is_personal || project_code_opt.is_some() {
+                    simmock_protocol::env_secret_ref(
+                        domain_str,
+                        project_code_opt.as_deref(),
+                        target_slug,
+                        &var_name,
+                    )
+                } else {
+                    format!("debug-extract/{var_name}")
+                };
+                let (scope, key) = crate::keyring::canonical_ref_to_slot(&canonical_ref)
+                    .unwrap_or_else(|_| ("debug-extract".to_string(), var_name.clone()));
+                let res = self.inner.vault.set_secret(&scope, &key, &item.value);
                 match res {
-                    Ok(_) => outcomes.push(ExtractedVarOutcome {
-                        variable_name: var_name.clone(),
-                        source: "manual".to_string(),
-                        value_preview: "[REDACTED]".to_string(),
-                        save_as_secret: true,
-                        applied: true,
-                        message_zh: format!("已存入 OS 钥匙串 `{scope}/{var_name}`"),
-                        message_en: format!(
-                            "Stored in OS keyring as `{}/{}`",
-                            sanitize_ascii(&scope),
-                            sanitize_ascii(&var_name)
-                        ),
-                    }),
+                    Ok(_) => {
+                        secret_env_markers.push(var_name.clone());
+                        outcomes.push(ExtractedVarOutcome {
+                            variable_name: var_name.clone(),
+                            source: "manual".to_string(),
+                            value_preview: "[REDACTED]".to_string(),
+                            save_as_secret: true,
+                            applied: true,
+                            message_zh: format!("已存入 OS 钥匙串 `{canonical_ref}`"),
+                            message_en: format!(
+                                "Stored in OS keyring as `{}`",
+                                sanitize_ascii(&canonical_ref)
+                            ),
+                        });
+                    }
                     Err(err) => outcomes.push(ExtractedVarOutcome {
                         variable_name: var_name,
                         source: "manual".to_string(),
@@ -2035,8 +2125,88 @@ impl DesktopHostRuntime {
                         message_en: err.message_en,
                     }),
                 }
+            } else if !item.persist_to_env_file {
+                match personal_domain::set_runtime_env_override(
+                    &self.inner.db,
+                    &domain_key,
+                    env_slug.unwrap_or("").trim(),
+                    &var_name,
+                    &item.value,
+                )
+                .await
+                {
+                    Ok(()) => outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name.clone(),
+                        source: "runtime".to_string(),
+                        value_preview: truncate_utf8_preview(&scrub_sensitive_text(&item.value), 80),
+                        save_as_secret: false,
+                        applied: true,
+                        message_zh: format!(
+                            "已写入本地运行时覆盖 `{domain_key}` 变量 `{var_name}`（未修改环境文件）"
+                        ),
+                        message_en: format!(
+                            "Saved `{}` in runtime overrides `{}` without dirtying env file",
+                            sanitize_ascii(&var_name),
+                            sanitize_ascii(&domain_key)
+                        ),
+                    }),
+                    Err(err) => outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name,
+                        source: "runtime".to_string(),
+                        value_preview: "[REDACTED]".to_string(),
+                        save_as_secret: false,
+                        applied: false,
+                        message_zh: err.message_zh,
+                        message_en: err.message_en,
+                    }),
+                }
             } else {
                 env_updates.push((var_name, item.value));
+            }
+        }
+
+        // Ensure forced-secret variables carry `is_secret: true, default_value: None` in local env files.
+        if !secret_env_markers.is_empty() && !is_personal {
+            if let Some(ws_id) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(mut snap) = self.get_workspace_snapshot(ws_id).await {
+                    let target_slug = env_slug
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| snap.record.active_env_slug.clone());
+                    if let Some(slug) = target_slug {
+                        if let Some(env) = snap
+                            .project
+                            .environments
+                            .iter_mut()
+                            .find(|e| e.slug == slug && e.scope != EnvironmentScope::Server)
+                        {
+                            let mut changed = false;
+                            for key in &secret_env_markers {
+                                if let Some(existing) =
+                                    env.variables.iter_mut().find(|v| v.key == *key)
+                                {
+                                    if !existing.is_secret || existing.default_value.is_some() {
+                                        existing.is_secret = true;
+                                        existing.default_value = None;
+                                        changed = true;
+                                    }
+                                } else {
+                                    env.variables.push(simmock_protocol::EnvVariableSpec {
+                                        key: key.clone(),
+                                        default_value: None,
+                                        is_secret: true,
+                                        description: "Stored in OS keyring".to_string(),
+                                    });
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let _ = self.save_workspace_project(ws_id, snap.project).await;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2177,8 +2347,21 @@ impl DesktopHostRuntime {
             .workspace_id
             .as_deref()
             .and_then(|id| self.running_mock_port(id));
-        let resolved_ctx = self
-            .resolve_debug_vars(
+        let explicit_domain = req.domain.clone();
+        let is_personal = explicit_domain
+            .as_deref()
+            .map(|d| d.trim().eq_ignore_ascii_case("personal"))
+            .unwrap_or_else(|| {
+                req.workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            });
+        let domain_str = if is_personal { "personal" } else { "project" };
+        let mut resolved_ctx = self
+            .resolve_debug_vars_for_domain(
+                Some(domain_str),
                 req.workspace_id.as_deref(),
                 req.env_slug.as_deref(),
                 &req.extra_vars,
@@ -2190,8 +2373,143 @@ impl DesktopHostRuntime {
         let req_method_upper = req.method.to_ascii_uppercase();
         let req_record_history = req.record_history;
         let req_url_raw_for_history = req.url.clone();
+        let pre_steps = req.pre_steps.clone();
+        let post_steps = req.post_steps.clone();
+        let default_target_set = req
+            .target_set_slug_default
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let result = async {
+            let mut pre_step_outcomes: Vec<simmock_runner::StepExecutionOutcome> = Vec::new();
+            let mut post_step_outcomes: Vec<simmock_runner::StepExecutionOutcome> = Vec::new();
+            let mut persisted_mutations: Vec<simmock_runner::CapturedVarMutation> = Vec::new();
+            let mut step_executor: Option<(
+                ScenarioExecutor,
+                String,
+                Vec<simmock_protocol::BankVariableSetSpec>,
+            )> = None;
+            let mut step_vars: BTreeMap<String, Value> = resolved_ctx.vars.clone();
+
+            if !pre_steps.is_empty() || !post_steps.is_empty() {
+                let (mut synth_proj, domain_key, sqlite_root, proto_sources) = self
+                    .build_step_execution_envelope(is_personal, req_ws_id.as_deref())
+                    .await?;
+                if let Some(ref set_slug) = default_target_set {
+                    if !synth_proj.bank.sets.iter().any(|s| s.slug == *set_slug) {
+                        synth_proj
+                            .bank
+                            .sets
+                            .push(simmock_protocol::BankVariableSetSpec {
+                                slug: set_slug.clone(),
+                                name: set_slug.clone(),
+                                description: String::new(),
+                                is_builtin: false,
+                                variables: Vec::new(),
+                                operations: Vec::new(),
+                            });
+                    }
+                }
+                let working_sets = synth_proj.bank.sets.clone();
+                let mut cfg = ScenarioRunConfig::new(
+                    synth_proj,
+                    Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                    Arc::new(self.inner.vault.clone()),
+                )
+                .with_caller(OutboundCaller::RunnerStep)
+                .with_local_mock_port(local_port)
+                .with_proto_sources(proto_sources)
+                .with_sqlite_root(sqlite_root)
+                .with_allow_persistent_writeback(true)
+                .with_set_var_default_target_global(true)
+                .with_domain(domain_str);
+                if let Some(ref slug) = req_env_slug {
+                    if !slug.trim().is_empty() {
+                        cfg = cfg.with_env_slug(slug.trim());
+                    }
+                }
+                let executor = ScenarioExecutor::build(cfg)
+                    .await
+                    .map_err(DesktopHostError::from)?;
+                step_executor = Some((executor, domain_key, working_sets));
+            }
+
+            if !pre_steps.is_empty() {
+                if let Some((ref executor, ref domain_key, ref working_sets)) = step_executor {
+                    let mut extra_ns = BTreeMap::new();
+                    extra_ns.insert("env".to_string(), Value::Object(resolved_ctx.env.clone()));
+                    let outcomes = executor
+                        .run_phase(
+                            simmock_runner::ScenarioPhase::Setup,
+                            &pre_steps,
+                            &mut step_vars,
+                            &extra_ns,
+                            true,
+                        )
+                        .await;
+                    let failed_outcome = outcomes.iter().find(|o| !o.passed).cloned();
+                    pre_step_outcomes = outcomes;
+                    if let Some(bad) = failed_outcome {
+                        executor.bank_manager().close_all().await;
+                        let host_err = bad.error.map(DesktopHostError::from).unwrap_or_else(|| {
+                            DesktopHostError::new(
+                                "debug.pre_step_failed",
+                                format!("前置步骤 `{}` 执行失败，已阻断主请求", bad.step_id),
+                                format!(
+                                    "Pre-step `{}` failed; main HTTP request blocked",
+                                    sanitize_ascii(&bad.step_id)
+                                ),
+                            )
+                        });
+                        return Ok(DebugHttpResult {
+                            status: 0,
+                            final_url: String::new(),
+                            headers: BTreeMap::new(),
+                            set_cookies: Vec::new(),
+                            raw_headers: Vec::new(),
+                            content_type: None,
+                            decompressed_from: None,
+                            redirect_count: 0,
+                            body_text: String::new(),
+                            body_base64: None,
+                            body_json: None,
+                            body_size_bytes: 0,
+                            timings: HttpTimingBreakdown::default(),
+                            assertions: Vec::new(),
+                            assertions_passed: false,
+                            resolved_request: ResolvedHttpRequestSnapshot::default(),
+                            extracted_vars: Vec::new(),
+                            pre_steps_failed: true,
+                            pre_step_outcomes,
+                            post_step_outcomes: Vec::new(),
+                            persisted_mutations: Vec::new(),
+                            error: Some(scrub_host_error_secrets(host_err, &secrets)),
+                        });
+                    }
+                    let mut pre_mutations = Vec::new();
+                    for out in &pre_step_outcomes {
+                        pre_mutations.extend(out.captured_mutations.clone());
+                    }
+                    if !pre_mutations.is_empty() {
+                        let _ = personal_domain::persist_runtime_captured_mutations(
+                            &self.inner.db,
+                            domain_key,
+                            working_sets,
+                            &pre_mutations,
+                        )
+                        .await;
+                        persisted_mutations.extend(redact_captured_mutations(
+                            &pre_mutations,
+                            working_sets,
+                            &secrets,
+                        ));
+                    }
+                    resolved_ctx.vars = step_vars.clone();
+                }
+            }
+
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
             let tpl_ctx = build_expanded_tpl_ctx_with_env(
                 &mut engine,
@@ -2406,15 +2724,68 @@ impl DesktopHostRuntime {
                         variable_name: variable_name.clone(),
                         value: value.clone(),
                         save_as_secret: *save_as_secret,
+                        persist_to_env_file: false,
                     })
                     .collect();
                 let applied_outcomes = self
-                    .apply_extracted_vars(req_ws_id.as_deref(), req_env_slug.as_deref(), apply_items)
+                    .apply_extracted_vars_for_domain(
+                        Some(domain_str),
+                        req_ws_id.as_deref(),
+                        req_env_slug.as_deref(),
+                        apply_items,
+                    )
                     .await?;
                 for ((_, source, _, _), mut outcome) in to_apply.into_iter().zip(applied_outcomes) {
                     outcome.source = source;
                     extracted_vars.push(outcome);
                 }
+            }
+
+            if !post_steps.is_empty() {
+                if let Some((ref executor, ref domain_key, ref working_sets)) = step_executor {
+                    let mut extra_ns = BTreeMap::new();
+                    extra_ns.insert("env".to_string(), Value::Object(resolved_ctx.env.clone()));
+                    extra_ns.insert(
+                        "response".to_string(),
+                        json!({
+                            "status": resp.status,
+                            "headers": resp.headers,
+                            "body": body_json.clone().unwrap_or_else(|| Value::String(body_text.clone())),
+                            "body_text": body_text,
+                        }),
+                    );
+                    let outcomes = executor
+                        .run_phase(
+                            simmock_runner::ScenarioPhase::Teardown,
+                            &post_steps,
+                            &mut step_vars,
+                            &extra_ns,
+                            false,
+                        )
+                        .await;
+                    let mut post_mutations = Vec::new();
+                    for out in &outcomes {
+                        post_mutations.extend(out.captured_mutations.clone());
+                    }
+                    if !post_mutations.is_empty() {
+                        let _ = personal_domain::persist_runtime_captured_mutations(
+                            &self.inner.db,
+                            domain_key,
+                            working_sets,
+                            &post_mutations,
+                        )
+                        .await;
+                        persisted_mutations.extend(redact_captured_mutations(
+                            &post_mutations,
+                            working_sets,
+                            &secrets,
+                        ));
+                    }
+                    post_step_outcomes = outcomes;
+                }
+            }
+            if let Some((executor, _, _)) = step_executor {
+                executor.bank_manager().close_all().await;
             }
 
             let out = DebugHttpResult {
@@ -2435,6 +2806,11 @@ impl DesktopHostRuntime {
                 assertions_passed,
                 resolved_request,
                 extracted_vars,
+                pre_steps_failed: false,
+                pre_step_outcomes,
+                post_step_outcomes,
+                persisted_mutations,
+                error: None,
             };
 
             if req_record_history {
@@ -4277,7 +4653,20 @@ impl DesktopHostRuntime {
             ));
         }
         let base_path = loaded.project.project.base_path.clone();
-        let snapshot = gateway_manager::build_project_runtime_snapshot(project_root, &loaded);
+        let active_env_slug = self
+            .inner
+            .db
+            .get_workspace(&record.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|w| w.active_env_slug);
+        let snapshot = gateway_manager::build_project_runtime_snapshot(
+            project_root,
+            &loaded,
+            active_env_slug,
+            Arc::new(self.inner.vault.clone()),
+        );
         gw.handle
             .upsert_project(record.project_code.clone(), base_path, snapshot)
             .await
@@ -5896,8 +6285,78 @@ impl DesktopHostRuntime {
         engine.with_http_client(guarded)
     }
 
+    async fn build_step_execution_envelope(
+        &self,
+        is_personal: bool,
+        workspace_id: Option<&str>,
+    ) -> Result<
+        (
+            SimMockProjectEnvelope,
+            String,
+            PathBuf,
+            BTreeMap<String, String>,
+        ),
+        DesktopHostError,
+    > {
+        if !is_personal {
+            if let Some(ws_id) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let state = self.get_or_load_open_workspace(ws_id).await?;
+                let mut proj = state.load_result.project.clone();
+                let domain_key = format!("project:{ws_id}");
+                let overrides =
+                    personal_domain::load_runtime_var_overrides(&self.inner.db, &domain_key)
+                        .await?;
+                personal_domain::apply_runtime_var_overrides_to_sets(
+                    &mut proj.bank.sets,
+                    &overrides,
+                );
+                return Ok((
+                    proj,
+                    domain_key,
+                    state.root_path,
+                    state.load_result.proto_sources,
+                ));
+            }
+        }
+        let storage_root = self.ensure_storage_root().await?;
+        let load_root = storage_root.clone();
+        let (envs, bank) = tokio::task::spawn_blocking(move || {
+            let _ = workspace_store::ensure_global_bank_set_file(&load_root, None);
+            let canonical = workspace_store::canonicalize_workspace_root(&load_root)?;
+            let mut parse_errors = Vec::new();
+            let envs = workspace_store::load_split_environments(&canonical, &mut parse_errors)?;
+            let bank = workspace_store::load_split_bank(&canonical, &mut parse_errors)?;
+            Ok::<_, DesktopHostError>((envs, bank))
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("加载个人域步骤环境失败：{err}"),
+                format!("Failed to load personal domain step envelope: {err}"),
+            )
+        })??;
+        let mut proj = workspace_store::create_default_project("personal", "Personal", 9000);
+        proj.environments = envs;
+        proj.bank = bank;
+        let overrides =
+            personal_domain::load_runtime_var_overrides(&self.inner.db, "personal").await?;
+        personal_domain::apply_runtime_var_overrides_to_sets(&mut proj.bank.sets, &overrides);
+        Ok((proj, "personal".to_string(), storage_root, BTreeMap::new()))
+    }
+
     async fn resolve_debug_vars(
         &self,
+        workspace_id: Option<&str>,
+        env_slug_override: Option<&str>,
+        extra_vars: &BTreeMap<String, Value>,
+    ) -> Result<ResolvedDebugVars, DesktopHostError> {
+        self.resolve_debug_vars_for_domain(None, workspace_id, env_slug_override, extra_vars)
+            .await
+    }
+
+    async fn resolve_debug_vars_for_domain(
+        &self,
+        domain: Option<&str>,
         workspace_id: Option<&str>,
         env_slug_override: Option<&str>,
         extra_vars: &BTreeMap<String, Value>,
@@ -5908,9 +6367,164 @@ impl DesktopHostRuntime {
         let mut secrets = Vec::new();
         let mut locale = None;
 
-        if let Some(ws_id) = workspace_id {
+        let is_personal = domain
+            .map(|d| d.trim().eq_ignore_ascii_case("personal"))
+            .unwrap_or_else(|| {
+                workspace_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            });
+
+        if is_personal {
+            if let Ok(storage_root) = self.ensure_storage_root().await {
+                let root_for_load = storage_root.clone();
+                let loaded_opt = tokio::task::spawn_blocking(move || {
+                    let canonical = workspace_store::canonicalize_workspace_root(&root_for_load).ok()?;
+                    let mut parse_errors = Vec::new();
+                    let envs =
+                        workspace_store::load_split_environments(&canonical, &mut parse_errors).ok()?;
+                    let bank = workspace_store::load_split_bank(&canonical, &mut parse_errors).ok()?;
+                    Some((envs, bank))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some((envs, bank)) = loaded_opt {
+                    let mut bank_sets = bank.sets;
+                    let overrides = personal_domain::load_runtime_var_overrides(
+                        &self.inner.db,
+                        personal_domain::SETTING_RUNTIME_VAR_OVERRIDES_PERSONAL,
+                    )
+                    .await?;
+                    personal_domain::apply_runtime_var_overrides_to_sets(&mut bank_sets, &overrides);
+
+                    for set in &bank_sets {
+                        set_slugs.insert(set.slug.clone());
+                    }
+                    for set in &bank_sets {
+                        let mut set_map = serde_json::Map::new();
+                        for bank_var in &set.variables {
+                            let key = bank_var.key.trim();
+                            let symbol = if bank_var.name.trim().is_empty() {
+                                key
+                            } else {
+                                bank_var.name.trim()
+                            };
+                            if symbol.is_empty() {
+                                continue;
+                            }
+                            if bank_var.is_secret {
+                                let canonical_ref = simmock_protocol::bank_set_secret_ref(
+                                    "personal",
+                                    None,
+                                    &set.slug,
+                                    key,
+                                );
+                                let mut candidates = vec![canonical_ref];
+                                if symbol != key {
+                                    candidates.push(simmock_protocol::bank_set_secret_ref(
+                                        "personal",
+                                        None,
+                                        &set.slug,
+                                        symbol,
+                                    ));
+                                }
+                                for candidate in candidates {
+                                    if let Some(val) = self
+                                        .inner
+                                        .vault
+                                        .get_secret(&candidate)
+                                        .await
+                                        .map_err(DesktopHostError::from)?
+                                    {
+                                        if val.is_empty() {
+                                            continue;
+                                        }
+                                        secrets.push(val.clone());
+                                        let jv = Value::String(val);
+                                        set_map.insert(symbol.to_string(), jv.clone());
+                                        if set.slug == "global" && !set_slugs.contains(symbol) {
+                                            vars.insert(symbol.to_string(), jv);
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else if let Some(val) = &bank_var.value {
+                                let jv = Value::String(val.clone());
+                                set_map.insert(symbol.to_string(), jv.clone());
+                                if set.slug == "global" && !set_slugs.contains(symbol) {
+                                    vars.insert(symbol.to_string(), jv);
+                                }
+                            }
+                        }
+                        vars.insert(set.slug.clone(), Value::Object(set_map));
+                    }
+
+                    let selected_env = env_slug_override
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|slug| envs.iter().find(|e| e.slug == slug))
+                        .or_else(|| envs.iter().find(|e| e.is_default))
+                        .or_else(|| envs.first());
+                    let active_slug = selected_env
+                        .map(|e| e.slug.as_str())
+                        .or_else(|| env_slug_override.map(str::trim).filter(|s| !s.is_empty()))
+                        .unwrap_or("");
+                    if let Some(env) = selected_env {
+                        for env_var in &env.variables {
+                            if env_var.is_secret {
+                                let canonical_ref = simmock_protocol::env_secret_ref(
+                                    "personal",
+                                    None,
+                                    &env.slug,
+                                    &env_var.key,
+                                );
+                                if let Some(val) = self
+                                    .inner
+                                    .vault
+                                    .get_secret(&canonical_ref)
+                                    .await
+                                    .map_err(DesktopHostError::from)?
+                                {
+                                    if !val.is_empty() {
+                                        secrets.push(val.clone());
+                                    }
+                                    let jv = Value::String(val);
+                                    env_map.insert(env_var.key.clone(), jv.clone());
+                                    if !set_slugs.contains(&env_var.key) {
+                                        vars.insert(env_var.key.clone(), jv);
+                                    }
+                                }
+                            } else if let Some(val) = &env_var.default_value {
+                                let jv = Value::String(val.clone());
+                                env_map.insert(env_var.key.clone(), jv.clone());
+                                if !set_slugs.contains(&env_var.key) {
+                                    vars.insert(env_var.key.clone(), jv);
+                                }
+                            }
+                        }
+                    }
+                    let env_overrides = personal_domain::load_runtime_env_overrides(
+                        &self.inner.db,
+                        "personal",
+                        active_slug,
+                    )
+                    .await?;
+                    for (k, v) in env_overrides {
+                        let jv = Value::String(v);
+                        env_map.insert(k.clone(), jv.clone());
+                        if !set_slugs.contains(&k) {
+                            vars.insert(k, jv);
+                        }
+                    }
+                }
+            }
+        } else if let Some(ws_id) = workspace_id {
             let state = self.get_or_load_open_workspace(ws_id).await?;
             let project = &state.load_result.project;
+            let project_code = project.project.code.as_str();
             locale = Some(project.project.faker_locale.clone());
 
             // 1. Multi-set Data Bank variables (`vars.<set_slug>.<name>`) with local runtime
@@ -5938,22 +6552,22 @@ impl DesktopHostRuntime {
                         continue;
                     }
                     if bank_var.is_secret {
-                        let mut candidates = Vec::with_capacity(6);
+                        let mut candidates = Vec::with_capacity(2);
                         if !key.is_empty() {
-                            candidates.push(format!("bank-set/{}/{key}", set.slug));
+                            candidates.push(simmock_protocol::bank_set_secret_ref(
+                                "project",
+                                Some(project_code),
+                                &set.slug,
+                                key,
+                            ));
                         }
                         if symbol != key {
-                            candidates.push(format!("bank-set/{}/{symbol}", set.slug));
-                        }
-                        if !key.is_empty() {
-                            candidates.push(format!("bank/{}/{key}", set.slug));
-                            candidates.push(format!("bank/{key}"));
-                        }
-                        if symbol != key {
-                            candidates.push(format!("bank/{symbol}"));
-                        }
-                        if !key.is_empty() {
-                            candidates.push(format!("{}/{key}", project.project.code));
+                            candidates.push(simmock_protocol::bank_set_secret_ref(
+                                "project",
+                                Some(project_code),
+                                &set.slug,
+                                symbol,
+                            ));
                         }
                         for candidate in candidates {
                             if let Some(val) = self
@@ -5992,35 +6606,31 @@ impl DesktopHostRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or(state.record.active_env_slug.as_deref());
+            let mut resolved_env_slug = target_slug.unwrap_or("").to_string();
             if let Some(env) = select_environment(project, target_slug) {
+                resolved_env_slug = env.slug.clone();
                 for env_var in &env.variables {
                     if env_var.is_secret {
-                        let candidates = [
-                            format!("env/{}/{}", env.slug, env_var.key),
-                            format!("env://{}/{}/{}", project.project.code, env.slug, env_var.key),
-                            format!(
-                                "keychain://simmock/{}/{}",
-                                project.project.code, env_var.key
-                            ),
-                            format!("{}/{}", project.project.code, env_var.key),
-                        ];
-                        for candidate in candidates {
-                            if let Some(val) = self
-                                .inner
-                                .vault
-                                .get_secret(&candidate)
-                                .await
-                                .map_err(DesktopHostError::from)?
-                            {
-                                if !val.is_empty() {
-                                    secrets.push(val.clone());
-                                }
-                                let jv = Value::String(val);
-                                env_map.insert(env_var.key.clone(), jv.clone());
-                                if !set_slugs.contains(&env_var.key) {
-                                    vars.insert(env_var.key.clone(), jv);
-                                }
-                                break;
+                        let canonical_ref = simmock_protocol::env_secret_ref(
+                            "project",
+                            Some(project_code),
+                            &env.slug,
+                            &env_var.key,
+                        );
+                        if let Some(val) = self
+                            .inner
+                            .vault
+                            .get_secret(&canonical_ref)
+                            .await
+                            .map_err(DesktopHostError::from)?
+                        {
+                            if !val.is_empty() {
+                                secrets.push(val.clone());
+                            }
+                            let jv = Value::String(val);
+                            env_map.insert(env_var.key.clone(), jv.clone());
+                            if !set_slugs.contains(&env_var.key) {
+                                vars.insert(env_var.key.clone(), jv);
                             }
                         }
                     } else if let Some(val) = &env_var.default_value {
@@ -6030,6 +6640,19 @@ impl DesktopHostRuntime {
                             vars.insert(env_var.key.clone(), jv);
                         }
                     }
+                }
+            }
+            let env_overrides = personal_domain::load_runtime_env_overrides(
+                &self.inner.db,
+                &runtime_key,
+                &resolved_env_slug,
+            )
+            .await?;
+            for (k, v) in env_overrides {
+                let jv = Value::String(v);
+                env_map.insert(k.clone(), jv.clone());
+                if !set_slugs.contains(&k) {
+                    vars.insert(k, jv);
                 }
             }
         }
@@ -6557,6 +7180,40 @@ fn build_expanded_tpl_ctx(
     vars: &BTreeMap<String, Value>,
 ) -> Result<Value, DesktopHostError> {
     build_expanded_tpl_ctx_with_env(engine, vars, &serde_json::Map::new())
+}
+
+fn redact_captured_mutations(
+    mutations: &[simmock_runner::CapturedVarMutation],
+    sets: &[simmock_protocol::BankVariableSetSpec],
+    secrets: &[String],
+) -> Vec<simmock_runner::CapturedVarMutation> {
+    mutations
+        .iter()
+        .map(|m| {
+            let is_secret_var = sets
+                .iter()
+                .find(|s| s.slug == m.target_set_slug)
+                .is_some_and(|s| {
+                    s.variables
+                        .iter()
+                        .any(|v| (v.name == m.key || v.key == m.key) && v.is_secret)
+                })
+                || simmock_protocol::is_secret_variable_name(&m.key);
+            let value = if is_secret_var {
+                Value::String("[REDACTED]".to_string())
+            } else {
+                match &m.value {
+                    Value::String(s) => Value::String(scrub_explicit_secrets(s, secrets)),
+                    other => other.clone(),
+                }
+            };
+            simmock_runner::CapturedVarMutation {
+                target_set_slug: m.target_set_slug.clone(),
+                key: m.key.clone(),
+                value,
+            }
+        })
+        .collect()
 }
 
 fn build_expanded_tpl_ctx_with_env(
@@ -11722,6 +12379,7 @@ service Greeter {
             .expect("create proj_mem");
         let proj_root = storage_root.join(&proj_mock.record.relative_path);
         let mut project = workspace_store::create_default_project("proj_mem", "Mem", 9000);
+        project.project.code = "proj_mem".to_string();
         project.project.base_path = "/api".to_string();
         project.bank.sets.push(simmock_protocol::BankVariableSetSpec {
             slug: "session".to_string(),
@@ -11833,7 +12491,8 @@ service Greeter {
             .json()
             .await
             .unwrap();
-        assert_eq!(bump_body, json!({ "counter": "init" }));
+        // Mock stub pre_steps execute in-memory per request while never mutating disk files!
+        assert_eq!(bump_body, json!({ "counter": "cap-2" }));
 
         // Project debugger bank op persists captured value to local SQLite runtime state
         // WITHOUT modifying disk files or dirtying the project canonical sync hash,
@@ -11846,7 +12505,7 @@ service Greeter {
             .execute_bank_operation(&proj_ws.record.id, "bump", BTreeMap::new())
             .await
             .expect("execute project bank op in debugger");
-        assert_eq!(dbg_op.captured_vars.get("counter"), Some(&json!("cap-2")));
+        assert_eq!(dbg_op.captured_vars.get("counter"), Some(&json!("cap-3")));
 
         let dbg_vars = runtime
             .resolve_debug_vars(Some(&proj_ws.record.id), None, &BTreeMap::new())
@@ -11854,7 +12513,7 @@ service Greeter {
             .expect("resolve project debug vars");
         assert_eq!(
             dbg_vars.vars.get("session").and_then(|s| s.get("counter")),
-            Some(&json!("cap-2"))
+            Some(&json!("cap-3"))
         );
 
         let read_body: Value = client
@@ -11870,6 +12529,11 @@ service Greeter {
             json!({ "counter": "init" }),
             "Mock gateway must remain strictly read-only and memory-only across requests"
         );
+        let reloaded_disk = workspace_store::load_workspace(&proj_root).expect("reload disk");
+        let after_proj_hash =
+            simmock_protocol::project_canonical_sha256(&reloaded_disk.project)
+                .expect("project hash after");
+        assert_eq!(before_proj_hash, after_proj_hash);
 
         let reloaded_proj = workspace_store::load_workspace(&proj_root)
             .expect("reload proj_mem")
@@ -12654,7 +13318,11 @@ service Greeter {
             .expect("open workspace");
         runtime
             .vault()
-            .set_secret("bank-set/billing", "stripe_key", "sk_live_key_match_123")
+            .set_secret(
+                "project/proj-keysec/bank-set/billing",
+                "stripe_key",
+                "sk_live_key_match_123",
+            )
             .expect("store secret by var.key");
 
         let resolved = runtime
@@ -12783,6 +13451,189 @@ service Greeter {
             Some(9)
         );
 
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn debug_http_personal_vars_and_pre_post_steps_execution_and_blocking() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = hits_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let header_val = raw_req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("x-step-val:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string())
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "hit": h,
+                        "echo_header": header_val,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Seed personal env + personal bank set.
+        runtime
+            .personal_env_save(EnvironmentSpec {
+                slug: "p-dev".to_string(),
+                name: "Personal Dev".to_string(),
+                scope: EnvironmentScope::Local,
+                is_default: true,
+                variables: vec![EnvVariableSpec {
+                    key: "BASE_URL".to_string(),
+                    default_value: Some(format!("http://127.0.0.1:{port}")),
+                    is_secret: false,
+                    description: String::new(),
+                }],
+            })
+            .await
+            .expect("save personal env");
+        runtime
+            .personal_bank_set_save(simmock_protocol::BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![simmock_protocol::BankVariableSpec {
+                    key: "step_token".to_string(),
+                    name: "step_token".to_string(),
+                    value: Some("initial".to_string()),
+                    is_secret: false,
+                    source: "manual".to_string(),
+                    description: None,
+                }],
+                operations: Vec::new(),
+            })
+            .await
+            .expect("save personal global set");
+        let disk_before = std::fs::read_to_string(storage_root.join("bank/sets/global.set.json"))
+            .expect("read global set before");
+
+        // 2. pre_steps SetVar runs before main HTTP request and feeds header; post_steps writes
+        //    to runtime_var_overrides WITHOUT modifying disk .set.json.
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Step-Val".to_string(), "${vars.global.step_token}".to_string());
+        let res = runtime
+            .execute_http(DebugHttpRequest {
+                domain: Some("personal".to_string()),
+                env_slug: Some("p-dev".to_string()),
+                method: "GET".to_string(),
+                url: "${env.BASE_URL}/echo".to_string(),
+                headers,
+                pre_steps: vec![ScenarioStepSpec {
+                    id: "pre-set".to_string(),
+                    kind: ScenarioStepKind::SetVar,
+                    api_key: None,
+                    operation_key: None,
+                    operation_set_slug: None,
+                    override_body: None,
+                    var_name: Some("step_token".to_string()),
+                    value: Some(json!("from-pre-step")),
+                    target_set_slug: Some("global".to_string()),
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                }],
+                post_steps: vec![ScenarioStepSpec {
+                    id: "post-set".to_string(),
+                    kind: ScenarioStepKind::SetVar,
+                    api_key: None,
+                    operation_key: None,
+                    operation_set_slug: None,
+                    override_body: None,
+                    var_name: Some("step_token".to_string()),
+                    value: Some(json!("from-post-step")),
+                    target_set_slug: Some("global".to_string()),
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                }],
+                record_history: false,
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("execute_http with pre/post steps");
+        assert!(!res.pre_steps_failed);
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            res.body_json.as_ref().and_then(|j| j.get("echo_header")),
+            Some(&json!("from-pre-step"))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(res.pre_step_outcomes.len(), 1);
+        assert_eq!(res.post_step_outcomes.len(), 1);
+        assert!(!res.persisted_mutations.is_empty());
+
+        let disk_after = std::fs::read_to_string(storage_root.join("bank/sets/global.set.json"))
+            .expect("read global set after");
+        assert_eq!(disk_before, disk_after, "disk .set.json must stay untouched");
+
+        let resolved_after = runtime
+            .resolve_debug_vars_for_domain(Some("personal"), None, Some("p-dev"), &BTreeMap::new())
+            .await
+            .expect("resolve personal vars after");
+        assert_eq!(
+            resolved_after.vars.get("global").and_then(|g| g.get("step_token")),
+            Some(&json!("from-post-step"))
+        );
+
+        // 3. Failing pre_steps immediately blocks main HTTP request (hits stays 1) and returns trace.
+        let blocked = runtime
+            .execute_http(DebugHttpRequest {
+                domain: Some("personal".to_string()),
+                env_slug: Some("p-dev".to_string()),
+                method: "GET".to_string(),
+                url: "${env.BASE_URL}/should-not-hit".to_string(),
+                pre_steps: vec![ScenarioStepSpec {
+                    id: "bad-bank-op".to_string(),
+                    kind: ScenarioStepKind::BankOp,
+                    api_key: None,
+                    operation_key: Some("nonexistent_op".to_string()),
+                    operation_set_slug: None,
+                    override_body: None,
+                    var_name: None,
+                    value: None,
+                    target_set_slug: None,
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                }],
+                record_history: false,
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("blocked result returns Ok with pre_steps_failed=true");
+        assert!(blocked.pre_steps_failed);
+        assert_eq!(blocked.status, 0);
+        assert_eq!(blocked.pre_step_outcomes.len(), 1);
+        assert!(!blocked.pre_step_outcomes[0].passed);
+        assert!(blocked.error.is_some());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "main HTTP request must NOT fire when pre_steps fail");
+
+        server_task.abort();
         runtime.shutdown_all().await;
     }
 }

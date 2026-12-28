@@ -241,14 +241,23 @@ pub(crate) fn resolve_project_root_dir(
 }
 
 /// Builds a [`ProjectRuntimeSnapshot`] strictly from a project's own directory envelope
-/// (never merging top-level personal domain variable sets).
+/// (never merging top-level personal domain variable sets), resolving project-domain secrets
+/// locally while keeping `allow_persistent_writeback = false`.
 pub(crate) fn build_project_runtime_snapshot(
     project_root: PathBuf,
     loaded: &crate::workspace_store::WorkspaceLoadResult,
+    active_env_slug: Option<String>,
+    secrets: Arc<dyn SecretProvider>,
 ) -> ProjectRuntimeSnapshot {
-    ProjectRuntimeSnapshot::new(loaded.project.clone())
+    let mut snap = ProjectRuntimeSnapshot::new(loaded.project.clone())
         .with_proto_sources(loaded.proto_sources.clone())
         .with_asset_root(project_root)
+        .with_secrets(secrets)
+        .with_resolve_mock_secrets(true);
+    if let Some(slug) = active_env_slug.filter(|s| !s.trim().is_empty()) {
+        snap = snap.with_active_env(slug);
+    }
+    snap
 }
 
 /// Starts a standalone listener for a single project on `127.0.0.1:<port>`.
@@ -271,12 +280,12 @@ pub(crate) async fn start_standalone_listener(
         let handle = MultiProjectMockGateway::start(
             bind_addr,
             policy as Arc<dyn OutboundPolicy>,
-            secrets,
+            Arc::clone(&secrets),
         )
         .await
         .map_err(|err| map_bind_error(err, port, bind_addr))?;
 
-        let snapshot = build_project_runtime_snapshot(project_root, loaded);
+        let snapshot = build_project_runtime_snapshot(project_root, loaded, None, Arc::clone(&secrets));
         let base_path = loaded.project.project.base_path.clone();
         if let Err(err) = handle
             .upsert_project(project_code.clone(), base_path, snapshot)

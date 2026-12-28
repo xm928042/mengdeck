@@ -801,10 +801,16 @@ pub async fn debug_apply_extracted_vars(
     runtime: State<'_, DesktopHostRuntime>,
     workspace_id: Option<String>,
     env_slug: Option<String>,
+    domain: Option<String>,
     items: Vec<ExtractedVarApplyItem>,
 ) -> Result<Vec<ExtractedVarOutcome>, DesktopHostError> {
     runtime
-        .apply_extracted_vars(workspace_id.as_deref(), env_slug.as_deref(), items)
+        .apply_extracted_vars_for_domain(
+            domain.as_deref(),
+            workspace_id.as_deref(),
+            env_slug.as_deref(),
+            items,
+        )
         .await
 }
 
