@@ -220,13 +220,14 @@ const VAULT_CIPHER: &str = "aes-256-gcm";
 const VAULT_FILE_NAME: &str = "vault.enc";
 const VAULT_KEY_NAME: &str = "vault.key";
 const VAULT_INDEX_NAME: &str = "vault-index.json";
+const VAULT_META_NAME: &str = "vault-meta.json";
 const MASTER_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
 /// Controls whether [`KeyringVault`] attempts OS keychain first or isolates to encrypted files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyringBackendMode {
-    /// Production default: try OS native keychain, automatically falling back to AES-256-GCM file.
+    /// Production default: try OS native keychain; only Linux without Secret Service may auto-fallback.
     OsWithEncryptedFallback,
     /// Isolated mode (used in tests and headless sandboxes): only read/write AES-256-GCM file.
     EncryptedFileOnly,
@@ -244,11 +245,44 @@ struct VaultKeyIndex {
     scopes: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// Persistent metadata protecting fallback-period secret writes from being shadowed by stale OS
+/// keychain entries and tracking OS probe lock diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct VaultMeta {
+    #[serde(default)]
+    fallback_authoritative: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    last_os_error: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+/// Read-only status snapshot exposed to the desktop UI via `keyring_get_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyringStatus {
+    pub backend: String,
+    pub fallback_active: bool,
+    pub keychain_locked: bool,
+    pub fallback_secret_count: usize,
+    pub last_os_error: Option<String>,
+}
+
+/// Result of attempting to migrate encrypted-file fallback secrets back into the OS keychain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultMigrationReport {
+    pub migrated_count: usize,
+    pub remaining_fallback_count: usize,
+    pub warnings: Vec<String>,
+}
+
 type SecretStoreMap = BTreeMap<String, BTreeMap<String, String>>;
 
 struct VaultState {
     fallback_active: bool,
+    keychain_locked: bool,
+    last_os_error: Option<String>,
     index: VaultKeyIndex,
+    meta: VaultMeta,
 }
 
 /// Dual-layer desktop secret vault implementing [`simmock_runner::SecretProvider`].
@@ -264,6 +298,7 @@ impl KeyringVault {
     #[must_use]
     pub fn new(data_dir: PathBuf, mode: KeyringBackendMode) -> Self {
         let index = load_key_index(&data_dir.join(VAULT_INDEX_NAME)).unwrap_or_default();
+        let meta = load_vault_meta(&data_dir.join(VAULT_META_NAME)).unwrap_or_default();
         let fallback_active = mode == KeyringBackendMode::EncryptedFileOnly
             || data_dir.join(VAULT_FILE_NAME).exists();
         Self {
@@ -271,12 +306,15 @@ impl KeyringVault {
             mode,
             inner: Arc::new(Mutex::new(VaultState {
                 fallback_active,
+                keychain_locked: false,
+                last_os_error: meta.last_os_error.clone(),
                 index,
+                meta,
             })),
         }
     }
 
-    /// Creates a production [`KeyringVault`] with OS keychain primary and encrypted file fallback.
+    /// Creates a production [`KeyringVault`] with OS keychain primary and gated Linux fallback.
     #[must_use]
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self::new(data_dir, KeyringBackendMode::OsWithEncryptedFallback)
@@ -286,6 +324,80 @@ impl KeyringVault {
     #[must_use]
     pub fn encrypted_only(data_dir: PathBuf) -> Self {
         Self::new(data_dir, KeyringBackendMode::EncryptedFileOnly)
+    }
+
+    /// Probes the OS keychain without creating any entries. On Linux without Secret Service,
+    /// activates encrypted file fallback; on macOS/Windows locks, records `keychain_locked`.
+    pub fn probe_os_backend(&self) -> KeyringStatus {
+        if self.mode == KeyringBackendMode::EncryptedFileOnly {
+            return self.status();
+        }
+        let probe_res = keyring::Entry::new(&format!("{SERVICE_PREFIX}:__probe__"), "status")
+            .and_then(|entry| entry.get_password());
+        if let Ok(mut guard) = self.inner.lock() {
+            match probe_res {
+                Ok(_) | Err(keyring::Error::NoEntry) => {
+                    guard.keychain_locked = false;
+                    guard.last_os_error = None;
+                    guard.fallback_active = self.vault_file_path().exists();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if fallback_policy_allows(cfg!(target_os = "linux"), &msg) {
+                        guard.fallback_active = true;
+                        guard.keychain_locked = false;
+                        guard.last_os_error = Some(msg.clone());
+                    } else {
+                        guard.keychain_locked = true;
+                        guard.last_os_error = Some(msg.clone());
+                    }
+                    guard.meta.last_os_error = Some(msg);
+                    guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                    let _ = self.save_vault_meta(&guard.meta);
+                }
+            }
+        }
+        self.status()
+    }
+
+    /// Returns a read-only snapshot of the current keyring backend status.
+    #[must_use]
+    pub fn status(&self) -> KeyringStatus {
+        let Ok(guard) = self.inner.lock() else {
+            return KeyringStatus {
+                backend: "locked".to_string(),
+                fallback_active: true,
+                keychain_locked: true,
+                fallback_secret_count: 0,
+                last_os_error: Some("Vault internal lock poisoned".to_string()),
+            };
+        };
+        let fallback_secret_count: usize = guard
+            .meta
+            .fallback_authoritative
+            .values()
+            .map(BTreeSet::len)
+            .sum();
+        let backend = if self.mode == KeyringBackendMode::EncryptedFileOnly {
+            "encrypted_file_only"
+        } else if guard.keychain_locked {
+            "locked"
+        } else if guard.fallback_active {
+            if cfg!(target_os = "linux") {
+                "encrypted_file_linux_no_secret_service"
+            } else {
+                "encrypted_file_fallback"
+            }
+        } else {
+            "os_keyring"
+        };
+        KeyringStatus {
+            backend: backend.to_string(),
+            fallback_active: guard.fallback_active,
+            keychain_locked: guard.keychain_locked,
+            fallback_secret_count,
+            last_os_error: guard.last_os_error.clone(),
+        }
     }
 
     /// Returns whether the encrypted file fallback is currently active.
@@ -299,8 +411,10 @@ impl KeyringVault {
 
     /// Stores a secret under `(scope, key)`.
     ///
+    /// On macOS/Windows, if the OS keychain is locked or unreachable, fails closed with
+    /// `desktop.keychain_locked` instead of silently downgrading to `vault.enc`.
     /// Returns `Ok(true)` if persisted in OS keychain, or `Ok(false)` if stored in the AES-256-GCM
-    /// encrypted fallback file.
+    /// encrypted fallback file (Linux absent Secret Service or `EncryptedFileOnly` test mode).
     pub fn set_secret(
         &self,
         scope: &str,
@@ -314,15 +428,31 @@ impl KeyringVault {
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            if let Ok(entry) = keyring::Entry::new(&service, key) {
-                if entry.set_password(value).is_ok() {
+            match keyring::Entry::new(&service, key).and_then(|entry| entry.set_password(value)) {
+                Ok(()) => {
                     stored_in_os = true;
+                    guard.keychain_locked = false;
+                    guard.last_os_error = None;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if !fallback_policy_allows(cfg!(target_os = "linux"), &msg) {
+                        guard.keychain_locked = true;
+                        guard.last_os_error = Some(msg.clone());
+                        guard.meta.last_os_error = Some(msg.clone());
+                        guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                        let _ = self.save_vault_meta(&guard.meta);
+                        return Err(keychain_locked_error(&msg));
+                    }
+                    guard.fallback_active = true;
+                    guard.last_os_error = Some(msg);
                 }
             }
         }
 
+        let mut next_meta = guard.meta.clone();
         if stored_in_os {
-            // Remove any stale fallback copy for this entry if vault.enc exists.
+            // Remove any stale fallback copy and fallback-authoritative marker for this entry.
             if self.vault_file_path().exists() {
                 let mut store = self.load_encrypted_store()?;
                 if remove_from_store(&mut store, scope, key) {
@@ -336,6 +466,8 @@ impl KeyringVault {
             } else {
                 guard.fallback_active = false;
             }
+            remove_from_meta(&mut next_meta, scope, key);
+            next_meta.last_os_error = None;
         } else {
             guard.fallback_active = true;
             let mut store = self.load_encrypted_store()?;
@@ -344,7 +476,15 @@ impl KeyringVault {
                 .or_default()
                 .insert(key.to_string(), value.to_string());
             self.save_encrypted_store(&store)?;
+            next_meta
+                .fallback_authoritative
+                .entry(scope.to_string())
+                .or_default()
+                .insert(key.to_string());
+            next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
         }
+        self.save_vault_meta(&next_meta)?;
+        guard.meta = next_meta;
 
         let mut next_index = guard.index.clone();
         next_index
@@ -356,6 +496,137 @@ impl KeyringVault {
         guard.index = next_index;
 
         Ok(stored_in_os)
+    }
+
+    /// Migrates all secrets stored in `vault.enc` back into the OS keychain once available.
+    pub fn migrate_fallback_to_os_keyring(&self) -> Result<VaultMigrationReport, DesktopHostError> {
+        if self.mode == KeyringBackendMode::EncryptedFileOnly {
+            return Ok(VaultMigrationReport::default());
+        }
+        let mut guard = self.lock_state()?;
+        if !self.vault_file_path().exists() {
+            guard.fallback_active = false;
+            return Ok(VaultMigrationReport::default());
+        }
+        let mut store = self.load_encrypted_store()?;
+        let mut next_meta = guard.meta.clone();
+        let mut report = VaultMigrationReport::default();
+        let mut to_remove: Vec<(String, String)> = Vec::new();
+        let mut first_locked_err: Option<String> = None;
+
+        for (scope, bucket) in &store {
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            for (key, value) in bucket {
+                match keyring::Entry::new(&service, key)
+                    .and_then(|entry| entry.set_password(value))
+                {
+                    Ok(()) => {
+                        to_remove.push((scope.clone(), key.clone()));
+                        report.migrated_count += 1;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if first_locked_err.is_none()
+                            && !fallback_policy_allows(cfg!(target_os = "linux"), &msg)
+                        {
+                            first_locked_err = Some(msg.clone());
+                        }
+                        report.warnings.push(format!("{scope}/{key}: {msg}"));
+                    }
+                }
+            }
+        }
+
+        for (scope, key) in to_remove {
+            remove_from_store(&mut store, &scope, &key);
+            remove_from_meta(&mut next_meta, &scope, &key);
+        }
+
+        report.remaining_fallback_count = store.values().map(BTreeMap::len).sum();
+        if store.is_empty() {
+            remove_file_if_exists(&self.vault_file_path())?;
+            guard.fallback_active = false;
+            next_meta.last_os_error = None;
+        } else {
+            self.save_encrypted_store(&store)?;
+        }
+        next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        self.save_vault_meta(&next_meta)?;
+        guard.meta = next_meta;
+
+        if report.migrated_count == 0 {
+            if let Some(msg) = first_locked_err {
+                guard.keychain_locked = true;
+                guard.last_os_error = Some(msg.clone());
+                return Err(keychain_locked_error(&msg));
+            }
+        } else if report.remaining_fallback_count == 0 {
+            guard.keychain_locked = false;
+            guard.last_os_error = None;
+        }
+        Ok(report)
+    }
+
+    /// Deletes all registered secret keys under `scope`, returning non-blocking warning strings.
+    pub fn delete_scope_secrets(&self, scope: &str) -> Vec<String> {
+        let keys = self.list_secret_keys(scope);
+        let mut warnings = Vec::new();
+        for key in keys {
+            if let Err(err) = self.delete_secret(scope, &key) {
+                warnings.push(format!("{scope}/{key}: {}", err.message_en));
+            }
+        }
+        warnings
+    }
+
+    /// Migrates all registered secret keys from `old_scope` to `new_scope`, returning warnings.
+    pub fn rename_scope_secrets(&self, old_scope: &str, new_scope: &str) -> Vec<String> {
+        if old_scope == new_scope {
+            return Vec::new();
+        }
+        let keys = self.list_secret_keys(old_scope);
+        let mut warnings = Vec::new();
+        for key in keys {
+            for w in self.move_secret_slot(old_scope, &key, new_scope, &key) {
+                warnings.push(w);
+            }
+        }
+        warnings
+    }
+
+    /// Renames a single secret key inside `scope`, returning non-blocking warning strings.
+    pub fn rename_secret_key(&self, scope: &str, old_key: &str, new_key: &str) -> Vec<String> {
+        if old_key == new_key {
+            return Vec::new();
+        }
+        self.move_secret_slot(scope, old_key, scope, new_key)
+    }
+
+    fn move_secret_slot(
+        &self,
+        old_scope: &str,
+        old_key: &str,
+        new_scope: &str,
+        new_key: &str,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.get_secret_raw(old_scope, old_key) {
+            Ok(Some(val)) => {
+                if let Err(err) = self.set_secret(new_scope, new_key, &val) {
+                    warnings.push(format!(
+                        "{old_scope}/{old_key} -> {new_scope}/{new_key}: {}",
+                        err.message_en
+                    ));
+                    return warnings;
+                }
+                if let Err(err) = self.delete_secret(old_scope, old_key) {
+                    warnings.push(format!("{old_scope}/{old_key}: {}", err.message_en));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("{old_scope}/{old_key}: {}", err.message_en)),
+        }
+        warnings
     }
 
     /// Deletes a secret from OS keychain (when enabled), encrypted fallback store, and key index.
@@ -405,6 +676,13 @@ impl KeyringVault {
                     self.save_encrypted_store(&store)?;
                 }
             }
+        }
+
+        let mut next_meta = guard.meta.clone();
+        if remove_from_meta(&mut next_meta, scope, key) {
+            next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+            self.save_vault_meta(&next_meta)?;
+            guard.meta = next_meta;
         }
 
         let mut next_index = guard.index.clone();
@@ -513,6 +791,19 @@ impl KeyringVault {
 
         let mut guard = self.lock_state()?;
 
+        // Protect newer fallback-period writes from being overwritten by stale OS keychain values.
+        let is_fallback_auth = guard
+            .meta
+            .fallback_authoritative
+            .get(scope)
+            .is_some_and(|keys| keys.contains(key));
+        if is_fallback_auth && self.vault_file_path().exists() {
+            let store = self.load_encrypted_store()?;
+            if let Some(val) = store.get(scope).and_then(|bucket| bucket.get(key)) {
+                return Ok(Some(val.clone()));
+            }
+        }
+
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
             match keyring::Entry::new(&service, key).and_then(|entry| entry.get_password()) {
@@ -520,8 +811,16 @@ impl KeyringVault {
                 Err(keyring::Error::NoEntry) => {
                     // Fall through to encrypted store in case this key was saved during fallback.
                 }
-                Err(_) => {
-                    guard.fallback_active = true;
+                Err(err) => {
+                    let msg = err.to_string();
+                    if fallback_policy_allows(cfg!(target_os = "linux"), &msg) {
+                        guard.fallback_active = true;
+                        guard.last_os_error = Some(msg);
+                    } else {
+                        guard.keychain_locked = true;
+                        guard.last_os_error = Some(msg.clone());
+                        return Err(keychain_locked_error(&msg));
+                    }
                 }
             }
         }
@@ -596,6 +895,22 @@ impl KeyringVault {
 
     fn vault_index_path(&self) -> PathBuf {
         self.data_dir.join(VAULT_INDEX_NAME)
+    }
+
+    fn vault_meta_path(&self) -> PathBuf {
+        self.data_dir.join(VAULT_META_NAME)
+    }
+
+    fn save_vault_meta(&self, meta: &VaultMeta) -> Result<(), DesktopHostError> {
+        self.ensure_data_dir()?;
+        let mut encoded = serde_json::to_vec_pretty(meta).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化凭据元数据失败：{err}"),
+                format!("Failed to serialize credential vault metadata: {err}"),
+            )
+        })?;
+        encoded.push(b'\n');
+        write_atomic_restricted(&self.vault_meta_path(), &encoded)
     }
 
     fn ensure_data_dir(&self) -> Result<(), DesktopHostError> {
@@ -1061,6 +1376,47 @@ fn parse_secret_ref_candidates(
 fn load_key_index(path: &Path) -> Option<VaultKeyIndex> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<VaultKeyIndex>(&raw).ok()
+}
+
+fn load_vault_meta(path: &Path) -> Option<VaultMeta> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<VaultMeta>(&raw).ok()
+}
+
+fn remove_from_meta(meta: &mut VaultMeta, scope: &str, key: &str) -> bool {
+    let mut removed = false;
+    if let Some(keys) = meta.fallback_authoritative.get_mut(scope) {
+        removed = keys.remove(key);
+        if keys.is_empty() {
+            meta.fallback_authoritative.remove(scope);
+        }
+    }
+    removed
+}
+
+pub(crate) fn fallback_policy_allows(is_linux: bool, err_msg: &str) -> bool {
+    if !is_linux {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("secret service")
+        || lower.contains("org.freedesktop.secrets")
+        || lower.contains("dbus")
+        || lower.contains("zbus")
+        || lower.contains("no such interface")
+        || lower.contains("cannot launch")
+        || lower.contains("no storage access")
+        || lower.contains("platform")
+}
+
+fn keychain_locked_error(detail: &str) -> DesktopHostError {
+    DesktopHostError::new(
+        "desktop.keychain_locked",
+        format!("系统钥匙串已锁定或不可用，已拒绝静默降级写入明文或本地文件：{detail}"),
+        format!(
+            "OS keychain is locked or unavailable; refusing silent file fallback: {detail}"
+        ),
+    )
 }
 
 fn write_atomic_restricted(target: &Path, content: &[u8]) -> Result<(), DesktopHostError> {
@@ -1542,5 +1898,49 @@ mod tests {
         assert_eq!(migrated, 1);
         assert!(vault.has_secret("server-profile/p2", "token"));
         assert!(!vault.has_secret("server-profile", "p2"));
+    }
+
+    #[test]
+    fn fallback_policy_allows_only_linux_without_secret_service() {
+        assert!(!fallback_policy_allows(false, "User interaction is not allowed"));
+        assert!(!fallback_policy_allows(false, "secret service unavailable"));
+        assert!(fallback_policy_allows(true, "org.freedesktop.secrets not found"));
+        assert!(fallback_policy_allows(true, "DBus connection refused"));
+        assert!(!fallback_policy_allows(true, "permission denied by user"));
+    }
+
+    #[test]
+    fn vault_meta_tracks_fallback_authoritative_and_scope_rename_delete() {
+        let dir = TempDir::new().unwrap();
+        let vault = KeyringVault::encrypted_only(dir.path().to_path_buf());
+        vault.set_secret("personal/env/dev", "TOKEN", "v1").unwrap();
+        vault.set_secret("personal/env/dev", "KEY", "k1").unwrap();
+        assert_eq!(vault.status().backend, "encrypted_file_only");
+        assert_eq!(vault.status().fallback_secret_count, 2);
+        assert!(dir.path().join(VAULT_META_NAME).exists());
+
+        // Rename scope migrates all keys and removes old scope.
+        let warn = vault.rename_scope_secrets("personal/env/dev", "personal/env/staging");
+        assert!(warn.is_empty());
+        assert!(!vault.has_secret("personal/env/dev", "TOKEN"));
+        assert_eq!(
+            vault.get_secret_raw("personal/env/staging", "TOKEN").unwrap().as_deref(),
+            Some("v1")
+        );
+
+        // Rename single key inside scope.
+        let warn = vault.rename_secret_key("personal/env/staging", "TOKEN", "API_TOKEN");
+        assert!(warn.is_empty());
+        assert!(!vault.has_secret("personal/env/staging", "TOKEN"));
+        assert_eq!(
+            vault.get_secret_raw("personal/env/staging", "API_TOKEN").unwrap().as_deref(),
+            Some("v1")
+        );
+
+        // Delete entire scope clears all keys & vault_meta.
+        let warn = vault.delete_scope_secrets("personal/env/staging");
+        assert!(warn.is_empty());
+        assert_eq!(vault.status().fallback_secret_count, 0);
+        assert!(vault.list_secret_keys("personal/env/staging").is_empty());
     }
 }

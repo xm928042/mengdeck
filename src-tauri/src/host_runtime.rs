@@ -2,7 +2,7 @@
 //! servers, watcher-driven hot reload, in-process multi-protocol debugging, Data Bank connectors,
 //! three-phase scenarios, import/export, and dual-track three-way sync.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1133,6 +1133,22 @@ impl DesktopHostRuntime {
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
         self.ensure_not_shutdown()?;
         let (root_path, existing_record) = self.resolve_workspace_root_and_record(workspace_id).await?;
+        let previous_project = {
+            let guard = self.inner.open_workspaces.read().await;
+            guard.get(&existing_record.id).map(|o| o.load_result.project.clone())
+        };
+        let previous_project = match previous_project {
+            Some(p) => Some(p),
+            None => {
+                let read_root = root_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    workspace_store::load_workspace(&read_root).ok().map(|l| l.project)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        };
 
         let write_root = root_path.clone();
         let tracker = self.inner.watcher.tracker();
@@ -1148,6 +1164,15 @@ impl DesktopHostRuntime {
                 format!("Workspace save blocking task failed: {err}"),
             )
         })??;
+
+        if let Some(prev) = previous_project.as_ref() {
+            let _cleanup_warnings = cleanup_removed_project_secrets(
+                &self.inner.vault,
+                &prev.project.code,
+                prev,
+                &load_result.project,
+            );
+        }
 
         let persisted = self
             .inner
@@ -5536,22 +5561,55 @@ impl DesktopHostRuntime {
         &self,
         env: EnvironmentSpec,
     ) -> Result<EnvironmentSpec, DesktopHostError> {
-        let storage_root = self.ensure_storage_root().await?;
-        tokio::task::spawn_blocking(move || personal_domain::save_personal_env(&storage_root, env))
-            .await
-            .map_err(|err| {
-                DesktopHostError::internal(
-                    format!("保存个人环境任务异常中断：{err}"),
-                    format!("Personal env save task panicked: {err}"),
-                )
-            })?
+        self.personal_env_save_with_migration(env, None, None).await
     }
 
-    /// Deletes a Personal Domain environment under `<storage_root>/environments/`.
+    /// Saves a Personal Domain environment, optionally migrating Keychain secrets when an env slug
+    /// or variable keys are renamed.
+    pub async fn personal_env_save_with_migration(
+        &self,
+        env: EnvironmentSpec,
+        previous_slug: Option<String>,
+        renamed_keys: Option<BTreeMap<String, String>>,
+    ) -> Result<EnvironmentSpec, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let saved =
+            tokio::task::spawn_blocking(move || personal_domain::save_personal_env(&storage_root, env))
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("保存个人环境任务异常中断：{err}"),
+                        format!("Personal env save task panicked: {err}"),
+                    )
+                })??;
+        if let Some(old_slug) = previous_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != saved.slug)
+        {
+            let _ = self.inner.vault.rename_scope_secrets(
+                &format!("personal/env/{old_slug}"),
+                &format!("personal/env/{}", saved.slug),
+            );
+        }
+        if let Some(renames) = renamed_keys {
+            let scope = format!("personal/env/{}", saved.slug);
+            for (old_key, new_key) in renames {
+                let (ok, nk) = (old_key.trim(), new_key.trim());
+                if !ok.is_empty() && !nk.is_empty() && ok != nk {
+                    let _ = self.inner.vault.rename_secret_key(&scope, ok, nk);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Deletes a Personal Domain environment under `<storage_root>/environments/` and cleans its
+    /// Keychain secret scope (non-blocking warning on error).
     pub async fn personal_env_delete(&self, slug: &str) -> Result<bool, DesktopHostError> {
         let storage_root = self.ensure_storage_root().await?;
         let owned = slug.to_string();
-        tokio::task::spawn_blocking(move || {
+        let deleted = tokio::task::spawn_blocking(move || {
             personal_domain::delete_personal_env(&storage_root, &owned)
         })
         .await
@@ -5560,7 +5618,14 @@ impl DesktopHostRuntime {
                 format!("删除个人环境任务异常中断：{err}"),
                 format!("Personal env delete task panicked: {err}"),
             )
-        })?
+        })??;
+        if deleted {
+            let _ = self
+                .inner
+                .vault
+                .delete_scope_secrets(&format!("personal/env/{}", slug.trim()));
+        }
+        Ok(deleted)
     }
 
     /// Lists Personal Domain Data Bank variable sets with local runtime overrides overlaid.
@@ -5576,12 +5641,45 @@ impl DesktopHostRuntime {
         &self,
         set: BankVariableSetSpec,
     ) -> Result<BankVariableSetSpec, DesktopHostError> {
-        let storage_root = self.ensure_storage_root().await?;
-        personal_domain::save_personal_bank_set(&storage_root, &self.inner.db, set).await
+        self.personal_bank_set_save_with_migration(set, None, None)
+            .await
     }
 
-    /// Deletes a Personal Domain Data Bank variable set (built-in `global` is protected) and
-    /// clears any cached local runtime overrides for that slug.
+    /// Saves a Personal Domain Data Bank variable set, optionally migrating Keychain slots on
+    /// slug or variable key rename.
+    pub async fn personal_bank_set_save_with_migration(
+        &self,
+        set: BankVariableSetSpec,
+        previous_slug: Option<String>,
+        renamed_keys: Option<BTreeMap<String, String>>,
+    ) -> Result<BankVariableSetSpec, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let saved =
+            personal_domain::save_personal_bank_set(&storage_root, &self.inner.db, set).await?;
+        if let Some(old_slug) = previous_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != saved.slug)
+        {
+            let _ = self.inner.vault.rename_scope_secrets(
+                &format!("personal/bank-set/{old_slug}"),
+                &format!("personal/bank-set/{}", saved.slug),
+            );
+        }
+        if let Some(renames) = renamed_keys {
+            let scope = format!("personal/bank-set/{}", saved.slug);
+            for (old_key, new_key) in renames {
+                let (ok, nk) = (old_key.trim(), new_key.trim());
+                if !ok.is_empty() && !nk.is_empty() && ok != nk {
+                    let _ = self.inner.vault.rename_secret_key(&scope, ok, nk);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Deletes a Personal Domain Data Bank variable set (built-in `global` is protected), clears
+    /// cached local runtime overrides, and deletes its Keychain secret scope.
     pub async fn personal_bank_set_delete(&self, slug: &str) -> Result<bool, DesktopHostError> {
         let storage_root = self.ensure_storage_root().await?;
         let owned = slug.to_string();
@@ -5602,8 +5700,204 @@ impl DesktopHostRuntime {
                 slug,
             )
             .await?;
+            let _ = self
+                .inner
+                .vault
+                .delete_scope_secrets(&format!("personal/bank-set/{}", slug.trim()));
         }
         Ok(deleted)
+    }
+
+    /// Atomically stores an auth secret into the canonical `env_secret_ref` Keychain slot (with
+    /// `_2`/`_3` collision avoidance) and appends `is_secret: true, default_value: None` to the
+    /// target environment JSON. Rolls back the Keychain slot if saving the env JSON fails.
+    pub async fn auth_secret_store_and_bind(
+        &self,
+        input: AuthSecretStoreAndBindRequest,
+    ) -> Result<AuthSecretStoreAndBindResponse, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        if input.secret_value.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                "凭据值不能为空",
+                "Secret value must not be empty",
+            ));
+        }
+        let domain = input.domain.trim().to_ascii_lowercase();
+        if domain != "personal" && domain != "project" {
+            return Err(DesktopHostError::invalid_input(
+                format!("不支持的域 `{}`，仅支持 `personal` 或 `project`", input.domain),
+                format!("Unsupported domain `{}`; expected `personal` or `project`", input.domain),
+            ));
+        }
+        let base_key = sanitize_auth_secret_var_key(&input.preferred_key)?;
+        let desc = input.description.unwrap_or_default();
+
+        if domain == "personal" {
+            let storage_root = self.ensure_storage_root().await?;
+            let target_slug = input
+                .env_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_string();
+            let list_root = storage_root.clone();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                personal_domain::list_personal_envs(&list_root)
+            })
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("读取个人环境失败：{err}"),
+                    format!("Failed to list personal envs: {err}"),
+                )
+            })??;
+            let mut env = snapshot
+                .environments
+                .into_iter()
+                .find(|e| e.slug == target_slug)
+                .unwrap_or_else(|| EnvironmentSpec {
+                    slug: target_slug.clone(),
+                    name: target_slug.clone(),
+                    scope: simmock_protocol::EnvironmentScope::Local,
+                    is_default: target_slug == "local",
+                    variables: Vec::new(),
+                });
+            let scope = format!("personal/env/{target_slug}");
+            let var_key = pick_non_colliding_env_key(&base_key, &env.variables, &self.inner.vault, &scope);
+            let secret_ref = simmock_protocol::env_secret_ref("personal", None, &target_slug, &var_key);
+            self.inner
+                .vault
+                .set_secret(&scope, &var_key, &input.secret_value)?;
+            env.variables.push(simmock_protocol::EnvVariableSpec {
+                key: var_key.clone(),
+                default_value: None,
+                is_secret: true,
+                description: desc,
+            });
+            let save_root = storage_root.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                personal_domain::save_personal_env(&save_root, env)
+            })
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("保存个人环境任务异常中断：{err}"),
+                    format!("Personal env save task panicked: {err}"),
+                )
+            })?;
+            if let Err(err) = save_res.and_then(|_| Ok(())) {
+                let _ = self.inner.vault.delete_secret(&scope, &var_key);
+                return Err(err);
+            }
+            return Ok(AuthSecretStoreAndBindResponse {
+                expression: format!("${{env.{var_key}}}"),
+                var_key,
+                domain,
+                env_slug: target_slug,
+                secret_ref,
+            });
+        }
+
+        let ws_id = input
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DesktopHostError::invalid_input(
+                    "项目域绑定凭据必须提供 `workspace_id`",
+                    "`workspace_id` is required when domain is `project`",
+                )
+            })?;
+        let (root_path, record) = self.resolve_workspace_root_and_record(ws_id).await?;
+        let read_root = root_path.clone();
+        let mut loaded = tokio::task::spawn_blocking(move || workspace_store::load_workspace(&read_root))
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("读取项目失败：{err}"),
+                    format!("Failed to load project: {err}"),
+                )
+            })??;
+        let target_slug = input
+            .env_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| record.active_env_slug.clone())
+            .or_else(|| loaded.project.environments.first().map(|e| e.slug.clone()))
+            .unwrap_or_else(|| "local".to_string());
+        let project_code = loaded.project.project.code.clone();
+        let scope = format!("project/{project_code}/env/{target_slug}");
+
+        let env_pos = loaded
+            .project
+            .environments
+            .iter()
+            .position(|e| e.slug == target_slug);
+        let existing_vars = env_pos
+            .map(|idx| loaded.project.environments[idx].variables.as_slice())
+            .unwrap_or(&[]);
+        let var_key = pick_non_colliding_env_key(&base_key, existing_vars, &self.inner.vault, &scope);
+        let secret_ref =
+            simmock_protocol::env_secret_ref("project", Some(&project_code), &target_slug, &var_key);
+
+        self.inner
+            .vault
+            .set_secret(&scope, &var_key, &input.secret_value)?;
+
+        let new_var = simmock_protocol::EnvVariableSpec {
+            key: var_key.clone(),
+            default_value: None,
+            is_secret: true,
+            description: desc,
+        };
+        if let Some(idx) = env_pos {
+            loaded.project.environments[idx].variables.push(new_var);
+        } else {
+            loaded.project.environments.push(EnvironmentSpec {
+                slug: target_slug.clone(),
+                name: target_slug.clone(),
+                scope: simmock_protocol::EnvironmentScope::Local,
+                is_default: target_slug == "local",
+                variables: vec![new_var],
+            });
+        }
+
+        let write_root = root_path.clone();
+        let tracker = self.inner.watcher.tracker();
+        let project_to_write = loaded.project.clone();
+        let save_res = tokio::task::spawn_blocking(move || {
+            workspace_store::save_workspace(&write_root, &project_to_write, Some(&tracker))
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存项目环境任务异常中断：{err}"),
+                format!("Project env save task panicked: {err}"),
+            )
+        })?;
+        if let Err(err) = save_res {
+            let _ = self.inner.vault.delete_secret(&scope, &var_key);
+            return Err(err);
+        }
+
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            if let Some(open) = guard.get_mut(&record.id) {
+                open.load_result.project = loaded.project;
+            }
+        }
+
+        Ok(AuthSecretStoreAndBindResponse {
+            expression: format!("${{env.{var_key}}}"),
+            var_key,
+            domain,
+            env_slug: target_slug,
+            secret_ref,
+        })
     }
 
     /// Executes a Personal Domain Data Bank operation with local runtime capture persistence.
@@ -8111,6 +8405,157 @@ fn parse_csv_preview(raw: &str, max_rows: usize) -> (Vec<String>, Vec<Vec<String
     }
 
     (headers.unwrap_or_default(), rows, has_more_rows)
+}
+
+/// Request payload for `auth_secret_store_and_bind`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthSecretStoreAndBindRequest {
+    /// `"personal"` or `"project"`.
+    pub domain: String,
+    /// Owning workspace/project ID (required when `domain == "project"`).
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Target environment slug (defaults to active env for project or `"local"` for personal).
+    #[serde(default)]
+    pub env_slug: Option<String>,
+    /// Preferred variable key (sanitized to uppercase `[A-Z0-9_]`, auto-suffixed on collision).
+    pub preferred_key: String,
+    /// Plaintext secret stored exclusively in OS Keychain / encrypted vault.
+    pub secret_value: String,
+    /// Optional description persisted alongside the placeholder entry in env JSON.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Response payload for `auth_secret_store_and_bind`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthSecretStoreAndBindResponse {
+    pub var_key: String,
+    pub expression: String,
+    pub domain: String,
+    pub env_slug: String,
+    pub secret_ref: String,
+}
+
+fn sanitize_auth_secret_var_key(raw: &str) -> Result<String, DesktopHostError> {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        return Err(DesktopHostError::invalid_input(
+            "凭据变量名不能为空",
+            "Secret variable key must not be empty",
+        ));
+    }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        Ok(format!("AUTH_{trimmed}"))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+fn pick_non_colliding_env_key(
+    base_key: &str,
+    existing_vars: &[simmock_protocol::EnvVariableSpec],
+    vault: &KeyringVault,
+    scope: &str,
+) -> String {
+    let existing_keys: BTreeSet<&str> = existing_vars.iter().map(|v| v.key.as_str()).collect();
+    if !existing_keys.contains(base_key) && !vault.has_secret(scope, base_key) {
+        return base_key.to_string();
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base_key}_{idx}");
+        if !existing_keys.contains(candidate.as_str()) && !vault.has_secret(scope, &candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn cleanup_removed_project_secrets(
+    vault: &KeyringVault,
+    project_code: &str,
+    prev: &SimMockProjectEnvelope,
+    next: &SimMockProjectEnvelope,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let next_envs: BTreeMap<&str, BTreeSet<&str>> = next
+        .environments
+        .iter()
+        .map(|e| {
+            (
+                e.slug.as_str(),
+                e.variables
+                    .iter()
+                    .filter(|v| v.is_secret)
+                    .map(|v| v.key.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    for env in &prev.environments {
+        let scope = format!("project/{project_code}/env/{}", env.slug);
+        match next_envs.get(env.slug.as_str()) {
+            None => warnings.extend(vault.delete_scope_secrets(&scope)),
+            Some(kept_vars) => {
+                for v in &env.variables {
+                    if v.is_secret && !kept_vars.contains(v.key.as_str()) {
+                        if let Err(err) = vault.delete_secret(&scope, &v.key) {
+                            warnings.push(format!("{scope}/{}: {}", v.key, err.message_en));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let next_sets: BTreeMap<&str, BTreeSet<&str>> = next
+        .bank
+        .sets
+        .iter()
+        .map(|s| {
+            (
+                s.slug.as_str(),
+                s.variables
+                    .iter()
+                    .filter(|v| v.is_secret)
+                    .map(|v| v.key.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    for set in &prev.bank.sets {
+        let scope = format!("project/{project_code}/bank-set/{}", set.slug);
+        match next_sets.get(set.slug.as_str()) {
+            None => warnings.extend(vault.delete_scope_secrets(&scope)),
+            Some(kept_vars) => {
+                for v in &set.variables {
+                    if v.is_secret && !kept_vars.contains(v.key.as_str()) {
+                        if let Err(err) = vault.delete_secret(&scope, &v.key) {
+                            warnings.push(format!("{scope}/{}: {}", v.key, err.message_en));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let next_ds: BTreeSet<&str> = next.bank.datasources.iter().map(|d| d.key.as_str()).collect();
+    for ds in &prev.bank.datasources {
+        if !next_ds.contains(ds.key.as_str()) {
+            let scope = format!("project/{project_code}/ds/{}", ds.key);
+            warnings.extend(vault.delete_scope_secrets(&scope));
+        }
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -13736,6 +14181,126 @@ service Greeter {
 
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         srv.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn auth_secret_store_and_bind_avoids_collisions_and_lifecycle_cleans_and_renames() {
+        let (temp, runtime) = setup_runtime().await;
+        let storage_root = temp.path().join("storage");
+        std::fs::create_dir_all(&storage_root).expect("create storage root");
+        runtime
+            .storage_change_root(&storage_root, false)
+            .await
+            .expect("set storage root");
+
+        // Personal domain: first bind gets API_TOKEN, second collides -> API_TOKEN_2.
+        let r1 = runtime
+            .auth_secret_store_and_bind(AuthSecretStoreAndBindRequest {
+                domain: "personal".to_string(),
+                workspace_id: None,
+                env_slug: Some("local".to_string()),
+                preferred_key: "api-token".to_string(),
+                secret_value: "secret-val-1".to_string(),
+                description: Some("First auth token".to_string()),
+            })
+            .await
+            .expect("bind 1");
+        assert_eq!(r1.var_key, "API_TOKEN");
+        assert_eq!(r1.expression, "${env.API_TOKEN}");
+        assert_eq!(r1.secret_ref, "personal/env/local/API_TOKEN");
+
+        let r2 = runtime
+            .auth_secret_store_and_bind(AuthSecretStoreAndBindRequest {
+                domain: "personal".to_string(),
+                workspace_id: None,
+                env_slug: Some("local".to_string()),
+                preferred_key: "api-token".to_string(),
+                secret_value: "secret-val-2".to_string(),
+                description: None,
+            })
+            .await
+            .expect("bind 2");
+        assert_eq!(r2.var_key, "API_TOKEN_2");
+        assert_eq!(r2.expression, "${env.API_TOKEN_2}");
+
+        // Env JSON must contain placeholders ONLY (never plaintext secret values!).
+        let env_raw =
+            std::fs::read_to_string(storage_root.join("environments/local.env.json"))
+                .expect("read personal local env");
+        assert!(!env_raw.contains("secret-val-1"));
+        assert!(!env_raw.contains("secret-val-2"));
+
+        // Rename personal env slug migrates Keychain slots cleanly.
+        let envs = runtime.personal_env_list().await.expect("list envs");
+        let mut renamed = envs
+            .environments
+            .into_iter()
+            .find(|e| e.slug == "local")
+            .unwrap();
+        renamed.slug = "local-renamed".to_string();
+        runtime
+            .personal_env_save_with_migration(renamed, Some("local".to_string()), None)
+            .await
+            .expect("rename env");
+        assert!(!runtime.vault().has_secret("personal/env/local", "API_TOKEN"));
+        assert_eq!(
+            runtime
+                .vault()
+                .get_secret_raw("personal/env/local-renamed", "API_TOKEN")
+                .unwrap()
+                .as_deref(),
+            Some("secret-val-1")
+        );
+
+        // Delete personal env cleans Keychain scope.
+        assert!(runtime
+            .personal_env_delete("local-renamed")
+            .await
+            .expect("delete renamed env"));
+        assert!(!runtime
+            .vault()
+            .has_secret("personal/env/local-renamed", "API_TOKEN"));
+
+        // Project domain bind + save_workspace_project removes deleted secret var from Keychain.
+        let ws_dir = temp.path().join("bind-proj");
+        let snap = runtime
+            .create_workspace(&ws_dir, "bind-proj", "Bind Proj", 0)
+            .await
+            .expect("create ws");
+        let pr = runtime
+            .auth_secret_store_and_bind(AuthSecretStoreAndBindRequest {
+                domain: "project".to_string(),
+                workspace_id: Some(snap.record.id.clone()),
+                env_slug: Some("local".to_string()),
+                preferred_key: "BEARER_KEY".to_string(),
+                secret_value: "proj-secret-9".to_string(),
+                description: None,
+            })
+            .await
+            .expect("project bind");
+        assert_eq!(pr.secret_ref, "project/bind-proj/env/local/BEARER_KEY");
+        assert!(runtime
+            .vault()
+            .has_secret("project/bind-proj/env/local", "BEARER_KEY"));
+
+        // Save project with BEARER_KEY removed -> Keychain slot cleaned automatically.
+        let mut updated_proj = runtime
+            .open_workspace(&ws_dir)
+            .await
+            .expect("reopen")
+            .project;
+        for env in &mut updated_proj.environments {
+            env.variables.retain(|v| v.key != "BEARER_KEY");
+        }
+        runtime
+            .save_workspace_project(&snap.record.id, updated_proj)
+            .await
+            .expect("save without BEARER_KEY");
+        assert!(!runtime
+            .vault()
+            .has_secret("project/bind-proj/env/local", "BEARER_KEY"));
+
         runtime.shutdown_all().await;
     }
 }

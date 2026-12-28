@@ -561,6 +561,8 @@ pub fn run() {
             let (keyring_vault, host_runtime, load_worker, capture_manager) =
                 tauri::async_runtime::block_on(async {
                     let vault = KeyringVault::with_data_dir(data_dir.clone());
+                    let vault_probe = vault.clone();
+                    let _ = tokio::task::spawn_blocking(move || vault_probe.probe_os_backend()).await;
                     let db = RuntimeDb::open(&data_dir.join("runtime.db")).await?;
                     if let Ok(profiles) = db.list_server_profiles().await {
                         let profile_ids: Vec<String> =
@@ -674,6 +676,9 @@ pub fn run() {
             commands::secret_set_slot,
             commands::secret_has_slot,
             commands::secret_delete_slot,
+            commands::keyring_get_status,
+            commands::keyring_migrate_fallback_to_os,
+            commands::auth_secret_store_and_bind,
             // Platform, Window, Dialog & Tray
             commands::get_platform_info,
             commands::set_window_theme_bg,

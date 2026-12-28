@@ -67,6 +67,8 @@ const STREAM_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub struct PlatformInfo {
     pub os: String,
     pub keyring_fallback_active: bool,
+    pub keyring_backend: String,
+    pub keychain_locked: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1302,10 +1304,47 @@ pub async fn secret_has(
 
 #[tauri::command]
 pub fn get_platform_info(vault: State<'_, KeyringVault>) -> Result<PlatformInfo, DesktopHostError> {
+    let status = vault.status();
     Ok(PlatformInfo {
         os: current_os_name().to_string(),
-        keyring_fallback_active: vault.is_fallback_active(),
+        keyring_fallback_active: status.fallback_active,
+        keyring_backend: status.backend,
+        keychain_locked: status.keychain_locked,
     })
+}
+
+/// Returns read-only Keychain backend diagnostics (active backend, lock state, fallback count).
+#[tauri::command]
+pub fn keyring_get_status(
+    vault: State<'_, KeyringVault>,
+) -> Result<crate::keyring::KeyringStatus, DesktopHostError> {
+    Ok(vault.status())
+}
+
+/// Attempts to migrate encrypted-file fallback secrets back into the OS Keychain.
+#[tauri::command]
+pub async fn keyring_migrate_fallback_to_os(
+    vault: State<'_, KeyringVault>,
+) -> Result<crate::keyring::VaultMigrationReport, DesktopHostError> {
+    let vault_owned = vault.inner().clone();
+    tokio::task::spawn_blocking(move || vault_owned.migrate_fallback_to_os_keyring())
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("迁移凭据回 OS 钥匙串任务异常中断：{err}"),
+                format!("Fallback-to-OS keyring migration task panicked: {err}"),
+            )
+        })?
+}
+
+/// Atomically stores an auth secret in OS Keychain under canonical `env_secret_ref` and appends
+/// the placeholder entry to the target environment JSON.
+#[tauri::command]
+pub async fn auth_secret_store_and_bind(
+    runtime: State<'_, DesktopHostRuntime>,
+    input: crate::host_runtime::AuthSecretStoreAndBindRequest,
+) -> Result<crate::host_runtime::AuthSecretStoreAndBindResponse, DesktopHostError> {
+    runtime.auth_secret_store_and_bind(input).await
 }
 
 #[tauri::command]
@@ -1989,8 +2028,12 @@ pub async fn personal_env_list(
 pub async fn personal_env_save(
     runtime: State<'_, DesktopHostRuntime>,
     env: EnvironmentSpec,
+    previous_slug: Option<String>,
+    renamed_keys: Option<BTreeMap<String, String>>,
 ) -> Result<EnvironmentSpec, DesktopHostError> {
-    runtime.personal_env_save(env).await
+    runtime
+        .personal_env_save_with_migration(env, previous_slug, renamed_keys)
+        .await
 }
 
 /// Deletes a Personal Domain environment by slug.
@@ -2016,8 +2059,12 @@ pub async fn personal_bank_set_list(
 pub async fn personal_bank_set_save(
     runtime: State<'_, DesktopHostRuntime>,
     set: BankVariableSetSpec,
+    previous_slug: Option<String>,
+    renamed_keys: Option<BTreeMap<String, String>>,
 ) -> Result<BankVariableSetSpec, DesktopHostError> {
-    runtime.personal_bank_set_save(set).await
+    runtime
+        .personal_bank_set_save_with_migration(set, previous_slug, renamed_keys)
+        .await
 }
 
 /// Deletes a Personal Domain Data Bank variable set (forbidding deletion of `global`).
