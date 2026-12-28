@@ -2525,7 +2525,7 @@ export default {
       lanEnabledNotice: '已切换为局域网监听（0.0.0.0），手机可接入',
       lanDisabledNotice: '已切回仅本机回环监听（127.0.0.1）',
       iosTitle: 'iOS 安装与信任步骤',
-      iosSteps: '1. 手机 Wi-Fi 配置手动 HTTP 代理指向本机 IP 与端口；2. 用 Safari 扫码下载描述文件并在设置中安装；3. 前往 通用 → 关于本机 → 证书信任设置，开启 MengDeck 根证书完全信任。',
+      iosSteps: '1. 手机 Wi-Fi 配置手动 HTTP 代理指向本机 IP 与端口；2. 用 Safari 扫码下载描述文件并在设置中安装；3. 前往 通用 → 关于本机 → 证书信任设置，开启 SimMock Local Proxy CA 根证书完全信任。',
       androidTitle: 'Android 安装步骤',
       androidSteps: '1. 手机 WLAN 配置手动代理指向本机 IP 与端口；2. 浏览器扫码下载 .crt 证书；3. 在系统设置 → 安全 → 安装证书（CA 证书）中导入；注意部分应用需配置网络安全策略才信任用户证书。',
     },

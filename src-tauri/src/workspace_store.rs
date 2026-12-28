@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use simmock_matcher::MatchType;
 use simmock_protocol::{
+    contains_pem_private_key_in_str, contains_smp_or_smu_token_in_json,
+    contains_smp_or_smu_token_in_str, has_non_templated_bearer_literal,
+    is_sensitive_request_key, strip_auth_scheme_prefixes, strip_template_placeholders,
     validate_bank_set_slug, validate_personal_space_secrets, validate_project_json_secrets,
     validate_project_secrets, ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry,
     BankSpec, BankVariableSetSpec, DataSourceSpec,
@@ -3128,146 +3131,8 @@ fn validate_datasources_secrets(datasources: &[DataSourceSpec]) -> Result<(), De
     validate_project_secrets(&probe).map_err(DesktopHostError::from)
 }
 
-const REQUEST_SENSITIVE_KEY_NAMES: [&str; 8] = [
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-    "x-simmock-token",
-    "x-auth-token",
-    "x-access-token",
-];
-
-const REQUEST_SENSITIVE_KEY_SUBSTRINGS: [&str; 8] = [
-    "secret",
-    "token",
-    "password",
-    "passwd",
-    "credential",
-    "api-key",
-    "api_key",
-    "apikey",
-];
-
-const AUTH_SCHEME_PREFIXES: [&str; 5] = ["bearer", "basic", "token", "apikey", "digest"];
-
 fn request_secret_forbidden_error(zh: impl Into<String>, en: impl Into<String>) -> DesktopHostError {
     DesktopHostError::new("desktop.request_secret_plaintext_forbidden", zh, en)
-}
-
-fn is_sensitive_request_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    REQUEST_SENSITIVE_KEY_NAMES.contains(&lower.as_str())
-        || REQUEST_SENSITIVE_KEY_SUBSTRINGS
-            .iter()
-            .any(|needle| lower.contains(needle))
-}
-
-fn strip_template_placeholders(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        if rest.starts_with("${") {
-            let after_prefix = &rest[2..];
-            let mut depth = 1usize;
-            let mut consumed = None;
-            for (idx, ch) in after_prefix.char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            consumed = Some(2 + idx + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(len) = consumed {
-                rest = &rest[len..];
-                continue;
-            }
-        } else if rest.starts_with("{{") {
-            if let Some(end_idx) = rest[2..].find("}}") {
-                rest = &rest[2 + end_idx + 2..];
-                continue;
-            }
-        }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
-}
-
-fn strip_auth_scheme_prefixes(input: &str) -> String {
-    let mut current = input.trim_start();
-    loop {
-        let lower = current.to_ascii_lowercase();
-        let mut matched_len = None;
-        for scheme in AUTH_SCHEME_PREFIXES {
-            if let Some(after) = lower.strip_prefix(scheme) {
-                if after.is_empty() || after.starts_with(char::is_whitespace) {
-                    matched_len = Some(scheme.len());
-                    break;
-                }
-            }
-        }
-        let Some(len) = matched_len else {
-            break;
-        };
-        current = current[len..].trim_start();
-    }
-    current.trim().to_string()
-}
-
-fn has_pem_private_key(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
-    upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY-----")
-}
-
-fn has_non_templated_bearer_literal(text: &str) -> bool {
-    let stripped = strip_template_placeholders(text);
-    let lower = stripped.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0usize;
-    while i + 7 <= bytes.len() {
-        if lower[i..].starts_with("bearer") {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let after = &lower[i + 6..];
-            if prev_ok && after.starts_with(char::is_whitespace) {
-                let tail = after.trim_start();
-                let token = tail
-                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-                    .next()
-                    .unwrap_or("");
-                if !token.is_empty() {
-                    return true;
-                }
-            }
-        }
-        let ch = lower[i..].chars().next().unwrap_or_default();
-        i += ch.len_utf8();
-    }
-    false
-}
-
-fn contains_smp_token_in_json(value: &Value) -> bool {
-    match value {
-        Value::String(s) => contains_raw_smp_token(s),
-        Value::Array(items) => items.iter().any(contains_smp_token_in_json),
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| contains_raw_smp_token(k) || contains_smp_token_in_json(v)),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
 }
 
 /// Validates that a desktop-local [`SavedRequestSpec`] contains zero plaintext secrets,
@@ -3282,7 +3147,7 @@ pub fn validate_saved_request_secrets(
             format!("Failed to serialize saved request for secret check: {err}"),
         )
     })?;
-    if contains_smp_token_in_json(&raw_val) {
+    if contains_smp_or_smu_token_in_json(&raw_val) {
         return Err(request_secret_forbidden_error(
             format!(
                 "请求 `{display_rel}` 中检测到明文 `smp_` 或 `smu_` 令牌，禁止落盘，请改用 `${{vars.TOKEN}}` 或系统钥匙串"
@@ -3335,7 +3200,7 @@ pub fn validate_saved_request_secrets(
         ("gRPC 消息体", "gRPC message", &req.grpc_message_json),
         ("WebSocket 消息", "WebSocket payload", &req.ws_send_text),
     ] {
-        if has_pem_private_key(text) {
+        if contains_pem_private_key_in_str(text) {
             return Err(request_secret_forbidden_error(
                 format!(
                     "请求 `{display_rel}` 的{field_zh}包含 PEM 私钥明文，禁止写入 `requests/`，请改用 `${{vars.*}}` 变量占位符"
@@ -3361,27 +3226,7 @@ pub fn validate_saved_request_secrets(
 }
 
 pub(crate) fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -> Result<(), DesktopHostError> {
-    match value {
-        Value::String(s) => validate_no_smp_tokens_in_str(s, display_rel),
-        Value::Array(items) => {
-            for item in items {
-                validate_no_smp_tokens_in_json(item, display_rel)?;
-            }
-            Ok(())
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                validate_no_smp_tokens_in_str(k, display_rel)?;
-                validate_no_smp_tokens_in_json(v, display_rel)?;
-            }
-            Ok(())
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
-    }
-}
-
-fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), DesktopHostError> {
-    if contains_raw_smp_token(text) {
+    if contains_smp_or_smu_token_in_json(value) {
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
             format!(
@@ -3395,34 +3240,19 @@ fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), De
     Ok(())
 }
 
-fn contains_raw_prefixed_token(input: &str, prefix: &str) -> bool {
-    let bytes = input.as_bytes();
-    let plen = prefix.len();
-    let mut i = 0;
-    while i + plen < bytes.len() {
-        if input[i..].starts_with(prefix) {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            if prev_ok {
-                let mut end = i + plen;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric()
-                        || matches!(bytes[end], b'.' | b'_' | b'-'))
-                {
-                    end += 1;
-                }
-                if end - (i + plen) >= 4 {
-                    return true;
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap_or_default();
-        i += ch.len_utf8();
+fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), DesktopHostError> {
+    if contains_smp_or_smu_token_in_str(text) {
+        return Err(DesktopHostError::new(
+            "protocol.secret_plaintext_forbidden",
+            format!(
+                "在 `{display_rel}` 中检测到明文 `smp_` 或 `smu_` 令牌，禁止写入或加载纯文本工作区"
+            ),
+            format!(
+                "Plaintext `smp_` or `smu_` token detected in `{display_rel}`; plaintext tokens are forbidden in workspace files"
+            ),
+        ));
     }
-    false
-}
-
-fn contains_raw_smp_token(input: &str) -> bool {
-    contains_raw_prefixed_token(input, "smp_") || contains_raw_prefixed_token(input, "smu_")
+    Ok(())
 }
 
 fn sanitize_logical_directory_segments(directory_path: &str) -> Result<Vec<String>, DesktopHostError> {

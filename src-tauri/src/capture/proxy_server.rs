@@ -4387,7 +4387,7 @@ mod tests {
 
         // 1b. Absolute-form request for non-self host on same port number must NOT be hijacked as /cert page.
         // We point a request at a non-loopback host with own_port (192.0.2.1:<proxy_port>): proxy must attempt
-        // to forward (erroring with 502 / invalid upstream) rather than returning 200 SimMock Root CA HTML.
+        // to forward (erroring with 502 / invalid upstream) rather than returning 200 MengDeck Root CA HTML.
         let mut hijack_stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let hijack_req = format!(
             "GET http://nonexistent.invalid:{proxy_port}/ HTTP/1.1\r\nHost: nonexistent.invalid:{proxy_port}\r\nConnection: close\r\n\r\n"

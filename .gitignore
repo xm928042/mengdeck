@@ -18,6 +18,7 @@ frontend/dist/
 
 # Rust / Tauri
 src-tauri/target/
+src-tauri/simmock-root-ca.crt
 
 # OS
 .DS_Store

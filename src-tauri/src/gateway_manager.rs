@@ -510,9 +510,13 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool, is_h2: 
 }
 
 fn parse_incoming_hop_fail_closed(headers: &HeaderMap) -> u32 {
-    let Some(raw) = headers.get(HEADER_X_SIMMOCK_HOP) else {
+    let mut values = headers.get_all(HEADER_X_SIMMOCK_HOP).iter();
+    let Some(raw) = values.next() else {
         return 0;
     };
+    if values.next().is_some() {
+        return u32::MAX;
+    }
     let Ok(text) = raw.to_str() else {
         return u32::MAX;
     };
@@ -747,4 +751,41 @@ async fn forward_stripped_request(
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers, false, false);
     Response::from_parts(resp_parts, resp_body.boxed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn parse_incoming_hop_fail_closed_rejects_duplicates_and_invalid_values() {
+        let empty = HeaderMap::new();
+        assert_eq!(parse_incoming_hop_fail_closed(&empty), 0);
+
+        let mut single = HeaderMap::new();
+        single.insert(HEADER_X_SIMMOCK_HOP, HeaderValue::from_static(" 2 "));
+        assert_eq!(parse_incoming_hop_fail_closed(&single), 2);
+
+        let mut dup_spoof = HeaderMap::new();
+        dup_spoof.append(HEADER_X_SIMMOCK_HOP, HeaderValue::from_static("0"));
+        dup_spoof.append(HEADER_X_SIMMOCK_HOP, HeaderValue::from_static("999"));
+        assert_eq!(parse_incoming_hop_fail_closed(&dup_spoof), u32::MAX);
+
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(HEADER_X_SIMMOCK_HOP, HeaderValue::from_static("0"));
+        dup_same.append(HEADER_X_SIMMOCK_HOP, HeaderValue::from_static("0"));
+        assert_eq!(parse_incoming_hop_fail_closed(&dup_same), u32::MAX);
+
+        let mut non_numeric = HeaderMap::new();
+        non_numeric.insert(HEADER_X_SIMMOCK_HOP, HeaderValue::from_static("abc"));
+        assert_eq!(parse_incoming_hop_fail_closed(&non_numeric), u32::MAX);
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            HEADER_X_SIMMOCK_HOP,
+            HeaderValue::from_bytes(&[0xff, 0xfe]).expect("raw bytes header"),
+        );
+        assert_eq!(parse_incoming_hop_fail_closed(&non_utf8), u32::MAX);
+    }
 }

@@ -1150,7 +1150,12 @@ impl ServerAuthManager {
         );
         body.insert(
             "base_hashes".to_string(),
-            serde_json::to_value(&base_hashes).unwrap_or_else(|_| json!({})),
+            serde_json::to_value(&base_hashes).map_err(|err| {
+                DesktopHostError::internal(
+                    format!("序列化个人空间基线哈希失败：{err}"),
+                    format!("Failed to encode personal sync base hashes: {err}"),
+                )
+            })?,
         );
         if let Some(strategy) = req
             .conflict_strategy
@@ -1240,10 +1245,7 @@ impl ServerAuthManager {
             })?;
         validate_personal_space_secrets(&merged_space).map_err(DesktopHostError::from)?;
 
-        let new_base_hashes: BTreeMap<String, String> = payload
-            .get("base_hashes")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let new_base_hashes = parse_remote_personal_base_hashes(&payload)?;
         let revision = payload
             .get("revision")
             .and_then(Value::as_str)
@@ -2029,7 +2031,13 @@ async fn load_personal_base_hashes(
     let Some(state) = db.get_personal_sync_state(profile_id).await? else {
         return Ok(BTreeMap::new());
     };
-    Ok(serde_json::from_str(&state.last_sync_hashes_json).unwrap_or_default())
+    serde_json::from_str(&state.last_sync_hashes_json).map_err(|err| {
+        DesktopHostError::new(
+            "desktop.sync_corrupt_baseline",
+            format!("个人空间同步基线哈希损坏，无法安全同步：{err}"),
+            format!("Corrupt personal sync baseline hashes; refusing to sync: {err}"),
+        )
+    })
 }
 
 fn build_profile_summary(
@@ -2577,6 +2585,28 @@ fn extract_project_pull_payload(raw: Value) -> Result<ParsedProjectPullPayload, 
     Ok((envelope, base_hashes, project_revision, remote_project_id))
 }
 
+fn parse_remote_personal_base_hashes(
+    payload: &Value,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let Some(val) = payload.get("base_hashes") else {
+        return Ok(BTreeMap::new());
+    };
+    if !val.is_object() {
+        return Err(DesktopHostError::new(
+            "desktop.sync_invalid_payload",
+            "远端个人空间同步响应的 `base_hashes` 必须为字符串映射对象",
+            "Remote personal sync response `base_hashes` must be a string map object",
+        ));
+    }
+    serde_json::from_value::<BTreeMap<String, String>>(val.clone()).map_err(|err| {
+        DesktopHostError::new(
+            "desktop.sync_invalid_payload",
+            format!("解析远端个人空间同步响应的 `base_hashes` 失败：{err}"),
+            format!("Failed to parse remote personal sync `base_hashes`: {err}"),
+        )
+    })
+}
+
 fn extract_personal_pull_payload(
     raw: Value,
 ) -> Result<(PersonalSpaceEnvelope, BTreeMap<String, String>, String), DesktopHostError> {
@@ -2595,10 +2625,7 @@ fn extract_personal_pull_payload(
             format!("Failed to deserialize remote personal space envelope: {err}"),
         )
     })?;
-    let base_hashes = raw
-        .get("base_hashes")
-        .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
-        .unwrap_or_default();
+    let base_hashes = parse_remote_personal_base_hashes(&raw)?;
     let revision = raw
         .get("revision")
         .and_then(Value::as_str)
@@ -4547,6 +4574,108 @@ mod tests {
         assert_eq!(err.code, "desktop.sync_corrupt_baseline");
         assert_eq!(create_hits.load(Ordering::SeqCst), 0);
         assert_eq!(push_hits.load(Ordering::SeqCst), 0);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn corrupt_personal_sync_base_hashes_fail_closed() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        fs::create_dir_all(storage_root.join("requests")).expect("requests dir");
+        fs::create_dir_all(storage_root.join("environments")).expect("envs dir");
+        let push_hits = Arc::new(AtomicUsize::new(0));
+        let push_hits_srv = Arc::clone(&push_hits);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, _body| {
+            let push_hits_srv = Arc::clone(&push_hits_srv);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "id": "u-personal-corrupt",
+                            "username": "alice",
+                            "display_name": "Alice"
+                        }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/personal/sync/push" {
+                    push_hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        let profile = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url,
+                    token: "smu_personal_corrupt_tok".to_string(),
+                    profile_name: Some("Personal Corrupt Server".to_string()),
+                    project_code: None,
+                    allow_insecure_http: false,
+                },
+            )
+            .await
+            .expect("login");
+
+        db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            profile_id: profile.id.clone(),
+            last_sync_hashes_json: "{}".to_string(),
+            last_revision: Some(1),
+            last_synced_at: Some(now_utc_rfc3339()),
+            updated_at: now_utc_rfc3339(),
+        })
+        .await
+        .expect("insert baseline personal sync state");
+        // Bypass write-time normalization to simulate a corrupted persisted SQLite baseline.
+        sqlx::query("UPDATE personal_sync_state SET last_sync_hashes_json = ? WHERE profile_id = ?")
+            .bind("{corrupt-json")
+            .bind(&profile.id)
+            .execute(db.pool())
+            .await
+            .expect("corrupt personal sync state row");
+
+        let push_err = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest::default(),
+            )
+            .await
+            .expect_err("corrupt personal base_hashes must fail closed on push");
+        assert_eq!(push_err.code, "desktop.sync_corrupt_baseline");
+        assert_eq!(push_hits.load(Ordering::SeqCst), 0);
+
+        sqlx::query("UPDATE personal_sync_state SET last_sync_hashes_json = ? WHERE profile_id = ?")
+            .bind(r#"{"env:local": 123}"#)
+            .bind(&profile.id)
+            .execute(db.pool())
+            .await
+            .expect("set non-string personal sync state row");
+        let non_str_err = load_personal_base_hashes(&db, &profile.id)
+            .await
+            .expect_err("non-string personal base_hashes must fail closed");
+        assert_eq!(non_str_err.code, "desktop.sync_corrupt_baseline");
+
+        for bad_hashes in [json!([]), json!(null), json!("bad"), json!({"req:1": 42})] {
+            let pull_err = extract_personal_pull_payload(json!({
+                "space": {
+                    "requests": [],
+                    "environments": [],
+                    "bank": {},
+                    "updated_at": ""
+                },
+                "base_hashes": bad_hashes,
+                "revision": "rev-1"
+            }))
+            .expect_err("corrupt remote personal base_hashes must fail closed");
+            assert_eq!(pull_err.code, "desktop.sync_invalid_payload");
+        }
 
         server_task.abort();
     }
