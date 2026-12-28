@@ -2181,6 +2181,14 @@ pub async fn local_project_publish(
     runtime.local_project_publish(trimmed).await
 }
 
+/// Pulls remote Personal Space and applies conflict-free 3-way merge to disk.
+#[tauri::command]
+pub async fn personal_sync_apply_pull(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<crate::server_auth::PersonalSyncApplyPullResponse, DesktopHostError> {
+    runtime.personal_sync_apply_pull().await
+}
+
 /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against disk.
 #[tauri::command]
 pub async fn personal_sync_pull_plan(

@@ -766,6 +766,7 @@ pub fn run() {
             commands::cloud_project_pull,
             commands::local_project_publish,
             commands::personal_sync_pull_plan,
+            commands::personal_sync_apply_pull,
             commands::personal_sync_commit_push,
         ])
         .build(tauri::generate_context!())

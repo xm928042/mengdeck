@@ -62,9 +62,9 @@ use crate::personal_domain::{
     self, PersonalBankSetsSnapshot, PersonalEnvsSnapshot, PersonalRequestsSnapshot, StorageStatus,
 };
 use crate::server_auth::{
-    CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
-    PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
-    PkceStartResult, ServerAuthManager, ServerProfileSummary, TokenLoginRequest,
+    CloudProjectListResponse, PasswordLoginRequest, PersonalSyncApplyPullResponse,
+    PersonalSyncPlanResponse, PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus,
+    PkceStartRequest, PkceStartResult, ServerAuthManager, ServerProfileSummary, TokenLoginRequest,
 };
 use crate::runtime_db::{
     DebugHistoryQuery, DebugHistoryRecord, MockProjectRecord, RuntimeDb, WorkspaceRecord,
@@ -3965,12 +3965,7 @@ impl DesktopHostRuntime {
         let _state = self.get_or_load_open_workspace(workspace_id).await?;
         let (base_url, clean_project_id) =
             self.validate_sync_endpoint(workspace_id, server_url, project_id).await?;
-        let token = self
-            .inner
-            .vault
-            .require_secret(token_secret_ref)
-            .await
-            .map_err(DesktopHostError::from)?;
+        let token = self.resolve_sync_token(token_secret_ref).await?;
         let secret_list = vec![token.clone()];
 
         let result = async {
@@ -4079,12 +4074,7 @@ impl DesktopHostRuntime {
 
         let (base_url, clean_project_id) =
             self.validate_sync_endpoint(workspace_id, server_url, project_id).await?;
-        let token = self
-            .inner
-            .vault
-            .require_secret(token_secret_ref)
-            .await
-            .map_err(DesktopHostError::from)?;
+        let token = self.resolve_sync_token(token_secret_ref).await?;
         let secret_list = vec![token.clone()];
 
         let mut push_project = state.load_result.project.clone();
@@ -5837,6 +5827,18 @@ impl DesktopHostRuntime {
         Ok(self.build_mock_project_summary(record).await)
     }
 
+    /// Pulls remote Personal Space and applies conflict-free 3-way merge to disk.
+    pub async fn personal_sync_apply_pull(
+        &self,
+    ) -> Result<PersonalSyncApplyPullResponse, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let storage_root = self.ensure_storage_root().await?;
+        self.inner
+            .server_auth
+            .personal_sync_apply_pull(&self.inner.db, &self.inner.vault, &storage_root)
+            .await
+    }
+
     /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against local disk.
     pub async fn personal_sync_pull_plan(
         &self,
@@ -6675,6 +6677,23 @@ impl DesktopHostRuntime {
         })
     }
 
+    async fn resolve_sync_token(&self, token_secret_ref: &str) -> Result<String, DesktopHostError> {
+        let trimmed = token_secret_ref.trim();
+        if trimmed.is_empty() || trimmed == "active-profile" {
+            let (_url, token) = self
+                .inner
+                .server_auth
+                .active_profile_url_and_token(&self.inner.db, &self.inner.vault)
+                .await?;
+            return Ok(token);
+        }
+        self.inner
+            .vault
+            .require_secret(trimmed)
+            .await
+            .map_err(DesktopHostError::from)
+    }
+
     async fn validate_sync_endpoint(
         &self,
         workspace_id: &str,
@@ -6688,6 +6707,33 @@ impl DesktopHostRuntime {
                 format!("Invalid remote SimMock Server URL: {err}"),
             )
         })?;
+
+        if let Ok(Some(ws_rec)) = self.inner.db.get_workspace(workspace_id).await {
+            if let Some(bound_raw) = ws_rec
+                .remote_server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let req_norm = parsed.as_str().trim_end_matches('/');
+                let bound_norm = Url::parse(bound_raw)
+                    .map(|u| u.as_str().trim_end_matches('/').to_string())
+                    .unwrap_or_else(|_| bound_raw.trim_end_matches('/').to_string());
+                if !req_norm.eq_ignore_ascii_case(&bound_norm) {
+                    return Err(DesktopHostError::new(
+                        "desktop.remote_server_mismatch",
+                        format!(
+                            "目标服务端地址 `{req_norm}` 与项目已绑定的 `{bound_norm}` 不一致，已阻止跨服同步"
+                        ),
+                        format!(
+                            "Target server URL `{}` does not match bound `{}`; cross-server sync blocked",
+                            sanitize_ascii(req_norm),
+                            sanitize_ascii(&bound_norm)
+                        ),
+                    ));
+                }
+            }
+        }
 
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(DesktopHostError::invalid_input(
@@ -13634,6 +13680,62 @@ service Greeter {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "main HTTP request must NOT fire when pre_steps fail");
 
         server_task.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_pull_and_push_block_mismatched_remote_server_url_before_http() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("mismatch-sync-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "mismatch-ws", "Mismatch WS", 9211)
+            .await
+            .expect("create workspace");
+
+        let mut rec = snap.record.clone();
+        rec.remote_server_url = Some("https://server-a.example.com".to_string());
+        rec.remote_project_id = Some("proj-a".to_string());
+        runtime
+            .db()
+            .upsert_workspace(&rec)
+            .await
+            .expect("bind remote server A");
+
+        runtime
+            .vault()
+            .set_secret("server-sync", "token", "smp_mismatch_tok")
+            .expect("save token");
+
+        // Bind a local listener to prove zero HTTP calls occur on mismatch.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+
+        let wrong_url = format!("http://{addr}");
+        let pull_err = runtime
+            .sync_pull_from_server(&rec.id, &wrong_url, "proj-a", "server-sync/token")
+            .await
+            .expect_err("pull mismatch must be blocked");
+        assert_eq!(pull_err.code, "desktop.remote_server_mismatch");
+
+        let push_err = runtime
+            .sync_push_to_server(&rec.id, &wrong_url, "proj-a", "server-sync/token", false)
+            .await
+            .expect_err("push mismatch must be blocked");
+        assert_eq!(push_err.code, "desktop.remote_server_mismatch");
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        srv.abort();
         runtime.shutdown_all().await;
     }
 }
