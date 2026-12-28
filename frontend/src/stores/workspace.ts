@@ -6,7 +6,7 @@ import type {
   AssetManifestEntry,
   BankOperationSpec,
   BankSpec,
-  BankVariableScope,
+  BankVariableSetSpec,
   BankVariableSpec,
   DataSourceSpec,
   DesktopHostError,
@@ -23,7 +23,11 @@ import type {
   WorkspaceSummary,
 } from '../types/host.ts'
 import { cloneValue, computeApiKey, defaultMethodForProtocol } from '../utils/apiDraft.ts'
-import { isValidEntityKey, isValidEnvSlug } from '../utils/envBankDraft.ts'
+import {
+  isValidBankSetSlug,
+  isValidEntityKey,
+  isValidEnvSlug,
+} from '../utils/envBankDraft.ts'
 import { formatHostError, isPortInUseError, parseHostError } from '../utils/hostError.ts'
 import { joinStoragePath } from '../utils/mockHub.ts'
 import { duplicateLoadPlanSpec } from '../utils/loadDraft.ts'
@@ -171,10 +175,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return bank
       ? {
           datasources: [...bank.datasources],
-          variables: [...bank.variables],
-          operations: [...bank.operations],
+          sets: [...(bank.sets ?? [])],
         }
-      : { datasources: [], variables: [], operations: [] }
+      : { datasources: [], sets: [] }
   })
 
   const activeScenarios = computed<ScenarioSpec[]>(() =>
@@ -768,92 +771,179 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!draftProject.value) return false
     const idx = draftProject.value.bank.datasources.findIndex((item) => item.key === key)
     if (idx < 0) return false
-    if (draftProject.value.bank.datasources[idx].managed_by_server) {
+    const targetDs = draftProject.value.bank.datasources[idx]
+    if (targetDs.managed_by_server) {
       return false
     }
+    const dsKey = targetDs.key
     mutateDraftProject((project) => {
       project.bank.datasources.splice(idx, 1)
+      // Cascade-remove operations referencing the deleted datasource across all sets.
+      for (const set of project.bank.sets ?? []) {
+        set.operations = (set.operations ?? []).filter(
+          (op) => op.op_type === 'http_call' || op.datasource_key !== dsKey,
+        )
+      }
     })
     return true
   }
 
-  function upsertBankVariable(
-    variable: BankVariableSpec,
-    originalComposite?: { scope: BankVariableScope; api_key: string | null; key: string },
-  ): BankVariableSpec | null {
+  function ensureGlobalBankSet(): BankVariableSetSpec | null {
     if (!draftProject.value) return null
-    const key = variable.key.trim()
-    if (!isValidEntityKey(key)) return null
-    const nextApiKey = variable.scope === 'api' ? variable.api_key?.trim() || null : null
-    const target = originalComposite ?? { scope: variable.scope, api_key: nextApiKey, key }
-    const matchesTarget = (
-      item: BankVariableSpec,
-      comp: { scope: BankVariableScope; api_key: string | null; key: string },
-    ): boolean =>
-      item.scope === comp.scope &&
-      (item.api_key ?? null) === (comp.api_key ?? null) &&
-      item.key === comp.key
+    const existing = (draftProject.value.bank.sets ?? []).find((s) => s.slug === 'global')
+    if (existing) return existing
+    const created: BankVariableSetSpec = {
+      slug: 'global',
+      name: 'Global Variables',
+      description: 'Built-in global variable set',
+      is_builtin: true,
+      variables: [],
+      operations: [],
+    }
+    mutateDraftProject((project) => {
+      if (!Array.isArray(project.bank.sets)) project.bank.sets = []
+      if (!project.bank.sets.some((s) => s.slug === 'global')) {
+        project.bank.sets.unshift(cloneValue(created))
+      }
+    })
+    return created
+  }
 
-    const existingIdx = draftProject.value.bank.variables.findIndex((item) =>
-      matchesTarget(item, target),
-    )
-    const nextComp = { scope: variable.scope, api_key: nextApiKey, key }
-    const hasCollision = draftProject.value.bank.variables.some(
-      (item, idx) => idx !== existingIdx && matchesTarget(item, nextComp),
-    )
+  function upsertBankSet(
+    set: BankVariableSetSpec,
+    originalSlug?: string,
+  ): BankVariableSetSpec | null {
+    if (!draftProject.value) return null
+    const slug = set.slug.trim()
+    if (!isValidBankSetSlug(slug)) return null
+    const targetSlug = originalSlug?.trim() || slug
+    const sets = draftProject.value.bank.sets ?? []
+    const existingIdx = sets.findIndex((item) => item.slug === targetSlug)
+    if (existingIdx >= 0 && sets[existingIdx].slug === 'global' && slug !== 'global') {
+      return null
+    }
+    const hasCollision = sets.some((item, idx) => idx !== existingIdx && item.slug === slug)
     if (hasCollision) return null
 
-    const cloned = cloneValue(variable)
-    cloned.key = key
-    cloned.name = cloned.name.trim() || key
-    cloned.api_key = nextApiKey
-    if (cloned.is_secret) {
-      cloned.value = null
-    }
+    const cloned = cloneValue(set)
+    cloned.slug = slug
+    cloned.name = cloned.name.trim() || slug
+    cloned.is_builtin = slug === 'global'
+    cloned.variables = (cloned.variables ?? []).map((v) =>
+      v.is_secret ? { ...v, value: null } : v,
+    )
+    cloned.operations = cloned.operations ?? []
 
     mutateDraftProject((project) => {
+      if (!Array.isArray(project.bank.sets)) project.bank.sets = []
       if (existingIdx >= 0) {
-        project.bank.variables.splice(existingIdx, 1, cloned)
+        project.bank.sets.splice(existingIdx, 1, cloned)
       } else {
-        project.bank.variables.push(cloned)
+        project.bank.sets.push(cloned)
       }
     })
     return cloned
   }
 
-  function deleteBankVariable(
-    scope: BankVariableScope,
-    apiKey: string | null,
-    key: string,
-  ): boolean {
+  function deleteBankSet(slug: string): boolean {
     if (!draftProject.value) return false
-    const idx = draftProject.value.bank.variables.findIndex(
-      (item) =>
-        item.scope === scope &&
-        (item.api_key ?? null) === (apiKey ?? null) &&
-        item.key === key,
-    )
-    if (idx < 0) return false
+    const clean = slug.trim()
+    if (!clean || clean === 'global') return false
+    const sets = draftProject.value.bank.sets ?? []
+    const idx = sets.findIndex((item) => item.slug === clean)
+    if (idx < 0 || sets[idx].is_builtin) return false
     mutateDraftProject((project) => {
-      project.bank.variables.splice(idx, 1)
+      project.bank.sets.splice(idx, 1)
+    })
+    return true
+  }
+
+  function upsertBankVariable(
+    setSlug: string,
+    variable: BankVariableSpec,
+    originalKey?: string,
+  ): BankVariableSpec | null {
+    if (!draftProject.value) return null
+    const slug = setSlug.trim() || 'global'
+    const key = variable.key.trim()
+    if (!isValidEntityKey(key)) return null
+    const sets = draftProject.value.bank.sets ?? []
+    const setIdx = sets.findIndex((s) => s.slug === slug)
+    if (setIdx < 0 && slug !== 'global') return null
+
+    const targetKey = originalKey?.trim() || key
+    const existingIdx =
+      setIdx >= 0 ? sets[setIdx].variables.findIndex((item) => item.key === targetKey) : -1
+    const hasCollision =
+      setIdx >= 0 &&
+      sets[setIdx].variables.some((item, idx) => idx !== existingIdx && item.key === key)
+    if (hasCollision) return null
+
+    const cloned = cloneValue(variable)
+    cloned.key = key
+    cloned.name = cloned.name.trim() || key
+    if (cloned.is_secret) {
+      cloned.value = null
+    }
+
+    mutateDraftProject((project) => {
+      if (!Array.isArray(project.bank.sets)) project.bank.sets = []
+      let targetSet = project.bank.sets.find((s) => s.slug === slug)
+      if (!targetSet && slug === 'global') {
+        targetSet = {
+          slug: 'global',
+          name: 'Global Variables',
+          description: 'Built-in global variable set',
+          is_builtin: true,
+          variables: [],
+          operations: [],
+        }
+        project.bank.sets.unshift(targetSet)
+      }
+      if (!targetSet) return
+      if (existingIdx >= 0) {
+        targetSet.variables.splice(existingIdx, 1, cloned)
+      } else {
+        targetSet.variables.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteBankVariable(setSlug: string, key: string): boolean {
+    if (!draftProject.value) return false
+    const slug = setSlug.trim() || 'global'
+    const setIdx = (draftProject.value.bank.sets ?? []).findIndex((s) => s.slug === slug)
+    if (setIdx < 0) return false
+    const varIdx = draftProject.value.bank.sets[setIdx].variables.findIndex(
+      (item) => item.key === key,
+    )
+    if (varIdx < 0) return false
+    mutateDraftProject((project) => {
+      project.bank.sets[setIdx].variables.splice(varIdx, 1)
     })
     return true
   }
 
   function upsertBankOperation(
+    setSlug: string,
     op: BankOperationSpec,
     originalKey?: string,
   ): BankOperationSpec | null {
     if (!draftProject.value) return null
+    const slug = setSlug.trim() || 'global'
     const key = op.key.trim()
     if (!isValidEntityKey(key)) return null
+    const sets = draftProject.value.bank.sets ?? []
+    const setIdx = sets.findIndex((s) => s.slug === slug)
+    if (setIdx < 0 && slug !== 'global') return null
+
     const targetKey = originalKey?.trim() || key
-    const existingIdx = draftProject.value.bank.operations.findIndex(
-      (item) => item.key === targetKey,
-    )
-    const hasCollision = draftProject.value.bank.operations.some(
-      (item, idx) => idx !== existingIdx && item.key === key,
-    )
+    const existingIdx =
+      setIdx >= 0 ? sets[setIdx].operations.findIndex((item) => item.key === targetKey) : -1
+    const hasCollision =
+      setIdx >= 0 &&
+      sets[setIdx].operations.some((item, idx) => idx !== existingIdx && item.key === key)
     if (hasCollision) return null
 
     const cloned = cloneValue(op)
@@ -861,21 +951,40 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     cloned.name = cloned.name.trim() || key
 
     mutateDraftProject((project) => {
+      if (!Array.isArray(project.bank.sets)) project.bank.sets = []
+      let targetSet = project.bank.sets.find((s) => s.slug === slug)
+      if (!targetSet && slug === 'global') {
+        targetSet = {
+          slug: 'global',
+          name: 'Global Variables',
+          description: 'Built-in global variable set',
+          is_builtin: true,
+          variables: [],
+          operations: [],
+        }
+        project.bank.sets.unshift(targetSet)
+      }
+      if (!targetSet) return
       if (existingIdx >= 0) {
-        project.bank.operations.splice(existingIdx, 1, cloned)
+        targetSet.operations.splice(existingIdx, 1, cloned)
       } else {
-        project.bank.operations.push(cloned)
+        targetSet.operations.push(cloned)
       }
     })
     return cloned
   }
 
-  function deleteBankOperation(key: string): boolean {
+  function deleteBankOperation(setSlug: string, key: string): boolean {
     if (!draftProject.value) return false
-    const idx = draftProject.value.bank.operations.findIndex((item) => item.key === key)
-    if (idx < 0) return false
+    const slug = setSlug.trim() || 'global'
+    const setIdx = (draftProject.value.bank.sets ?? []).findIndex((s) => s.slug === slug)
+    if (setIdx < 0) return false
+    const opIdx = draftProject.value.bank.sets[setIdx].operations.findIndex(
+      (item) => item.key === key,
+    )
+    if (opIdx < 0) return false
     mutateDraftProject((project) => {
-      project.bank.operations.splice(idx, 1)
+      project.bank.sets[setIdx].operations.splice(opIdx, 1)
     })
     return true
   }
@@ -1132,24 +1241,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
       }
 
-      const bankVarKey = (v: { scope: string; api_key: string | null; key: string }): string =>
-        `${v.scope}\0${v.api_key ?? ''}\0${v.key}`
-      const existingVarKeys = new Set(project.bank.variables.map(bankVarKey))
-      for (const variable of report.project.bank.variables) {
-        const composite = bankVarKey(variable)
-        if (!existingVarKeys.has(composite)) {
-          existingVarKeys.add(composite)
-          project.bank.variables.push(cloneValue(variable))
-          outcome.addedBankVariables += 1
+      if (!Array.isArray(project.bank.sets)) project.bank.sets = []
+      for (const incomingSet of report.project.bank.sets ?? []) {
+        let targetSet = project.bank.sets.find((s) => s.slug === incomingSet.slug)
+        if (!targetSet) {
+          targetSet = {
+            slug: incomingSet.slug,
+            name: incomingSet.name,
+            description: incomingSet.description,
+            is_builtin: incomingSet.slug === 'global',
+            variables: [],
+            operations: [],
+          }
+          project.bank.sets.push(targetSet)
         }
-      }
-
-      const existingOpKeys = new Set(project.bank.operations.map((op) => op.key))
-      for (const op of report.project.bank.operations) {
-        if (!existingOpKeys.has(op.key)) {
-          existingOpKeys.add(op.key)
-          project.bank.operations.push(cloneValue(op))
-          outcome.addedBankOperations += 1
+        const existingVarKeys = new Set(targetSet.variables.map((v) => v.key))
+        for (const variable of incomingSet.variables ?? []) {
+          if (!existingVarKeys.has(variable.key)) {
+            existingVarKeys.add(variable.key)
+            targetSet.variables.push(cloneValue(variable))
+            outcome.addedBankVariables += 1
+          }
+        }
+        const existingOpKeys = new Set(targetSet.operations.map((op) => op.key))
+        for (const op of incomingSet.operations ?? []) {
+          if (!existingOpKeys.has(op.key)) {
+            existingOpKeys.add(op.key)
+            targetSet.operations.push(cloneValue(op))
+            outcome.addedBankOperations += 1
+          }
         }
       }
 
@@ -1511,6 +1631,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setDefaultEnvironment,
     upsertDatasource,
     deleteDatasource,
+    ensureGlobalBankSet,
+    upsertBankSet,
+    deleteBankSet,
     upsertBankVariable,
     deleteBankVariable,
     upsertBankOperation,

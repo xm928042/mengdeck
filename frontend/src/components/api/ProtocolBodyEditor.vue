@@ -60,7 +60,6 @@ const props = defineProps<{
   workspaceId: string | null
   envSlug: string | null
   theme: 'dark' | 'light'
-  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -838,7 +837,6 @@ onBeforeUnmount(() => {
                     :model-value="item.row.key"
                     :placeholder="t('api.keyPlaceholder')"
                     :aria-label="t('api.keyPlaceholder')"
-                    :interface-vars="interfaceVars"
                     scene="outbound_request"
                     @update:model-value="handleMultipartCellUpdate(item, { key: $event })"
                   />
@@ -860,7 +858,6 @@ onBeforeUnmount(() => {
                     :model-value="item.row.value"
                     :placeholder="t('api.valuePlaceholder')"
                     :aria-label="t('api.valuePlaceholder')"
-                    :interface-vars="interfaceVars"
                     scene="outbound_request"
                     @update:model-value="handleMultipartCellUpdate(item, { value: $event })"
                   />
@@ -940,7 +937,6 @@ onBeforeUnmount(() => {
         :show-secret-hint="true"
         :show-clear="false"
         :allow-bulk-edit="true"
-        :interface-vars="interfaceVars"
         @clear="handleFormRowsClear"
         @update:model-value="handleFormRowsUpdate"
       />
@@ -1217,7 +1213,6 @@ onBeforeUnmount(() => {
         <KvTableEditor
           :model-value="state.grpcMetadata"
           :show-secret-hint="true"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="
             (rows) => {
@@ -1301,7 +1296,6 @@ onBeforeUnmount(() => {
           textarea-class="sm-textarea sm-mono"
           :model-value="state.wsSendText"
           :placeholder="t('api.wsSendPlaceholder')"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="
             (val) => {

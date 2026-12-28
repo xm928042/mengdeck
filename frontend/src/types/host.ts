@@ -3,9 +3,11 @@
 
 import type {
   AssertionSpec,
+  BankHttpConfigSpec,
   BankOperationSpec,
   BankOperationType,
   BankSpec,
+  BankVariableSetSpec,
   BankVariableSpec,
   BilingualError,
   DataSourceType,
@@ -20,6 +22,7 @@ import type {
   MatchOperator,
   ProtocolKind,
   ScenarioStepKind,
+  ScenarioStepSpec,
   SimMockProjectEnvelope,
   SyncPlan,
   WsFrameType,
@@ -30,10 +33,11 @@ export type {
   AssertionSpec,
   AssetKind,
   AssetManifestEntry,
+  BankHttpConfigSpec,
   BankOperationSpec,
   BankOperationType,
   BankSpec,
-  BankVariableScope,
+  BankVariableSetSpec,
   BankVariableSpec,
   BilingualError,
   CaptureRuleSpec,
@@ -350,6 +354,8 @@ export interface SavedRequestSpec {
   ws_frame_type: WsFrameType
   assertions: AssertionSpec[]
   extract_rules?: RequestExtractRuleSpec[]
+  pre_steps?: ScenarioStepSpec[]
+  post_steps?: ScenarioStepSpec[]
   settings?: RequestSettingsSpec
   description: string
 }
@@ -1399,15 +1405,6 @@ export interface MockProjectCreateParams {
   defaultPort?: number | null
   standalonePort?: number | null
   standaloneKeepPrefix?: boolean | null
-}
-
-export interface BankVariableSetSpec {
-  slug: string
-  name: string
-  description: string
-  is_builtin: boolean
-  variables: BankVariableSpec[]
-  operations: BankOperationSpec[]
 }
 
 export interface PersonalRequestsSnapshot {

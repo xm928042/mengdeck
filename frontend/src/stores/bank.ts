@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   BankOperationResult,
+  BankVariableSetSpec,
   DataSourceHealthReport,
   DesktopHostError,
   JsonValue,
@@ -27,12 +28,114 @@ export const useBankStore = defineStore('bank', () => {
   const opVarsDraftByKey = ref<Record<string, string>>({})
   const lastError = ref<DesktopHostError | null>(null)
 
+  // Personal Domain variable sets & operations
+  const bankMode = ref<'workspace' | 'personal'>('workspace')
+  const personalSets = ref<BankVariableSetSpec[]>([])
+  const personalLoading = ref(false)
+  const personalSaving = ref(false)
+  const personalError = ref<DesktopHostError | null>(null)
+
   function setClient(customClient: HostClient): void {
     client = customClient
   }
 
   function clearError(): void {
     lastError.value = null
+    personalError.value = null
+  }
+
+  function setBankMode(mode: 'workspace' | 'personal'): void {
+    bankMode.value = mode
+  }
+
+  async function refreshPersonalSets(): Promise<BankVariableSetSpec[]> {
+    personalLoading.value = true
+    personalError.value = null
+    try {
+      const list = await client.personalBankSetList()
+      personalSets.value = list
+      return list
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return personalSets.value
+    } finally {
+      personalLoading.value = false
+    }
+  }
+
+  async function savePersonalSet(set: BankVariableSetSpec): Promise<BankVariableSetSpec | null> {
+    personalSaving.value = true
+    personalError.value = null
+    try {
+      const sanitized: BankVariableSetSpec = {
+        ...set,
+        variables: (set.variables ?? []).map((v) =>
+          v.is_secret ? { ...v, value: null } : v,
+        ),
+        operations: set.operations ?? [],
+      }
+      const saved = await client.personalBankSetSave(sanitized)
+      await refreshPersonalSets()
+      return saved
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return null
+    } finally {
+      personalSaving.value = false
+    }
+  }
+
+  async function deletePersonalSet(slug: string): Promise<boolean> {
+    if (slug.trim() === 'global') {
+      personalError.value = {
+        code: 'desktop.builtin_bank_set_protected',
+        message_zh: '内置 global 变量集不允许删除',
+        message_en: 'Built-in global variable set cannot be deleted',
+      }
+      return false
+    }
+    personalSaving.value = true
+    personalError.value = null
+    try {
+      const ok = await client.personalBankSetDelete(slug)
+      if (ok) await refreshPersonalSets()
+      return ok
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return false
+    } finally {
+      personalSaving.value = false
+    }
+  }
+
+  async function runPersonalOperation(
+    setSlug: string,
+    operationKey: string,
+    envSlug?: string | null,
+    extraVars?: Record<string, JsonValue>,
+  ): Promise<BankOperationResult | null> {
+    const key = `${setSlug}:${operationKey}`
+    executingByKey.value = { ...executingByKey.value, [key]: true }
+    execErrorByKey.value = { ...execErrorByKey.value, [key]: null }
+    personalError.value = null
+    try {
+      const result = await client.personalBankOpRun(
+        setSlug,
+        operationKey,
+        envSlug ?? null,
+        extraVars ?? null,
+      )
+      execResultByKey.value = { ...execResultByKey.value, [key]: result }
+      await refreshPersonalSets()
+      return result
+    } catch (err: unknown) {
+      const parsed = parseHostError(err)
+      execErrorByKey.value = { ...execErrorByKey.value, [key]: parsed }
+      personalError.value = parsed
+      return null
+    } finally {
+      executingByKey.value = { ...executingByKey.value, [key]: false }
+    }
   }
 
   function resetForWorkspace(): void {
@@ -174,8 +277,18 @@ export const useBankStore = defineStore('bank', () => {
     execErrorByKey,
     opVarsDraftByKey,
     lastError,
+    bankMode,
+    personalSets,
+    personalLoading,
+    personalSaving,
+    personalError,
     setClient,
     clearError,
+    setBankMode,
+    refreshPersonalSets,
+    savePersonalSet,
+    deletePersonalSet,
+    runPersonalOperation,
     resetForWorkspace,
     setOpVarsDraft,
     testDatasource,

@@ -12,7 +12,6 @@ import VarInput from '../common/VarInput.vue'
 const props = defineProps<{
   modelValue: RequestAuthSpec
   envSlug: string | null
-  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -104,7 +103,6 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           input-class="sm-input sm-mono auth-input"
           :model-value="modelValue.token"
           placeholder="${vars.API_TOKEN}"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="updateAuth({ token: $event })"
         />
@@ -119,7 +117,6 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           input-class="sm-input sm-mono auth-input"
           :model-value="modelValue.username"
           placeholder="admin"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="updateAuth({ username: $event })"
         />
@@ -132,7 +129,6 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           input-class="sm-input sm-mono auth-input"
           :model-value="modelValue.password"
           placeholder="${vars.BASIC_PASSWORD}"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="updateAuth({ password: $event })"
         />
@@ -147,7 +143,6 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           input-class="sm-input sm-mono auth-input"
           :model-value="modelValue.api_key_name"
           placeholder="X-API-Key"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="updateAuth({ api_key_name: $event })"
         />
@@ -159,7 +154,6 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           input-class="sm-input sm-mono auth-input"
           :model-value="modelValue.api_key_value"
           placeholder="${vars.API_KEY}"
-          :interface-vars="interfaceVars"
           scene="outbound_request"
           @update:model-value="updateAuth({ api_key_value: $event })"
         />

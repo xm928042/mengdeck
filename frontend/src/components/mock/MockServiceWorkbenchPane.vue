@@ -233,8 +233,15 @@ const availableApiKeys = computed<string[]>(() =>
 )
 
 const availableBankOps = computed<string[]>(() =>
-  (workspace.draftProject?.bank.operations ?? []).map((op) => op.key),
+  (workspace.draftProject?.bank.sets ?? []).flatMap((set) =>
+    (set.operations ?? []).map((op) => op.key),
+  ),
 )
+
+const availableSetSlugs = computed<string[]>(() => {
+  const slugs = (workspace.draftProject?.bank.sets ?? []).map((set) => set.slug)
+  return slugs.includes('global') ? slugs : ['global', ...slugs]
+})
 
 const upstreamProxy = computed<UpstreamProxySpec>(() => {
   const existing = workspace.draftProject?.project.upstream_proxy
@@ -785,6 +792,7 @@ onBeforeUnmount(() => {
             :title="t('api.preStepsTitle')"
             :available-api-keys="availableApiKeys"
             :available-bank-ops="availableBankOps"
+            :available-set-slugs="availableSetSlugs"
             @update:model-value="handleUpdatePreSteps"
           />
           <StepPipelineEditor
@@ -792,6 +800,7 @@ onBeforeUnmount(() => {
             :title="t('api.postStepsTitle')"
             :available-api-keys="availableApiKeys"
             :available-bank-ops="availableBankOps"
+            :available-set-slugs="availableSetSlugs"
             @update:model-value="handleUpdatePostSteps"
           />
         </div>

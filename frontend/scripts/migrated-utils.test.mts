@@ -24,7 +24,7 @@ import {
   LANG_ID,
   disposeTplCompletion,
   registerTplCompletion,
-  setCompletionCaptureVars,
+  setCompletionVarSets,
   setCompletionWorkspaceVars,
 } from '../src/utils/tplCompletionProvider.ts'
 import { setLocale } from '../src/i18n/index.ts'
@@ -87,7 +87,7 @@ test('fnText, tplCompletion, and tplCompletionProvider generate desktop template
   assert.equal(fnSignatureOf(fnMeta), 'faker_name()')
   assert.equal(fnDescriptionOf(fnMeta), 'Generate a random name')
 
-  assert.deepEqual(matchVarsPrefix('vars.global.tok'), { level: 'members', ns: 'global', typed: 'tok' })
+  assert.deepEqual(matchVarsPrefix('vars.global.tok'), { level: 'members', setSlug: 'global', typed: 'tok' })
   assert.equal(memberExprAt('faker.city'), 'faker.city')
   assert.deepEqual(typedReplaceRange(2, 15, 'tok'), {
     startLineNumber: 2,
@@ -133,7 +133,7 @@ test('fnText, tplCompletion, and tplCompletionProvider generate desktop template
   assert.equal(firstReg, true)
   assert.equal(registeredLang, LANG_ID)
   setCompletionWorkspaceVars([{ name: 'base_token', description: 'Auth token' }])
-  setCompletionCaptureVars(['user_id'])
+  setCompletionVarSets([{ slug: 'checkout_ctx', name: 'Checkout', variables: [{ name: 'user_id' }] }])
 
   const result = await providerObj.provideCompletionItems(
     { getLineContent: () => '"token": "${vars.global.ba"' },

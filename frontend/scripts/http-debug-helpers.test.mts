@@ -108,13 +108,13 @@ test('parseBulkKvText and serializeBulkKvText roundtrip disabled rows', () => {
 })
 
 test('parseBulkKvText and serializeBulkKvText preserve empty-key rows and split on first delimiter', () => {
-  const emptyKeyRow = [createKvRow('', '${vars.interface.bank_varasd}${}', true)]
+  const emptyKeyRow = [createKvRow('', '${vars.checkout_ctx.bank_varasd}${}', true)]
   const serialized = serializeBulkKvText(emptyKeyRow)
-  assert.equal(serialized, ': ${vars.interface.bank_varasd}${}')
+  assert.equal(serialized, ': ${vars.checkout_ctx.bank_varasd}${}')
   const roundtripped = parseBulkKvText(serialized)
   assert.equal(roundtripped.length, 1)
   assert.equal(roundtripped[0].key, '')
-  assert.equal(roundtripped[0].value, '${vars.interface.bank_varasd}${}')
+  assert.equal(roundtripped[0].value, '${vars.checkout_ctx.bank_varasd}${}')
   assert.equal(roundtripped[0].enabled, true)
 
   const disabledEmptyKey = parseBulkKvText('// : abc')

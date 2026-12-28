@@ -1,12 +1,12 @@
 /**
  * Desktop adapter over the single-source `templateSuggestEngine.ts` (synced from `simmock-core`).
  *
- * Desktop intentionally includes flat `vars.<name>` and active environment variables
- * (`includeFlatVars: true, includeEnvVars: true`) alongside `vars.global.*` / `vars.interface.*`.
+ * Exposes orthogonal `env.*` (with `local`/`server` scope labels) and 3-level `vars.<set_slug>.<var>`.
  */
 import type { FunctionMeta } from './fnText.ts'
 import {
   REQUEST_CONTEXT_PROPS,
+  RESERVED_VAR_SET_SLUGS,
   SCENE_CAPABILITIES,
   applyTemplateSuggestion,
   autoCloseTemplateBrace,
@@ -24,11 +24,13 @@ import {
   type VarSuggestEnvEntry,
   type VarSuggestMode,
   type VarSuggestScene,
+  type VarSuggestSetEntry,
   type VarSuggestionKind,
 } from './templateSuggestEngine.ts'
 
 export {
   REQUEST_CONTEXT_PROPS,
+  RESERVED_VAR_SET_SLUGS,
   SCENE_CAPABILITIES,
   autoCloseTemplateBrace,
   findVarSpanAtOffset,
@@ -45,6 +47,7 @@ export type {
   VarSuggestEnvEntry,
   VarSuggestMode,
   VarSuggestScene,
+  VarSuggestSetEntry,
   VarSuggestionKind,
 }
 
@@ -55,7 +58,7 @@ export interface VarSuggestContext {
   scene?: VarSuggestScene
   envVars: VarSuggestEnvEntry[]
   globalVars: VarSuggestBankEntry[]
-  interfaceVars: VarSuggestBankEntry[]
+  varSets: VarSuggestSetEntry[]
   functions: FunctionMeta[]
   locale?: string
 }
@@ -81,7 +84,7 @@ export function buildVarSuggestions(typed: string, ctx: VarSuggestContext): VarS
     includeEnvVars: true,
     envVars: ctx.envVars,
     globalVars: ctx.globalVars,
-    interfaceVars: ctx.interfaceVars,
+    varSets: ctx.varSets,
     functions: ctx.functions,
     locale: ctx.locale,
     templateSuggest: true,

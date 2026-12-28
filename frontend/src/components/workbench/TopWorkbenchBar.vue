@@ -218,6 +218,10 @@ function handleOpenEnvManager(): void {
 
 function handleOpenAccountOrSync(): void {
   closeAllMenus()
+  if (!storage.activeServerProfile || !storage.isServerSignedIn) {
+    workbench.openSettingsModal('cloud')
+    return
+  }
   workbench.setActiveModule('sync')
 }
 </script>

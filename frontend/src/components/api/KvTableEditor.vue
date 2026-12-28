@@ -23,8 +23,6 @@ const props = withDefaults(
     keySuggestions?: string[]
     valueSuggestions?: string[]
     valueSuggestionsForKey?: (key: string) => string[]
-    interfaceVars?: string[]
-    apiKey?: string | null
     mode?: VarSuggestMode
     scene?: VarSuggestScene
   }>(),
@@ -41,8 +39,6 @@ const props = withDefaults(
     keySuggestions: () => [],
     valueSuggestions: () => [],
     valueSuggestionsForKey: undefined,
-    interfaceVars: () => [],
-    apiKey: null,
     mode: 'request',
     scene: undefined,
   },
@@ -258,8 +254,6 @@ defineExpose({
         :rows="bulkRows"
         :mode="mode"
         :scene="scene"
-        :interface-vars="interfaceVars"
-        :api-key="apiKey"
         @update:model-value="handleBulkInput"
       />
     </div>
@@ -311,8 +305,6 @@ defineExpose({
                 :static-suggestions="keySuggestions"
                 :open-static-on-focus="keySuggestions.length > 0"
                 :template-suggest="true"
-                :interface-vars="interfaceVars"
-                :api-key="apiKey"
                 :mode="mode"
                 :scene="scene"
                 @update:model-value="handleCellUpdate(item, 'key', $event)"
@@ -326,8 +318,6 @@ defineExpose({
                 :placeholder="valuePlaceholder || t('api.valuePlaceholder')"
                 :aria-label="t('api.valuePlaceholder')"
                 :static-suggestions="resolveValueSuggestions(item.row.key)"
-                :interface-vars="interfaceVars"
-                :api-key="apiKey"
                 :mode="mode"
                 :scene="scene"
                 @update:model-value="handleCellUpdate(item, 'value', $event)"

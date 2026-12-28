@@ -9,15 +9,20 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cloud,
   GitCompare,
   KeyRound,
   Lock,
   RefreshCw,
   Save,
   Search,
+  Settings,
   ShieldCheck,
   Trash2,
 } from 'lucide-vue-next'
+import SmSelect from '../common/SmSelect.vue'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -31,8 +36,11 @@ import {
   parseSecretRefTarget,
 } from '../../utils/envBankDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import { joinStoragePath } from '../../utils/mockHub.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import {
   computeLineDiff,
+  extractPersonalSyncEntity,
   extractSyncEntity,
   serializeSyncEntity,
   type SyncDiffLine,
@@ -42,8 +50,95 @@ type SyncFilterMode = 'all' | 'conflict' | 'push' | 'pull' | 'converged' | 'unch
 
 const { t } = useI18n()
 const sync = useSyncStore()
+const storage = useStorageStore()
+const mockProjects = useMockProjectsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+
+const personalNotice = ref('')
+const projectsError = ref('')
+
+const personalStrategyOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: t('sync.personalStrategyDefault') },
+  { value: 'fail', label: t('sync.personalStrategyFail') },
+  { value: 'local', label: t('sync.personalStrategyLocal') },
+  { value: 'force_local', label: t('sync.personalStrategyForceLocal') },
+])
+
+const personalSelectedItem = computed<SyncItemDiff | null>(() => {
+  const items = sync.personalPlan?.plan.items ?? []
+  if (items.length === 0) return null
+  if (sync.personalSelectedKey) {
+    const found = items.find((item) => item.entity_key === sync.personalSelectedKey)
+    if (found) return found
+  }
+  return items[0] ?? null
+})
+
+const personalDiffLines = computed<SyncDiffLine[]>(() => {
+  const item = personalSelectedItem.value
+  const plan = sync.personalPlan
+  if (!item || !plan) return []
+  const localEntity = extractPersonalSyncEntity(plan.local_space, item.entity_key)
+  const remoteEntity = extractPersonalSyncEntity(plan.remote_space, item.entity_key)
+  return computeLineDiff(serializeSyncEntity(localEntity), serializeSyncEntity(remoteEntity))
+})
+
+const isSignedIn = computed<boolean>(
+  () => Boolean(storage.activeServerProfile && storage.isServerSignedIn),
+)
+
+async function handlePullPersonalPlan(): Promise<void> {
+  personalNotice.value = ''
+  await sync.pullPersonalSyncPlan()
+}
+
+async function handleCommitPersonalPush(): Promise<void> {
+  personalNotice.value = ''
+  const outcome = await sync.commitPersonalSyncPush()
+  if (outcome?.synced) {
+    personalNotice.value = t('sync.personalSyncSuccessMsg', {
+      n: Object.keys(outcome.base_hashes).length,
+    })
+  }
+}
+
+async function handleRefreshProjectsOverview(): Promise<void> {
+  projectsError.value = ''
+  await mockProjects.refreshAll()
+  if (mockProjects.lastError) {
+    projectsError.value = formatHostError(mockProjects.lastError, workbench.locale)
+  } else if (mockProjects.cloudError) {
+    projectsError.value = formatHostError(mockProjects.cloudError, workbench.locale)
+  }
+}
+
+async function handlePullCloudProject(projectCode: string): Promise<void> {
+  projectsError.value = ''
+  const pulled = await mockProjects.pullCloudProject(projectCode)
+  if (!pulled && mockProjects.lastError) {
+    projectsError.value = formatHostError(mockProjects.lastError, workbench.locale)
+  }
+}
+
+async function handlePublishLocalProject(projectId: string): Promise<void> {
+  projectsError.value = ''
+  const published = await mockProjects.publishLocalProject(projectId)
+  if (!published && mockProjects.lastError) {
+    projectsError.value = formatHostError(mockProjects.lastError, workbench.locale)
+  }
+}
+
+async function handleOpenProjectDiff(rootPath?: string | null): Promise<void> {
+  if (rootPath) {
+    const opened = await workspace.openWorkspace(rootPath)
+    if (!opened && workspace.lastError) {
+      projectsError.value = formatHostError(workspace.lastError, workbench.locale)
+      return
+    }
+  }
+  sync.centerTab = 'projects'
+}
 
 const filterMode = ref<SyncFilterMode>('all')
 const searchQuery = ref('')
@@ -289,8 +384,12 @@ watch(
 watch(
   () => workbench.activeModule,
   (mod) => {
-    if (mod === 'sync' && workspace.activeWorkspaceId) {
-      void workspace.refreshSecretKeys('server-sync')
+    if (mod === 'sync') {
+      void storage.refreshServerProfiles()
+      void mockProjects.refreshAll()
+      if (workspace.activeWorkspaceId) {
+        void workspace.refreshSecretKeys('server-sync')
+      }
     }
   },
 )
@@ -316,32 +415,377 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="sync-pane" data-testid="sync-workbench-pane">
-    <!-- Empty State when no workspace is active -->
-    <div v-if="!workspace.activeWorkspaceId" class="sync-empty-wrap">
-      <div class="sm-empty-state sync-empty-card">
-        <RefreshCw :size="26" class="sync-accent-icon" />
-        <h2 class="sync-empty-title">{{ t('sync.noWorkspaceTitle') }}</h2>
-        <p class="sync-empty-desc">{{ t('sync.noWorkspaceDesc') }}</p>
-        <button
-          type="button"
-          class="sm-btn sm-btn--primary"
-          @click="workbench.setActiveModule('api_caller')"
-        >
-          <ArrowLeft :size="14" />
-          <span>{{ t('sync.backToCollections') }}</span>
-        </button>
-      </div>
+    <!-- Unified Sync Center Mode Tabs -->
+    <div class="sync-center-tabs" role="tablist" data-testid="sync-center-tabs">
+      <button
+        type="button"
+        role="tab"
+        class="sync-center-tab"
+        :class="{ 'is-active': sync.centerTab === 'personal' }"
+        :aria-selected="sync.centerTab === 'personal'"
+        data-testid="sync-tab-personal"
+        @click="sync.setCenterTab('personal')"
+      >
+        <Cloud :size="13" />
+        <span>{{ t('sync.centerTabPersonal') }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="sync-center-tab"
+        :class="{ 'is-active': sync.centerTab === 'projects' }"
+        :aria-selected="sync.centerTab === 'projects'"
+        data-testid="sync-tab-projects"
+        @click="sync.setCenterTab('projects')"
+      >
+        <GitCompare :size="13" />
+        <span>{{ t('sync.centerTabProjects') }}</span>
+      </button>
     </div>
 
-    <div v-else class="sync-shell">
-      <!-- Connection & Action Header -->
-      <header class="sync-header">
-        <div class="sync-header-top">
-          <div class="sync-title-block">
-            <h2 class="sync-title">
-              <GitCompare :size="16" class="sync-accent-icon" />
-              <span>{{ t('sync.title') }}</span>
-            </h2>
+    <!-- =================================================================== -->
+    <!-- Tab 1: Personal Space Three-Way Sync                                -->
+    <!-- =================================================================== -->
+    <div
+      v-if="sync.centerTab === 'personal'"
+      class="sync-shell"
+      data-testid="sync-personal-panel"
+    >
+      <div v-if="!isSignedIn" class="sync-empty-wrap">
+        <div class="sm-empty-state sync-empty-card">
+          <Cloud :size="26" class="sync-accent-icon" />
+          <h2 class="sync-empty-title">{{ t('sync.personalSignedOutTitle') }}</h2>
+          <p class="sync-empty-desc">{{ t('sync.personalSignedOutDesc') }}</p>
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary"
+            data-testid="sync-open-cloud-settings-btn"
+            @click="workbench.openSettingsModal('cloud')"
+          >
+            <Settings :size="14" />
+            <span>{{ t('sync.personalOpenCloudSettingsBtn') }}</span>
+          </button>
+        </div>
+      </div>
+
+      <template v-else>
+        <header class="sync-header">
+          <div class="sync-header-top">
+            <div class="sync-title-block">
+              <h2 class="sync-title">
+                <Cloud :size="16" class="sync-accent-icon" />
+                <span>{{ t('sync.personalTitle') }}</span>
+              </h2>
+              <p class="sync-subtitle">{{ t('sync.personalSubtitle') }}</p>
+            </div>
+            <div class="sync-action-bar">
+              <SmSelect
+                :model-value="sync.personalConflictStrategy"
+                :options="personalStrategyOptions"
+                :aria-label="t('sync.personalConflictStrategyLabel')"
+                class="sync-strategy-select"
+                data-testid="personal-sync-strategy-select"
+                @change="sync.personalConflictStrategy = $event"
+              />
+              <button
+                type="button"
+                class="sm-btn"
+                :disabled="sync.personalPulling || sync.personalPushing"
+                data-testid="personal-sync-pull-btn"
+                @click="handlePullPersonalPlan"
+              >
+                <ArrowDownToLine :size="13" />
+                <span>{{ t('sync.personalPullPlanBtn') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn sm-btn--primary"
+                :disabled="sync.personalPulling || sync.personalPushing"
+                data-testid="personal-sync-push-btn"
+                @click="handleCommitPersonalPush"
+              >
+                <ArrowUpFromLine :size="13" />
+                <span>{{ t('sync.personalPushBtn') }}</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div class="sync-banners">
+          <div
+            v-if="sync.personalOutcome?.conflict"
+            class="sm-alert sm-alert--danger"
+            role="alert"
+            data-testid="personal-sync-conflict-banner"
+          >
+            <AlertTriangle :size="15" class="alert-icon" />
+            <div class="guardrail-copy">
+              <strong>{{ t('sync.personalConflictBannerTitle') }}</strong>
+              <span>
+                {{
+                  t('sync.personalConflictBannerDesc', {
+                    conflicts: sync.personalOutcome.conflict_count,
+                    pulls: sync.personalOutcome.pull_count,
+                  })
+                }}
+              </span>
+            </div>
+          </div>
+
+          <div v-if="sync.personalError" class="sm-alert sm-alert--danger" role="alert">
+            <AlertTriangle :size="15" class="alert-icon" />
+            <span>{{ formatHostError(sync.personalError, workbench.locale) }}</span>
+          </div>
+
+          <div v-if="personalNotice" class="sm-alert sm-alert--success" data-testid="personal-sync-success">
+            <CheckCircle2 :size="15" class="alert-icon" />
+            <span>{{ personalNotice }}</span>
+          </div>
+        </div>
+
+        <div v-if="!sync.personalPlan" class="sync-empty-wrap">
+          <div class="sm-empty-state sync-empty-card">
+            <GitCompare :size="26" class="sync-accent-icon" />
+            <h3 class="sync-empty-title">{{ t('sync.personalNoPlanTitle') }}</h3>
+            <p class="sync-empty-desc">{{ t('sync.personalNoPlanDesc') }}</p>
+          </div>
+        </div>
+
+        <template v-else>
+          <div class="sync-summary-strip">
+            <div class="metric-cards">
+              <div class="metric-card">
+                <span class="metric-label">{{ t('sync.metricUnchanged') }}</span>
+                <span class="metric-val sm-mono">{{ sync.personalPlan.plan.unchanged_count }}</span>
+              </div>
+              <div class="metric-card metric-card--push">
+                <span class="metric-label">{{ t('sync.metricPush') }}</span>
+                <span class="metric-val sm-mono">{{ sync.personalPlan.plan.push_count }}</span>
+              </div>
+              <div class="metric-card metric-card--pull">
+                <span class="metric-label">{{ t('sync.metricPull') }}</span>
+                <span class="metric-val sm-mono">{{ sync.personalPlan.plan.pull_count }}</span>
+              </div>
+              <div class="metric-card metric-card--converged">
+                <span class="metric-label">{{ t('sync.metricConverged') }}</span>
+                <span class="metric-val sm-mono">{{ sync.personalPlan.plan.converged_count }}</span>
+              </div>
+              <div class="metric-card metric-card--conflict">
+                <span class="metric-label">{{ t('sync.metricConflict') }}</span>
+                <span class="metric-val sm-mono">{{ sync.personalPlan.plan.conflict_count }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sync-workspace-split">
+            <aside class="sync-entity-list sm-scroll">
+              <button
+                v-for="item in sync.personalPlan.plan.items"
+                :key="item.entity_key"
+                type="button"
+                class="sync-entity-row"
+                :class="{ 'is-selected': personalSelectedItem?.entity_key === item.entity_key }"
+                @click="sync.personalSelectedKey = item.entity_key"
+              >
+                <div class="entity-row-top">
+                  <span class="sm-pill-badge">{{ item.kind }}</span>
+                  <span class="sm-pill-badge" :class="`sm-sync-pill--${item.status}`">
+                    {{ statusLabel(item.status) }}
+                  </span>
+                </div>
+                <div class="entity-key-line sm-mono truncate">{{ item.entity_key }}</div>
+              </button>
+            </aside>
+
+            <div class="sync-diff-inspector sm-scroll">
+              <div v-if="!personalSelectedItem" class="sm-empty-state">
+                <span>{{ t('sync.selectEntityPrompt') }}</span>
+              </div>
+              <template v-else>
+                <div class="inspector-header">
+                  <div class="inspector-title-row">
+                    <span class="sm-pill-badge">{{ personalSelectedItem.kind }}</span>
+                    <code class="inspector-entity-key sm-mono">{{ personalSelectedItem.entity_key }}</code>
+                    <span class="sm-pill-badge" :class="`sm-sync-pill--${personalSelectedItem.status}`">
+                      {{ statusLabel(personalSelectedItem.status) }}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  v-if="personalSelectedItem.status === 'conflict'"
+                  class="conflict-resolution-bar"
+                >
+                  <button
+                    type="button"
+                    class="sm-btn"
+                    :class="sync.personalResolutions[personalSelectedItem.entity_key] === 'local' ? 'sm-btn--primary' : ''"
+                    data-testid="personal-resolve-local-btn"
+                    @click="sync.setPersonalResolution(personalSelectedItem.entity_key, 'local')"
+                  >
+                    {{ t('sync.personalResolveLocalBtn') }}
+                  </button>
+                  <button
+                    type="button"
+                    class="sm-btn"
+                    :class="sync.personalResolutions[personalSelectedItem.entity_key] === 'remote' ? 'sm-btn--primary' : ''"
+                    data-testid="personal-resolve-remote-btn"
+                    @click="sync.setPersonalResolution(personalSelectedItem.entity_key, 'remote')"
+                  >
+                    {{ t('sync.personalResolveRemoteBtn') }}
+                  </button>
+                </div>
+
+                <div v-if="personalDiffLines.length === 0" class="sm-empty-state diff-empty-box">
+                  <span>{{ t('sync.diffNoLines') }}</span>
+                </div>
+                <div v-else class="sm-diff-wrap">
+                  <table class="sm-diff-table">
+                    <thead>
+                      <tr>
+                        <th class="sm-diff-ln">{{ t('sync.diffLocalHeader') }}</th>
+                        <th class="sm-diff-ln">{{ t('sync.diffRemoteHeader') }}</th>
+                        <th class="sm-diff-marker" />
+                        <th>{{ t('sync.diffCodeHeader') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="(line, idx) in personalDiffLines"
+                        :key="idx"
+                        :class="`sm-diff-row--${line.kind}`"
+                      >
+                        <td class="sm-diff-ln">{{ line.localLine ?? '' }}</td>
+                        <td class="sm-diff-ln">{{ line.remoteLine ?? '' }}</td>
+                        <td class="sm-diff-marker">{{ diffLineMarker(line.kind) }}</td>
+                        <td class="sm-diff-code">{{ line.text }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
+            </div>
+          </div>
+        </template>
+      </template>
+    </div>
+
+    <!-- =================================================================== -->
+    <!-- Tab 2: Mock Projects Overview & Detailed 3-Way Diff                 -->
+    <!-- =================================================================== -->
+    <template v-else>
+      <section class="projects-overview-section" data-testid="sync-projects-overview">
+        <div class="projects-overview-header">
+          <h3 class="projects-overview-title">{{ t('sync.projectsOverviewTitle') }}</h3>
+          <button
+            type="button"
+            class="sm-btn sm-btn--sm"
+            :disabled="mockProjects.loading || mockProjects.cloudLoading"
+            @click="handleRefreshProjectsOverview"
+          >
+            <RefreshCw :size="12" />
+            <span>{{ t('sync.projectRefreshBtn') }}</span>
+          </button>
+        </div>
+
+        <div v-if="projectsError" class="sm-alert sm-alert--danger" role="alert">
+          <AlertTriangle :size="14" class="alert-icon" />
+          <span>{{ projectsError }}</span>
+        </div>
+
+        <div v-if="mockProjects.hubEntries.length === 0" class="projects-overview-empty">
+          {{ t('sync.projectsOverviewEmpty') }}
+        </div>
+        <div v-else class="projects-overview-list sm-scroll">
+          <div
+            v-for="entry in mockProjects.hubEntries"
+            :key="entry.code"
+            class="project-overview-row"
+            :data-testid="`sync-project-row-${entry.code}`"
+          >
+            <div class="project-overview-meta">
+              <strong class="truncate">{{ entry.name || entry.code }}</strong>
+              <code class="sm-mono project-overview-code">{{ entry.code }}</code>
+              <span
+                class="sm-pill-badge"
+                :class="
+                  entry.syncStatus === 'cloud_only'
+                    ? 'sm-pill-badge--accent'
+                    : entry.local?.record.remote_project_id
+                      ? 'sm-pill-badge--success'
+                      : ''
+                "
+              >
+                {{
+                  entry.syncStatus === 'cloud_only'
+                    ? t('sync.projectCloudOnlyBadge')
+                    : entry.local?.record.remote_project_id
+                      ? t('sync.projectBoundBadge')
+                      : t('sync.projectUnboundBadge')
+                }}
+              </span>
+            </div>
+            <div class="project-overview-actions">
+              <button
+                v-if="entry.syncStatus === 'cloud_only' && isSignedIn"
+                type="button"
+                class="sm-btn sm-btn--sm"
+                :disabled="mockProjects.isProjectBusy(`cloud:${entry.code}`)"
+                @click="handlePullCloudProject(entry.code)"
+              >
+                <ArrowDownToLine :size="12" />
+                <span>{{ t('sync.projectPullBtn') }}</span>
+              </button>
+              <button
+                v-if="entry.local && isSignedIn"
+                type="button"
+                class="sm-btn sm-btn--sm"
+                :disabled="mockProjects.isProjectBusy(entry.local.record.id)"
+                @click="handlePublishLocalProject(entry.local.record.id)"
+              >
+                <ArrowUpFromLine :size="12" />
+                <span>{{ t('sync.projectPublishBtn') }}</span>
+              </button>
+              <button
+                v-if="entry.local"
+                type="button"
+                class="sm-btn sm-btn--sm sm-btn--primary"
+                @click="handleOpenProjectDiff(joinStoragePath(storage.root, entry.local.record.relative_path))"
+              >
+                <GitCompare :size="12" />
+                <span>{{ t('sync.projectOpenDiffBtn') }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Empty State when no workspace is active -->
+      <div v-if="!workspace.activeWorkspaceId" class="sync-empty-wrap">
+        <div class="sm-empty-state sync-empty-card">
+          <RefreshCw :size="26" class="sync-accent-icon" />
+          <h2 class="sync-empty-title">{{ t('sync.noWorkspaceTitle') }}</h2>
+          <p class="sync-empty-desc">{{ t('sync.noWorkspaceDesc') }}</p>
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary"
+            @click="workbench.setActiveModule('api_caller')"
+          >
+            <ArrowLeft :size="14" />
+            <span>{{ t('sync.backToCollections') }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="sync-shell">
+        <!-- Connection & Action Header -->
+        <header class="sync-header">
+          <div class="sync-header-top">
+            <div class="sync-title-block">
+              <h2 class="sync-title">
+                <GitCompare :size="16" class="sync-accent-icon" />
+                <span>{{ t('sync.projectDiffSectionTitle') }}</span>
+              </h2>
             <p class="sync-subtitle">{{ t('sync.subtitle') }}</p>
           </div>
 
@@ -925,6 +1369,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </div>
+    </template>
   </section>
 </template>
 
@@ -1473,5 +1918,114 @@ onBeforeUnmount(() => {
     border-right: none;
     border-bottom: 1px solid var(--sm-wb-border);
   }
+}
+.sync-center-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  flex-shrink: 0;
+}
+
+.sync-center-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sync-center-tab:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.sync-center-tab.is-active {
+  border-color: var(--sm-wb-border-strong);
+  background: var(--sm-wb-bg);
+  color: var(--sm-wb-accent);
+  font-weight: 600;
+}
+
+.sync-strategy-select {
+  height: 30px;
+  max-width: 240px;
+  font-size: 12px;
+}
+
+.projects-overview-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  flex-shrink: 0;
+  max-height: 240px;
+}
+
+.projects-overview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.projects-overview-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.projects-overview-empty {
+  font-size: 12px;
+  color: var(--sm-wb-text-muted);
+}
+
+.projects-overview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.project-overview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-bg);
+}
+
+.project-overview-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.project-overview-code {
+  font-size: 11.5px;
+  color: var(--sm-wb-text-muted);
+}
+
+.project-overview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 </style>

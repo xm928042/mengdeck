@@ -41,7 +41,7 @@ export const DEFAULT_CODE_SNIPPET_OPTIONS: CodeSnippetOptions = {
 export interface SnippetVariableContext {
   envVars: Record<string, string>
   globalVars: Record<string, string>
-  interfaceVars: Record<string, string>
+  varSets: Record<string, Record<string, string>>
   secretKeys: ReadonlySet<string>
 }
 
@@ -750,22 +750,20 @@ export function buildSnippetVariableContext(
   project: SimMockProjectEnvelope | null | undefined,
   activeEnvSlug: string | null | undefined,
   secretKeyCache: Record<string, string[]> = {},
-  activeApiKey?: string | null,
 ): SnippetVariableContext {
   const envVars: Record<string, string> = {}
   const globalVars: Record<string, string> = {}
-  const interfaceVars: Record<string, string> = {}
+  const varSets: Record<string, Record<string, string>> = {}
   const secretKeys = new Set<string>()
   const catalog = collectWorkspaceVarCatalog(
     project,
     activeEnvSlug,
     secretKeyCache,
-    [],
-    activeApiKey,
   )
   for (const entry of catalog.envVars) {
     if (entry.isSecret) {
       secretKeys.add(entry.key)
+      secretKeys.add(`env.${entry.key}`)
     } else if (typeof entry.valuePreview === 'string') {
       envVars[entry.key] = entry.valuePreview
     }
@@ -778,15 +776,19 @@ export function buildSnippetVariableContext(
       globalVars[entry.name] = entry.valuePreview
     }
   }
-  for (const entry of catalog.interfaceVars) {
-    if (entry.isSecret) {
-      secretKeys.add(entry.name)
-      secretKeys.add(`interface.${entry.name}`)
-    } else if (typeof entry.valuePreview === 'string') {
-      interfaceVars[entry.name] = entry.valuePreview
+  for (const set of catalog.varSets) {
+    const bucket: Record<string, string> = {}
+    for (const entry of set.variables) {
+      if (entry.isSecret) {
+        secretKeys.add(`${set.slug}.${entry.name}`)
+        if (set.slug === 'global') secretKeys.add(entry.name)
+      } else if (typeof entry.valuePreview === 'string') {
+        bucket[entry.name] = entry.valuePreview
+      }
     }
+    varSets[set.slug] = bucket
   }
-  return { envVars, globalVars, interfaceVars, secretKeys }
+  return { envVars, globalVars, varSets, secretKeys }
 }
 
 interface VarTracker {
@@ -810,42 +812,50 @@ function resolveTemplateVars(
       tracker.masked = true
       return SECRET_PLACEHOLDER
     }
-    if (!expr.startsWith('vars.') || !varContext) {
+    if (!varContext) {
       return full
     }
-    const rest = expr.slice(5).trim()
-    if (!rest) return full
-
-    let keyId = rest
+    let keyId = expr
     let resolved: string | undefined
     let isSecret = false
 
-    if (rest.startsWith('global.')) {
-      const k = rest.slice(7).trim()
-      keyId = `global.${k}`
-      if (varContext.secretKeys.has(k) || varContext.secretKeys.has(keyId)) {
+    if (expr.startsWith('env.')) {
+      const k = expr.slice(4).trim()
+      if (!k) return full
+      keyId = `env.${k}`
+      if (varContext.secretKeys.has(keyId) || varContext.secretKeys.has(k)) {
         isSecret = true
-      } else if (Object.prototype.hasOwnProperty.call(varContext.globalVars, k)) {
-        resolved = varContext.globalVars[k]
+      } else if (Object.prototype.hasOwnProperty.call(varContext.envVars, k)) {
+        resolved = varContext.envVars[k]
       }
-    } else if (rest.startsWith('interface.')) {
-      const k = rest.slice(10).trim()
-      keyId = `interface.${k}`
-      if (varContext.secretKeys.has(k) || varContext.secretKeys.has(keyId)) {
-        isSecret = true
-      } else if (Object.prototype.hasOwnProperty.call(varContext.interfaceVars, k)) {
-        resolved = varContext.interfaceVars[k]
+    } else if (expr.startsWith('vars.')) {
+      const rest = expr.slice(5).trim()
+      if (!rest) return full
+      keyId = rest
+      const dotIdx = rest.indexOf('.')
+      if (dotIdx > 0) {
+        const setSlug = rest.slice(0, dotIdx).trim()
+        const k = rest.slice(dotIdx + 1).trim()
+        keyId = `${setSlug}.${k}`
+        const bucket = varContext.varSets[setSlug]
+        if (varContext.secretKeys.has(keyId) || (setSlug === 'global' && varContext.secretKeys.has(k))) {
+          isSecret = true
+        } else if (bucket && Object.prototype.hasOwnProperty.call(bucket, k)) {
+          resolved = bucket[k]
+        } else if (setSlug === 'global' && Object.prototype.hasOwnProperty.call(varContext.globalVars, k)) {
+          resolved = varContext.globalVars[k]
+        }
+      } else {
+        if (varContext.secretKeys.has(rest)) {
+          isSecret = true
+        } else if (Object.prototype.hasOwnProperty.call(varContext.envVars, rest)) {
+          resolved = varContext.envVars[rest]
+        } else if (Object.prototype.hasOwnProperty.call(varContext.globalVars, rest)) {
+          resolved = varContext.globalVars[rest]
+        }
       }
     } else {
-      if (varContext.secretKeys.has(rest)) {
-        isSecret = true
-      } else if (Object.prototype.hasOwnProperty.call(varContext.envVars, rest)) {
-        resolved = varContext.envVars[rest]
-      } else if (Object.prototype.hasOwnProperty.call(varContext.globalVars, rest)) {
-        resolved = varContext.globalVars[rest]
-      } else if (Object.prototype.hasOwnProperty.call(varContext.interfaceVars, rest)) {
-        resolved = varContext.interfaceVars[rest]
-      }
+      return full
     }
 
     if (isSecret) {

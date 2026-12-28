@@ -16,6 +16,7 @@ import {
   type VarSuggestionItem,
   type VarSuggestMode,
   type VarSuggestScene,
+  type VarSuggestSetEntry,
 } from '../../utils/varSuggest.ts'
 
 defineOptions({ inheritAttrs: false })
@@ -33,8 +34,7 @@ const props = withDefaults(
     dataTestid?: string
     mode?: VarSuggestMode
     scene?: VarSuggestScene
-    interfaceVars?: string[]
-    apiKey?: string | null
+    varSets?: VarSuggestSetEntry[]
     staticSuggestions?: string[]
     openStaticOnFocus?: boolean
     templateSuggest?: boolean
@@ -50,8 +50,7 @@ const props = withDefaults(
     dataTestid: undefined,
     mode: 'request',
     scene: undefined,
-    interfaceVars: () => [],
-    apiKey: null,
+    varSets: () => [],
     staticSuggestions: () => [],
     openStaticOnFocus: false,
     templateSuggest: true,
@@ -69,8 +68,7 @@ const { t } = useI18n()
 const { suggestContext, ensureLoaded } = useTemplateVarContext({
   mode: () => props.mode,
   scene: () => props.scene,
-  interfaceVars: () => props.interfaceVars,
-  apiKey: () => props.apiKey,
+  varSets: () => props.varSets,
 })
 
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -474,8 +472,8 @@ function hoverSourceText(pv: ResolvedVarPreview): string {
       return pv.sourceLabel ? t('varSuggest.envSource', { name: pv.sourceLabel }) : t('varSuggest.badgeEnv')
     case 'global':
       return pv.detail || t('varSuggest.globalSource')
-    case 'interface':
-      return pv.detail || t('varSuggest.interfaceSource')
+    case 'var_set':
+      return pv.detail || t('varSuggest.varSetSource')
     case 'context':
       return t('varSuggest.badgeContext')
     case 'faker':

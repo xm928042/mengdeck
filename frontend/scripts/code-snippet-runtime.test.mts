@@ -95,7 +95,7 @@ function makeVarCtx(baseUrl: string): SnippetVariableContext {
     globalVars: {
       TENANT: 'simmock-corp',
     },
-    interfaceVars: {},
+    varSets: {},
     secretKeys: new Set(['TOP_SECRET']),
   }
 }

@@ -6,8 +6,8 @@ import {
   TEMPLATE_COMPLETION_LANGUAGES,
   disposeTplCompletion,
   registerTplCompletion,
-  setCompletionCaptureVars,
   setCompletionEnvVars,
+  setCompletionVarSets,
   setCompletionWorkspaceVars,
 } from '../src/utils/tplCompletionProvider.ts'
 
@@ -93,9 +93,11 @@ function setupProvider() {
   } as unknown as Parameters<typeof registerTplCompletion>[0]
 
   registerTplCompletion(fakeMonaco, { loadFunctions: async () => FUNCTIONS })
-  setCompletionEnvVars([{ key: 'HOST', envName: 'Local', isSecret: false }])
+  setCompletionEnvVars([{ key: 'HOST', envName: 'Local', scope: 'local', isSecret: false }])
   setCompletionWorkspaceVars([{ name: 'secret_tok', isSecret: true }])
-  setCompletionCaptureVars(['order_id'])
+  setCompletionVarSets([
+    { slug: 'checkout_ctx', name: 'Checkout', variables: [{ name: 'order_id' }] },
+  ])
   assert.ok(providerObj)
   return providerObj
 }
@@ -147,11 +149,19 @@ test('Desktop Monaco provider completes faker.*, alias prefixes, request.*, vars
   assert.equal(reqRes.suggestions.length, 9)
   assert.ok(reqRes.suggestions.every((s) => String(s.filterText).startsWith('request.')))
 
-  // 4) Secret var stays masked in suggestions
+  // 4) Secret var stays masked in suggestions and env.* exposes scope tag
   const rootRes = await ask('${')
-  const secretHit = rootRes.suggestions.find((s) => s.label === 'vars.secret_tok')
+  const secretHit = rootRes.suggestions.find((s) => s.label === 'vars.global.secret_tok' || s.label === 'vars.secret_tok')
   assert.ok(secretHit)
   assert.ok(String(secretHit.detail).includes('脱敏'))
+  const envRes = await ask('${env.')
+  const hostHit = envRes.suggestions.find((s) => s.insertText === 'env.HOST')
+  assert.ok(hostHit)
+  assert.ok(String(hostHit.detail).includes('local'))
+  const setRes = await ask('${vars.checkout_ctx.')
+  assert.ok(setRes.suggestions.some((s) => s.label === 'order_id' || s.label === 'vars.checkout_ctx.order_id'))
+  const varsRes = await ask('${vars.')
+  assert.equal(varsRes.suggestions.some((s) => s.label.startsWith('vars.interface')), false)
 
   // 5) JSON directive key position returns ONLY the 7 legal directives (including $default)
   const directiveRes = await ask('"$": "${x}"', 3)

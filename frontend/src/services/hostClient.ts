@@ -722,30 +722,36 @@ function buildDemoProject(): SimMockProjectEnvelope {
           is_enabled: true,
         },
       ],
-      variables: [
+      sets: [
         {
-          key: 'default_currency',
-          name: 'Default Currency',
-          scope: 'global',
-          api_key: null,
-          value: 'CNY',
-          is_secret: false,
-          source: 'manual',
-        },
-      ],
-      operations: [
-        {
-          key: 'count_orders',
-          name: 'Count Orders',
-          op_type: 'db_query',
-          datasource_key: 'local_sqlite',
-          sql_text: 'SELECT 42 AS order_count',
-          redis_command: null,
-          redis_args: null,
-          timeout_ms: 3000,
-          max_rows: 100,
-          is_write: false,
-          capture_rules: [{ var: 'order_count', path: '$.rows[0].order_count' }],
+          slug: 'global',
+          name: 'Global Variables',
+          description: 'Built-in global variable set',
+          is_builtin: true,
+          variables: [
+            {
+              key: 'default_currency',
+              name: 'Default Currency',
+              value: 'CNY',
+              is_secret: false,
+              source: 'manual',
+            },
+          ],
+          operations: [
+            {
+              key: 'count_orders',
+              name: 'Count Orders',
+              op_type: 'db_query',
+              datasource_key: 'local_sqlite',
+              sql_text: 'SELECT 42 AS order_count',
+              redis_command: null,
+              redis_args: null,
+              timeout_ms: 3000,
+              max_rows: 100,
+              is_write: false,
+              capture_rules: [{ var: 'order_count', path: '$.rows[0].order_count' }],
+            },
+          ],
         },
       ],
     },
@@ -826,13 +832,15 @@ function validateProjectSecretsInMemory(project: SimMockProjectEnvelope): void {
       }
     }
   }
-  for (const variable of project.bank.variables) {
-    if (variable.is_secret && variable.value !== null && variable.value !== '') {
-      throw hostError(
-        'protocol.secret_plaintext_forbidden',
-        `数据银行变量 \`${variable.key}\` 标记为密钥，禁止包含明文 value`,
-        `Data Bank variable \`${variable.key}\` is marked as secret and must not carry a plaintext value`,
-      )
+  for (const set of project.bank.sets ?? []) {
+    for (const variable of set.variables ?? []) {
+      if (variable.is_secret && variable.value !== null && variable.value !== '') {
+        throw hostError(
+          'protocol.secret_plaintext_forbidden',
+          `数据银行变量 \`${set.slug}.${variable.key}\` 标记为密钥，禁止包含明文 value`,
+          `Data Bank variable \`${set.slug}.${variable.key}\` is marked as secret and must not carry a plaintext value`,
+        )
+      }
     }
   }
   const allowedSchemes = ['keychain://', 'server-preset://', 'env://', 'vault://']
@@ -1007,10 +1015,10 @@ function computeDemoEntityHashes(
     if (!includeLocalEnvs && env.scope === 'local') continue
     hashes[`env:${env.slug}`] = demoStableHash(env)
   }
+  const bankSets = project.bank.sets ?? []
   if (
     project.bank.datasources.length > 0 ||
-    project.bank.variables.length > 0 ||
-    project.bank.operations.length > 0
+    bankSets.some((s) => (s.variables?.length ?? 0) > 0 || (s.operations?.length ?? 0) > 0)
   ) {
     hashes['bank:bank'] = demoStableHash(project.bank)
   }
@@ -1726,16 +1734,18 @@ export function createBrowserDemoTransport(): HostTransport {
         updated_at: updatedAt,
       })
     }
-    for (const op of entry.snapshot.project.bank.operations) {
-      items.push({
-        workspace_id: wsId,
-        entity_kind: 'bank_operation',
-        entity_key: op.key,
-        title: op.name,
-        subtitle: op.op_type,
-        protocol: null,
-        updated_at: updatedAt,
-      })
+    for (const set of entry.snapshot.project.bank.sets ?? []) {
+      for (const op of set.operations ?? []) {
+        items.push({
+          workspace_id: wsId,
+          entity_kind: 'bank_operation',
+          entity_key: op.key,
+          title: op.name,
+          subtitle: `${set.slug} · ${op.op_type}`,
+          protocol: null,
+          updated_at: updatedAt,
+        })
+      }
     }
     return items
   }
@@ -1887,7 +1897,7 @@ export function createBrowserDemoTransport(): HostTransport {
             },
           ],
           apis: [],
-          bank: { datasources: [], variables: [], operations: [] },
+          bank: { datasources: [], sets: [] },
           scenarios: [],
           load_plans: [],
           assets_manifest: [],
@@ -2978,7 +2988,9 @@ export function createBrowserDemoTransport(): HostTransport {
       case HOST_IPC_COMMANDS.bankExecuteOperation: {
         const req = args.req as BankOperationExecuteRequest
         const entry = requireWorkspace(req.workspace_id)
-        const op = entry.snapshot.project.bank.operations.find((o) => o.key === req.operation_key)
+        const op = (entry.snapshot.project.bank.sets ?? [])
+          .flatMap((s) => s.operations ?? [])
+          .find((o) => o.key === req.operation_key)
         if (!op) {
           throw hostError(
             'desktop.not_found',
@@ -4431,7 +4443,7 @@ export function createBrowserDemoTransport(): HostTransport {
         const localSpace = {
           requests: Array.from(demoPersonalRequests.values()).map((r) => cloneDeep(r)),
           environments: Array.from(demoPersonalEnvs.values()).map((e) => cloneDeep(e)),
-          bank: { datasources: [], variables: [], operations: [] },
+          bank: { datasources: [], sets: Array.from(demoPersonalBankSets.values()).map((set) => cloneDeep(set)) },
           updated_at: nowUtcIso(),
         }
         return {

@@ -11,7 +11,6 @@ import VarInput from '../common/VarInput.vue'
 
 const props = defineProps<{
   modelValue: AssertionSpec[]
-  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -275,7 +274,6 @@ function handleExpectedChange(item: DisplayAssertionRow, raw: string): void {
                     ? t('api.assertionDisabledHint')
                     : t('api.assertionExpectedPlaceholder')
                 "
-                :interface-vars="interfaceVars"
                 scene="assertion"
                 @update:model-value="handleExpectedChange(item, $event)"
               />

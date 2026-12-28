@@ -22,6 +22,7 @@ import type {
 } from '../../types/host.ts'
 import { cloneValue, createDefaultScenarioStep } from '../../utils/apiDraft.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
+import type { VarSuggestSetEntry } from '../../utils/varSuggest.ts'
 
 const props = withDefaults(
   defineProps<{
@@ -29,30 +30,42 @@ const props = withDefaults(
     title: string
     availableApiKeys?: string[]
     availableBankOps?: string[]
-    interfaceVars?: string[]
+    availableSetSlugs?: string[]
   }>(),
   {
     availableApiKeys: () => [],
     availableBankOps: () => [],
-    interfaceVars: () => [],
+    availableSetSlugs: () => ['global'],
   },
 )
 
-function priorStepVars(stepIndex: number): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  const push = (raw: string | null | undefined) => {
-    const name = raw?.trim()
-    if (!name || seen.has(name)) return
-    seen.add(name)
-    out.push(name)
+function priorStepVarSets(stepIndex: number): VarSuggestSetEntry[] {
+  const varsBySet = new Map<string, Set<string>>()
+  const push = (setSlugRaw: string | null | undefined, nameRaw: string | null | undefined) => {
+    const name = nameRaw?.trim()
+    if (!name) return
+    const slug = setSlugRaw?.trim() || 'global'
+    let bucket = varsBySet.get(slug)
+    if (!bucket) {
+      bucket = new Set<string>()
+      varsBySet.set(slug, bucket)
+    }
+    bucket.add(name)
   }
-  for (const name of props.interfaceVars) push(name)
   for (let i = 0; i < stepIndex; i += 1) {
     const step = props.modelValue[i]
     if (!step) continue
-    if (step.kind === 'set_var') push(step.var_name)
-    for (const ext of step.extract ?? []) push(ext.var)
+    if (step.kind === 'set_var') push(step.target_set_slug, step.var_name)
+    for (const ext of step.extract ?? []) push(ext.target_set_slug, ext.var)
+  }
+  const out: VarSuggestSetEntry[] = []
+  for (const [slug, names] of varsBySet.entries()) {
+    out.push({
+      slug,
+      name: slug,
+      isBuiltin: slug === 'global',
+      variables: Array.from(names).map((name) => ({ name })),
+    })
   }
   return out
 }
@@ -82,6 +95,24 @@ const stepKindOptions = computed<SmSelectOption[]>(() =>
 const extractSourceOptions = computed<SmSelectOption[]>(() =>
   EXTRACT_SOURCES.map((src) => ({ value: src, label: src })),
 )
+
+const targetSetOptions = computed<SmSelectOption[]>(() => {
+  const unique = new Set<string>(['global'])
+  for (const raw of props.availableSetSlugs) {
+    const clean = raw.trim()
+    if (clean) unique.add(clean)
+  }
+  const options: SmSelectOption[] = [
+    { value: '', label: t('api.stepTargetSetDefault') },
+  ]
+  for (const slug of unique) {
+    options.push({
+      value: slug,
+      label: slug === 'global' ? t('api.stepTargetSetGlobal') : slug,
+    })
+  }
+  return options
+})
 
 function stepKindLabel(kind: ScenarioStepKind): string {
   const found = STEP_KINDS.find((item) => item.kind === kind)
@@ -153,6 +184,7 @@ function handleChangeKind(index: number, kind: ScenarioStepKind): void {
     step.override_body = fresh.override_body
     step.var_name = fresh.var_name
     step.value = fresh.value
+    step.target_set_slug = fresh.target_set_slug ?? null
     step.delay_ms = fresh.delay_ms
   })
 }
@@ -160,7 +192,7 @@ function handleChangeKind(index: number, kind: ScenarioStepKind): void {
 function handleAddExtract(stepIndex: number): void {
   mutateStep(stepIndex, (step) => {
     const list: ExtractRuleSpec[] = step.extract ? [...step.extract] : []
-    list.push({ var: '', source: 'body', expr: '$.data' })
+    list.push({ var: '', source: 'body', expr: '$.data', target_set_slug: null })
     step.extract = list
   })
 }
@@ -174,7 +206,8 @@ function handleUpdateExtract(
   mutateStep(stepIndex, (step) => {
     const list: ExtractRuleSpec[] = step.extract ? [...step.extract] : []
     if (!list[extractIndex]) return
-    list[extractIndex] = { ...list[extractIndex], [field]: value }
+    const nextVal = field === 'target_set_slug' ? (value.trim() || null) : value
+    list[extractIndex] = { ...list[extractIndex], [field]: nextVal }
     step.extract = list
   })
 }
@@ -271,7 +304,21 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
 
         <!-- Structured Kind-Specific Fields (Zero JS Sandbox) -->
         <div class="step-card-body">
-          <div v-if="step.kind === 'set_var'" class="sm-field-grid">
+          <div v-if="step.kind === 'set_var'" class="sm-field-grid set-var-grid">
+            <label class="sm-field">
+              <span class="sm-field-label">{{ t('api.stepTargetSetLabel') }}</span>
+              <SmSelect
+                class="compact-input"
+                :model-value="step.target_set_slug ?? ''"
+                :options="targetSetOptions"
+                :menu-min-width="180"
+                @change="
+                  mutateStep(idx, (s) => {
+                    s.target_set_slug = $event.trim() || null
+                  })
+                "
+              />
+            </label>
             <label class="sm-field">
               <span class="sm-field-label">{{ t('api.stepVarName') }}</span>
               <input
@@ -291,7 +338,7 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
               <VarInput
                 input-class="sm-input sm-mono compact-input"
                 :model-value="formatJsonInput(step.value)"
-                :interface-vars="priorStepVars(idx)"
+                :var-sets="priorStepVarSets(idx)"
                 scene="bank_step"
                 placeholder="${faker.uuid()}"
                 @update:model-value="
@@ -326,9 +373,9 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
                 :rows="2"
                 textarea-class="sm-textarea sm-mono"
                 :model-value="step.override_body ?? ''"
-                :interface-vars="priorStepVars(idx)"
+                :var-sets="priorStepVarSets(idx)"
                 scene="bank_step"
-                placeholder='{"key": "${vars.token}"}'
+                placeholder='{"key": "${vars.global.token}"}'
                 @update:model-value="
                   mutateStep(idx, (s) => {
                     s.override_body = $event.length > 0 ? $event : null
@@ -433,6 +480,13 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
                     )
                   "
                 />
+                <SmSelect
+                  class="compact-input"
+                  :model-value="ext.target_set_slug ?? ''"
+                  :options="targetSetOptions"
+                  :menu-min-width="160"
+                  @change="handleUpdateExtract(idx, extIdx, 'target_set_slug', $event)"
+                />
                 <button
                   type="button"
                   class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm del-btn"
@@ -531,6 +585,10 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
   gap: 10px;
 }
 
+.set-var-grid {
+  grid-template-columns: 180px 1fr 1.4fr;
+}
+
 .step-stack {
   display: flex;
   flex-direction: column;
@@ -566,7 +624,7 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
 
 .extract-row {
   display: grid;
-  grid-template-columns: 1fr 110px 1.4fr 28px;
+  grid-template-columns: 1fr 96px 1.2fr 150px 28px;
   gap: 6px;
   align-items: center;
 }

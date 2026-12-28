@@ -13,7 +13,6 @@ import {
 defineProps<{
   modelValue: KvRow[]
   autoHeaders: AutoHeaderRow[]
-  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -47,7 +46,6 @@ function formatAutoValue(row: AutoHeaderRow): string {
       :allow-bulk-edit="true"
       :key-suggestions="COMMON_HEADER_NAMES"
       :value-suggestions-for-key="getHeaderValueSuggestions"
-      :interface-vars="interfaceVars"
       scene="outbound_request"
       @clear="emit('clear')"
       @update:model-value="emit('update:modelValue', $event)"

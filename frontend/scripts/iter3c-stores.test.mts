@@ -134,30 +134,36 @@ function makeBaseProject(): SimMockProjectEnvelope {
           is_enabled: true,
         },
       ],
-      variables: [
+      sets: [
         {
-          key: 'default_tenant',
-          name: 'Default Tenant',
-          scope: 'global',
-          api_key: null,
-          value: 'acme',
-          is_secret: false,
-          source: 'manual',
-        },
-      ],
-      operations: [
-        {
-          key: 'count_orders',
-          name: 'Count Orders',
-          op_type: 'db_query',
-          datasource_key: 'local_sqlite',
-          sql_text: 'SELECT 1 AS c',
-          redis_command: null,
-          redis_args: null,
-          timeout_ms: 3000,
-          max_rows: 100,
-          is_write: false,
-          capture_rules: [],
+          slug: 'global',
+          name: 'Global Variables',
+          description: '',
+          is_builtin: true,
+          variables: [
+            {
+              key: 'default_tenant',
+              name: 'Default Tenant',
+              value: 'acme',
+              is_secret: false,
+              source: 'manual',
+            },
+          ],
+          operations: [
+            {
+              key: 'count_orders',
+              name: 'Count Orders',
+              op_type: 'db_query',
+              datasource_key: 'local_sqlite',
+              sql_text: 'SELECT 1 AS c',
+              redis_command: null,
+              redis_args: null,
+              timeout_ms: 3000,
+              max_rows: 100,
+              is_write: false,
+              capture_rules: [],
+            },
+          ],
         },
       ],
     },
@@ -675,25 +681,24 @@ test('workspace store CRUD mutators enforce managed_by_server and secret hygiene
   )
   assert.equal(workspace.deleteDatasource('local_mysql'), true)
 
-  // Bank Variable CRUD + secret hygiene
-  const addedBankVar = workspace.upsertBankVariable({
+  // Bank Variable CRUD + secret hygiene (scoped by variable set slug)
+  const addedBankVar = workspace.upsertBankVariable('global', {
     key: 'db_token',
     name: 'DB Token',
-    scope: 'global',
-    api_key: null,
     value: 'strip-me',
     is_secret: true,
     source: 'manual',
   })
   assert.equal(addedBankVar?.value, null)
-  assert.equal(workspace.deleteBankVariable('global', null, 'db_token'), true)
+  assert.equal(workspace.deleteBankVariable('global', 'db_token'), true)
 
-  // Bank Operation CRUD
+  // Bank Operation CRUD (scoped by variable set slug)
   const addedOp = workspace.upsertBankOperation(
+    'global',
     createDefaultBankOperation('redis_cmd', 'local_sqlite'),
   )
   assert.ok(addedOp !== null)
-  assert.equal(workspace.deleteBankOperation(addedOp.key), true)
+  assert.equal(workspace.deleteBankOperation('global', addedOp.key), true)
 
   // Scenario CRUD
   const newScenario = createDefaultScenario(workspace.activeScenarios.map((s) => s.id))

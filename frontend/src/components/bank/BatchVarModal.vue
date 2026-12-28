@@ -2,10 +2,8 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Check, Trash2, X } from 'lucide-vue-next'
-import type { BankVariableScope, BankVariableSpec } from '../../types/host.ts'
+import type { BankVariableSpec } from '../../types/host.ts'
 import { isValidEntityKey } from '../../utils/envBankDraft.ts'
-import type { SmSelectOption } from '../../utils/selectMenu.ts'
-import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 
@@ -13,13 +11,11 @@ interface DraftRow {
   id: string
   key: string
   value: string
-  scope: BankVariableScope
 }
 
 const props = defineProps<{
   open: boolean
-  defaultScope?: BankVariableScope
-  defaultApiKey?: string | null
+  setSlug?: string
   existingKeys: string[]
 }>()
 
@@ -36,8 +32,8 @@ function nextId(): string {
   return `dbv-${seq}`
 }
 
-function emptyRow(scope: BankVariableScope): DraftRow {
-  return { id: nextId(), key: '', value: '', scope }
+function emptyRow(): DraftRow {
+  return { id: nextId(), key: '', value: '' }
 }
 
 const mode = ref<'table' | 'bulk'>('table')
@@ -47,15 +43,9 @@ const bulkText = ref('')
 const errorMsg = ref('')
 const badRowIds = ref<Set<string>>(new Set())
 
-const scopeOptions = computed<SmSelectOption[]>(() => [
-  { value: 'global', label: t('bank.varScopeGlobal') },
-  { value: 'api', label: t('bank.varScopeApi') },
-  { value: 'scenario', label: t('bank.varScopeScenario') },
-])
-
 const displayRows = computed(() => [
   ...rows.value.map((r) => ({ ...r, isGhost: false })),
-  { id: ghostId.value, key: '', value: '', scope: props.defaultScope ?? 'global', isGhost: true },
+  { id: ghostId.value, key: '', value: '', isGhost: true },
 ])
 
 const readyCount = computed(() => {
@@ -68,7 +58,7 @@ watch(
   (isOpen) => {
     if (!isOpen) return
     mode.value = 'table'
-    rows.value = [emptyRow(props.defaultScope ?? 'global')]
+    rows.value = [emptyRow()]
     ghostId.value = nextId()
     bulkText.value = ''
     errorMsg.value = ''
@@ -77,20 +67,18 @@ watch(
 )
 
 function parseBulk(text: string): DraftRow[] {
-  const scope = props.defaultScope ?? 'global'
   const out: DraftRow[] = []
   for (const rawLine of text.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
     const eqIdx = rawLine.indexOf('=')
     if (eqIdx < 0) {
-      out.push({ id: nextId(), key: trimmed, value: '', scope })
+      out.push({ id: nextId(), key: trimmed, value: '' })
     } else {
       out.push({
         id: nextId(),
         key: rawLine.slice(0, eqIdx).trim(),
         value: rawLine.slice(eqIdx + 1),
-        scope,
       })
     }
   }
@@ -110,7 +98,7 @@ function switchMode(next: 'table' | 'bulk'): void {
     bulkText.value = serializeBulk(rows.value)
   } else {
     const parsed = parseBulk(bulkText.value)
-    rows.value = parsed.length > 0 ? parsed : [emptyRow(props.defaultScope ?? 'global')]
+    rows.value = parsed.length > 0 ? parsed : [emptyRow()]
   }
   errorMsg.value = ''
   badRowIds.value = new Set()
@@ -119,7 +107,7 @@ function switchMode(next: 'table' | 'bulk'): void {
 
 function onCellInput(
   row: { id: string; isGhost: boolean },
-  field: 'key' | 'value' | 'scope',
+  field: 'key' | 'value',
   val: string,
 ): void {
   if (row.isGhost) {
@@ -128,7 +116,6 @@ function onCellInput(
       id: ghostId.value,
       key: field === 'key' ? val : '',
       value: field === 'value' ? val : '',
-      scope: field === 'scope' ? (val as BankVariableScope) : (props.defaultScope ?? 'global'),
     }
     ghostId.value = nextId()
     rows.value.push(promoted)
@@ -142,8 +129,7 @@ function onCellInput(
   }
   const target = rows.value.find((r) => r.id === row.id)
   if (!target) return
-  if (field === 'scope') target.scope = val as BankVariableScope
-  else target[field] = val
+  target[field] = val
   if (badRowIds.value.has(row.id)) {
     const next = new Set(badRowIds.value)
     next.delete(row.id)
@@ -153,13 +139,13 @@ function onCellInput(
 
 function removeRow(id: string): void {
   rows.value = rows.value.filter((r) => r.id !== id)
-  if (rows.value.length === 0) rows.value.push(emptyRow(props.defaultScope ?? 'global'))
+  if (rows.value.length === 0) rows.value.push(emptyRow())
 }
 
 function handleSave(): void {
   if (mode.value === 'bulk') {
     const parsed = parseBulk(bulkText.value)
-    rows.value = parsed.length > 0 ? parsed : [emptyRow(props.defaultScope ?? 'global')]
+    rows.value = parsed.length > 0 ? parsed : [emptyRow()]
     mode.value = 'table'
   }
   const active = rows.value.filter((r) => r.key.trim() || r.value)
@@ -172,10 +158,10 @@ function handleSave(): void {
   const invalid = new Set<string>()
   for (const row of active) {
     const key = row.key.trim()
-    if (!key || !isValidEntityKey(key) || seen.has(`${row.scope}:${key}`) || (row.scope === 'global' && seen.has(key))) {
+    if (!key || !isValidEntityKey(key) || seen.has(key)) {
       invalid.add(row.id)
     } else {
-      seen.add(`${row.scope}:${key}`)
+      seen.add(key)
     }
   }
   if (invalid.size > 0) {
@@ -189,8 +175,6 @@ function handleSave(): void {
     return {
       key,
       name: key,
-      scope: r.scope,
-      api_key: r.scope === 'api' ? (props.defaultApiKey ?? null) : null,
       value: r.value,
       is_secret: false,
       source: 'manual',
@@ -206,7 +190,10 @@ function handleSave(): void {
     <div v-if="open" class="sm-modal-backdrop" @mousedown.self="emit('close')">
       <div class="sm-modal bvm-modal" role="dialog" aria-modal="true" :aria-label="t('bank.batchVarModalTitle')">
         <header class="sm-modal-header">
-          <h3 class="sm-modal-title">{{ t('bank.batchVarModalTitle') }}</h3>
+          <h3 class="sm-modal-title">
+            {{ t('bank.batchVarModalTitle') }}
+            <span v-if="setSlug" class="sm-mono bvm-set-badge">{{ setSlug }}</span>
+          </h3>
           <button type="button" class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm" @click="emit('close')">
             <X :size="14" />
           </button>
@@ -249,7 +236,6 @@ function handleSave(): void {
                 <tr>
                   <th class="bvm-col-key">{{ t('bank.batchVarKeyCol') }}</th>
                   <th class="bvm-col-val">{{ t('bank.batchVarValueCol') }}</th>
-                  <th class="bvm-col-scope">{{ t('bank.batchVarScopeCol') }}</th>
                   <th class="bvm-col-act" />
                 </tr>
               </thead>
@@ -277,13 +263,6 @@ function handleSave(): void {
                       :placeholder="t('bank.varValueLabel')"
                       scene="bank_var"
                       @update:model-value="onCellInput(row, 'value', $event)"
-                    />
-                  </td>
-                  <td>
-                    <SmSelect
-                      :model-value="row.scope"
-                      :options="scopeOptions"
-                      @change="onCellInput(row, 'scope', $event)"
                     />
                   </td>
                   <td class="bvm-col-act">
@@ -330,10 +309,20 @@ function handleSave(): void {
 
 <style scoped>
 .bvm-modal {
-  width: min(780px, 94vw);
+  width: min(720px, 94vw);
   max-height: 86vh;
   display: flex;
   flex-direction: column;
+}
+
+.bvm-set-badge {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+  padding: 1px 6px;
+  border-radius: 4px;
 }
 
 .bvm-body {
@@ -391,9 +380,8 @@ function handleSave(): void {
   table-layout: fixed;
 }
 
-.bvm-col-key { width: 30%; }
-.bvm-col-val { width: 42%; }
-.bvm-col-scope { width: 20%; }
+.bvm-col-key { width: 38%; }
+.bvm-col-val { width: 54%; }
 .bvm-col-act { width: 40px; text-align: center; }
 
 .bvm-table tr.is-ghost td {

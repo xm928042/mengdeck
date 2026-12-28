@@ -16,8 +16,8 @@ import {
   TEMPLATE_COMPLETION_LANGUAGES,
   disposeTplCompletion,
   registerTplCompletion,
-  setCompletionCaptureVars,
   setCompletionEnvVars,
+  setCompletionVarSets,
   setCompletionWorkspaceVars,
 } from '../src/utils/tplCompletionProvider.ts'
 import {
@@ -79,14 +79,20 @@ function makeContext(overrides: Partial<VarSuggestContext> = {}): VarSuggestCont
   return {
     mode: 'request',
     envVars: [
-      { key: 'BASE_URL', envName: 'Local', valuePreview: 'http://127.0.0.1:9000', isSecret: false },
-      { key: 'API_TOKEN', envName: 'Local', valuePreview: null, isSecret: true },
+      { key: 'BASE_URL', envName: 'Local [local]', valuePreview: 'http://127.0.0.1:9000', isSecret: false },
+      { key: 'API_TOKEN', envName: 'Team [server]', valuePreview: null, isSecret: true },
     ],
     globalVars: [
       { name: 'tenant_id', description: '租户 ID', valuePreview: 't_01', isSecret: false },
       { name: 'db_secret', description: '数据库密码', valuePreview: null, isSecret: true },
     ],
-    interfaceVars: [{ name: 'order_id', description: '提取的订单 ID', valuePreview: null, isSecret: false }],
+    varSets: [
+      {
+        slug: 'checkout_ctx',
+        name: 'Checkout Context',
+        variables: [{ name: 'order_id', description: '提取的订单 ID', valuePreview: null, isSecret: false }],
+      },
+    ],
     functions: SAMPLE_FUNCTIONS,
     locale: 'zh-CN',
     ...overrides,
@@ -282,15 +288,16 @@ test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, m
   const ctx = makeContext()
 
   const rootItems = buildVarSuggestions('', ctx)
-  assert.equal(rootItems[0]?.label, 'vars.BASE_URL')
-  assert.equal(rootItems[1]?.label, 'vars.API_TOKEN')
-  assert.equal(rootItems[1]?.isSecret, true)
-  assert.equal(rootItems[2]?.label, 'vars.order_id')
-  assert.equal(rootItems[3]?.label, 'vars.tenant_id')
+  assert.ok(rootItems.some((item) => item.label === 'env.BASE_URL'))
+  const apiTokItem = rootItems.find((item) => item.label === 'env.API_TOKEN')
+  assert.ok(apiTokItem)
+  assert.equal(apiTokItem.isSecret, true)
+  assert.ok(rootItems.some((item) => item.label === 'vars.global.tenant_id' || item.label === 'vars.tenant_id'))
+  assert.equal(rootItems.some((item) => item.label.includes('vars.interface')), false)
 
   // Case-insensitive match on env key
   const tokItems = buildVarSuggestions('tok', ctx)
-  assert.ok(tokItems.some((item) => item.label === 'vars.API_TOKEN'))
+  assert.ok(tokItems.some((item) => item.label === 'env.API_TOKEN'))
 
   // Namespace drill-downs: outbound_request hides request.*, mock_body exposes all 9
   assert.equal(buildVarSuggestions('request.', ctx).length, 0)
@@ -331,17 +338,28 @@ test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, m
   assert.equal(fakerItems.length, 1)
   assert.equal(fakerItems[0]?.label, 'faker.id_card_cn')
 
+  const envItems = buildVarSuggestions('env.', makeContext({
+    envVars: [
+      { key: 'BASE_URL', envName: 'Local [local]', valuePreview: null, isSecret: false },
+      { key: 'API_TOKEN', envName: 'Team [server]', valuePreview: null, isSecret: true },
+    ],
+  }))
+  assert.equal(envItems.length, 2)
+  assert.ok(envItems.some((item) => item.label === 'env.BASE_URL' && String(item.detail).includes('[local]')))
+  assert.ok(envItems.some((item) => item.label === 'env.API_TOKEN' && String(item.detail).includes('[server]')))
+
   const globalItems = buildVarSuggestions('vars.global.', ctx)
   assert.equal(globalItems.length, 2)
   assert.ok(globalItems.every((item) => item.label.startsWith('vars.global.')))
 
-  const ifaceItems = buildVarSuggestions('vars.interface.', ctx)
-  assert.equal(ifaceItems.length, 1)
-  assert.equal(ifaceItems[0]?.label, 'vars.interface.order_id')
+  const setItems = buildVarSuggestions('vars.checkout_ctx.', ctx)
+  assert.equal(setItems.length, 1)
+  assert.equal(setItems[0]?.label, 'vars.checkout_ctx.order_id')
 
   const mockRoot = buildVarSuggestions('', makeContext({ mode: 'mock' }))
-  assert.equal(mockRoot[0]?.label, 'vars.global.tenant_id')
-  assert.equal(mockRoot[2]?.label, 'vars.interface.order_id')
+  assert.ok(mockRoot.some((item) => item.label === 'vars.global.tenant_id'))
+  assert.ok(mockRoot.some((item) => item.label === 'vars.checkout_ctx.'))
+  assert.equal(mockRoot.some((item) => item.label.includes('vars.interface')), false)
 
   // Cap at 40 items
   const manyFunctions = Array.from({ length: 60 }, (_, idx) => ({
@@ -357,7 +375,7 @@ test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, m
   assert.equal(capped.length, 40)
 
   // Secret hover preview never exposes plaintext
-  const secretPreview = resolveVarPreview('vars.API_TOKEN', ctx)
+  const secretPreview = resolveVarPreview('env.API_TOKEN', ctx)
   assert.equal(secretPreview.isSecret, true)
   assert.equal(secretPreview.value, null)
 
@@ -404,18 +422,40 @@ test('collectWorkspaceVarCatalog resolves active env fallback and merges keychai
     apis: [],
     bank: {
       datasources: [],
-      variables: [
+      sets: [
         {
-          key: 'g_key',
-          name: 'tenant',
-          scope: 'global',
-          api_key: null,
-          value: 'acme',
-          is_secret: false,
-          source: 'manual',
+          slug: 'global',
+          name: 'Global Variables',
+          description: '',
+          is_builtin: true,
+          variables: [
+            {
+              key: 'g_key',
+              name: 'tenant',
+              value: 'acme',
+              is_secret: false,
+              source: 'manual',
+            },
+          ],
+          operations: [],
+        },
+        {
+          slug: 'checkout_ctx',
+          name: 'Checkout Context',
+          description: '',
+          is_builtin: false,
+          variables: [
+            {
+              key: 'extracted_id',
+              name: 'Extracted ID',
+              value: 'ord-1',
+              is_secret: false,
+              source: 'capture',
+            },
+          ],
+          operations: [],
         },
       ],
-      operations: [],
     },
     scenarios: [],
     load_plans: [],
@@ -426,7 +466,6 @@ test('collectWorkspaceVarCatalog resolves active env fallback and merges keychai
     project,
     null,
     { 'env/prod': ['KEYCHAIN_ONLY'], bank: ['BANK_SECRET'] },
-    ['extracted_id'],
   )
   assert.equal(catalog.activeEnvSlug, 'prod')
   assert.equal(catalog.envVars.find((v) => v.key === 'HOST')?.valuePreview, 'http://prod.local')
@@ -434,7 +473,7 @@ test('collectWorkspaceVarCatalog resolves active env fallback and merges keychai
   assert.equal(catalog.envVars.find((v) => v.key === 'SECRET_TOKEN')?.isSecret, true)
   assert.equal(catalog.envVars.find((v) => v.key === 'KEYCHAIN_ONLY')?.isSecret, true)
   assert.equal(catalog.globalVars.find((v) => v.name === 'BANK_SECRET')?.isSecret, true)
-  assert.equal(catalog.interfaceVars[0]?.name, 'extracted_id')
+  assert.equal(catalog.varSets.find((s) => s.slug === 'checkout_ctx')?.variables[0]?.name, 'Extracted ID')
 
   const empty = collectWorkspaceVarCatalog(null, null, {})
   assert.equal(empty.envVars.length, 0)
@@ -500,25 +539,23 @@ test('browser demo transport serves template function catalog and Monaco provide
   registerTplCompletion(fakeMonaco, { loadFunctions: async () => SAMPLE_FUNCTIONS })
   assert.deepEqual(registeredLangs, [...TEMPLATE_COMPLETION_LANGUAGES])
   assert.equal(registeredLangs[registeredLangs.length - 1], LANG_ID)
-  setCompletionEnvVars([{ key: 'API_TOKEN', envName: 'Local', isSecret: true }])
+  setCompletionEnvVars([{ key: 'API_TOKEN', envName: 'Local', scope: 'local', isSecret: true }])
   setCompletionWorkspaceVars([{ name: 'tenant', description: 'Tenant' }])
-  setCompletionCaptureVars(['order_id'])
+  setCompletionVarSets([{ slug: 'checkout_ctx', name: 'Checkout', variables: [{ name: 'order_id' }] }])
 
   assert.ok(providerObj)
-  // Root `${` immediately surfaces env/global/interface vars, namespaces, builtins, and faker methods
+  // Root `${` surfaces env.*, vars.*, namespaces, builtins, and faker methods (zero vars.interface)
   const rootRes = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"auth":"${"}' },
     { lineNumber: 1, column: 12 },
   )
-  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.API_TOKEN'))
-  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.tenant'))
-  // Unified Desktop engine consistently emits flat vars.<name> at root `${` (matching VarInput);
-  // namespaced `vars.interface.order_id` is exposed under `${vars.` and `${vars.interface.`.
-  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.order_id'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'env.API_TOKEN'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.tenant' || s.label === 'vars.global.tenant'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'request.'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'faker.'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'uuid'))
+  assert.equal(rootRes.suggestions.some((s) => s.label.startsWith('vars.interface')), false)
   // Faker methods are grouped under faker.* / faker_<locale>.* rather than flattened at root `${`
   assert.equal(rootRes.suggestions.some((s) => s.label === 'faker.id_card_cn'), false)
   assert.ok(rootRes.suggestions.some((s) => s.label === 'faker_ja.'))
@@ -528,8 +565,8 @@ test('browser demo transport serves template function catalog and Monaco provide
     { getLineContent: () => '{"auth":"${vars"}' },
     { lineNumber: 1, column: 16 },
   )
-  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText, 'vars.API_TOKEN')
-  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'vars.tenant')?.insertText, 'vars.tenant')
+  assert.ok(varsNoDot.suggestions.some((s) => s.insertText === 'vars.tenant' || s.insertText === 'vars.global.tenant'))
+  assert.equal(varsNoDot.suggestions.some((s) => s.label.startsWith('vars.interface')), false)
 
   const fakerRes = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"id":"${faker.id"}' },
@@ -544,10 +581,15 @@ test('browser demo transport serves template function catalog and Monaco provide
     { getLineContent: () => '{"auth":"${vars.}' },
     { lineNumber: 1, column: 17 },
   )
-  assert.equal(varsRes.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText, 'vars.API_TOKEN')
-  assert.equal(varsRes.suggestions.find((s) => s.label === 'vars.tenant')?.insertText, 'vars.tenant')
   assert.ok(varsRes.suggestions.some((s) => s.label === 'vars.global.'))
-  assert.ok(varsRes.suggestions.some((s) => s.label === 'vars.interface.'))
+  assert.ok(varsRes.suggestions.some((s) => s.label === 'vars.checkout_ctx.'))
+  assert.equal(varsRes.suggestions.some((s) => s.label.startsWith('vars.interface')), false)
+
+  const setMembers = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"id":"${vars.checkout_ctx.}' },
+    { lineNumber: 1, column: 28 },
+  )
+  assert.ok(setMembers.suggestions.some((s) => s.label === 'order_id' || s.label === 'vars.checkout_ctx.order_id'))
 
   // Bare $ in JSON key position returns ONLY the 6 SimMock directive keywords ($if / $raw / ...)
   const keyBare = await providerObj.provideCompletionItems(
@@ -580,13 +622,20 @@ test('browser demo transport serves template function catalog and Monaco provide
     4,
   )
 
-  // Drill-down on bare $vars., $faker., and $request.
+  // Drill-down on bare $env., $vars., $faker., and $request.
+  const bareEnv = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"a":"$env."}' },
+    { lineNumber: 1, column: 12 },
+  )
+  assert.equal(bareEnv.suggestions.find((s) => s.insertText === '${env.API_TOKEN}')?.label, 'env.API_TOKEN')
+
   const bareVars = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"a":"$vars."}' },
     { lineNumber: 1, column: 13 },
   )
-  assert.equal(bareVars.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText, '${vars.API_TOKEN}')
   assert.equal(bareVars.suggestions.find((s) => s.label === 'vars.global.')?.insertText, '\\${vars.global.$0}')
+  assert.equal(bareVars.suggestions.find((s) => s.label === 'vars.checkout_ctx.')?.insertText, '\\${vars.checkout_ctx.$0}')
+  assert.equal(bareVars.suggestions.some((s) => s.label.startsWith('vars.interface')), false)
 
   const bareFaker = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"a":"$faker.id"}' },

@@ -67,8 +67,8 @@ import {
 import { formatCaptureUndoLabel } from './utils/captureHelpers.ts'
 import { applyThemeToDocument } from './utils/themeTransition.ts'
 import {
-  setCompletionCaptureVars,
   setCompletionEnvVars,
+  setCompletionVarSets,
   setCompletionWorkspaceVars,
 } from './utils/tplCompletionProvider.ts'
 import { collectWorkspaceVarCatalog } from './utils/varContext.ts'
@@ -302,7 +302,7 @@ watch(
       traffic.resetForWorkspace()
       setCompletionEnvVars([])
       setCompletionWorkspaceVars([])
-      setCompletionCaptureVars([])
+      setCompletionVarSets([])
     }
   },
 )
@@ -327,15 +327,15 @@ watch(
     workspace.draftProject,
     workspace.activeEnvSlug,
     workspace.secretKeyCache,
-    workbench.selectedMockApiKey,
-    activeTabExtractVarNames.value,
   ] as const,
-  ([project, envSlug, secretKeys, mockApiKey, extractVars]) => {
-    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys, extractVars, mockApiKey)
+  ([project, envSlug, secretKeys]) => {
+    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys)
     setCompletionEnvVars(
       catalog.envVars.map((item) => ({
         key: item.key,
         envName: item.envName,
+        scope: catalog.activeEnvScope ?? undefined,
+        description: item.description,
         isSecret: item.isSecret,
       })),
     )
@@ -346,7 +346,7 @@ watch(
         isSecret: item.isSecret,
       })),
     )
-    setCompletionCaptureVars(catalog.interfaceVars.map((item) => item.name))
+    setCompletionVarSets(catalog.varSets)
   },
   { immediate: true, deep: true },
 )

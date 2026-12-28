@@ -468,6 +468,7 @@ export function createDefaultScenarioStep(kind: ScenarioStepKind): ScenarioStepS
         override_body: null,
         var_name: 'var_name',
         value: '',
+        target_set_slug: null,
         delay_ms: null,
         extract: [],
         assertions: [],

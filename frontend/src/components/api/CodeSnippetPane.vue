@@ -73,7 +73,6 @@ const varContext = computed(() =>
     workspace.draftProject,
     workspace.activeEnvSlug,
     workspace.secretKeyCache,
-    tabs.activeTab?.apiKey,
   ),
 )
 

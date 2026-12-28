@@ -3,6 +3,9 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   DesktopHostError,
+  PersonalSyncPlanResponse,
+  PersonalSyncPushOutcome,
+  PersonalSyncPushRequest,
   SimMockProjectEnvelope,
   SyncPlan,
   SyncPushOutcome,
@@ -46,6 +49,17 @@ export const useSyncStore = defineStore('sync', () => {
   const selectedEntityKey = ref<string | null>(null)
   const lastOutcome = shallowRef<SyncPushOutcome | null>(null)
   const lastError = ref<DesktopHostError | null>(null)
+
+  // Unified Sync Center tab & Personal Space 3-way sync state
+  const centerTab = ref<'personal' | 'projects'>('personal')
+  const personalPlan = shallowRef<PersonalSyncPlanResponse | null>(null)
+  const personalPulling = ref<boolean>(false)
+  const personalPushing = ref<boolean>(false)
+  const personalOutcome = shallowRef<PersonalSyncPushOutcome | null>(null)
+  const personalError = ref<DesktopHostError | null>(null)
+  const personalConflictStrategy = ref<string>('')
+  const personalResolutions = ref<Record<string, 'local' | 'remote'>>({})
+  const personalSelectedKey = ref<string | null>(null)
 
   const conflictKeys = computed<string[]>(() =>
     (syncPlan.value?.items ?? [])
@@ -97,6 +111,107 @@ export const useSyncStore = defineStore('sync', () => {
 
   function clearError(): void {
     lastError.value = null
+    personalError.value = null
+  }
+
+  function setCenterTab(tab: 'personal' | 'projects'): void {
+    centerTab.value = tab
+  }
+
+  function setPersonalResolution(entityKey: string, choice: 'local' | 'remote'): void {
+    personalResolutions.value = {
+      ...personalResolutions.value,
+      [entityKey]: choice,
+    }
+  }
+
+  function clearPersonalResolutions(): void {
+    personalResolutions.value = {}
+  }
+
+  async function pullPersonalSyncPlan(): Promise<PersonalSyncPlanResponse | null> {
+    personalPulling.value = true
+    personalError.value = null
+    personalOutcome.value = null
+    try {
+      const res = await client.personalSyncPullPlan()
+      personalPlan.value = res
+      personalResolutions.value = {}
+      const preferred =
+        res.plan.items.find((item) => item.status === 'conflict') ??
+        res.plan.items.find((item) => item.status !== 'unchanged') ??
+        res.plan.items[0] ??
+        null
+      personalSelectedKey.value = preferred?.entity_key ?? null
+      return res
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return null
+    } finally {
+      personalPulling.value = false
+    }
+  }
+
+  async function commitPersonalSyncPush(
+    override?: PersonalSyncPushRequest,
+  ): Promise<PersonalSyncPushOutcome | null> {
+    personalPushing.value = true
+    personalError.value = null
+    try {
+      const strategy = (override?.conflict_strategy ?? personalConflictStrategy.value).trim()
+      const resMap = override?.resolutions ?? personalResolutions.value
+      const hasResolutions = Object.keys(resMap).length > 0
+      const req: PersonalSyncPushRequest = {
+        conflict_strategy: strategy || null,
+        resolutions: hasResolutions ? { ...resMap } : null,
+        expected_revision:
+          override?.expected_revision ?? personalPlan.value?.remote_revision ?? null,
+      }
+      const outcome = await client.personalSyncCommitPush(req)
+      personalOutcome.value = outcome
+      if (outcome.conflict) {
+        if (outcome.error) {
+          personalError.value = outcome.error
+        }
+        if (outcome.plan && personalPlan.value) {
+          personalPlan.value = {
+            ...personalPlan.value,
+            plan: outcome.plan,
+          }
+          const firstConflict = outcome.plan.items.find((item) => item.status === 'conflict')
+          if (firstConflict) {
+            personalSelectedKey.value = firstConflict.entity_key
+          }
+        }
+      } else if (outcome.synced) {
+        personalResolutions.value = {}
+        personalConflictStrategy.value = ''
+        if (personalPlan.value && outcome.space) {
+          personalPlan.value = {
+            ...personalPlan.value,
+            local_space: outcome.space,
+            remote_space: outcome.space,
+            base_hashes: outcome.base_hashes,
+            remote_revision: outcome.revision ?? personalPlan.value.remote_revision,
+            plan: outcome.plan ?? {
+              items: [],
+              unchanged_count: 0,
+              push_count: 0,
+              pull_count: 0,
+              converged_count: 0,
+              conflict_count: 0,
+              skipped_local_envs: [],
+            },
+          }
+        }
+      }
+      return outcome
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return null
+    } finally {
+      personalPushing.value = false
+    }
   }
 
   function saveCurrentWorkspaceConfig(): void {
@@ -511,6 +626,15 @@ export const useSyncStore = defineStore('sync', () => {
     selectedEntityKey,
     lastOutcome,
     lastError,
+    centerTab,
+    personalPlan,
+    personalPulling,
+    personalPushing,
+    personalOutcome,
+    personalError,
+    personalConflictStrategy,
+    personalResolutions,
+    personalSelectedKey,
     conflictKeys,
     unresolvedConflictKeys,
     isBusy,
@@ -519,6 +643,11 @@ export const useSyncStore = defineStore('sync', () => {
     canPush,
     setClient,
     clearError,
+    setCenterTab,
+    setPersonalResolution,
+    clearPersonalResolutions,
+    pullPersonalSyncPlan,
+    commitPersonalSyncPush,
     syncFromActiveWorkspace,
     resetForWorkspace,
     pullAndComputePlan,

@@ -8,6 +8,7 @@
 import type * as MonacoType from 'monaco-editor/esm/vs/editor/editor.api'
 import {
   type BankVarMeta,
+  type BankVarSetMeta,
   type EnvVarMeta,
 } from './tplCompletion.ts'
 import {
@@ -63,7 +64,7 @@ let _functionsPromise: Promise<FunctionMeta[]> | null = null
 
 let envVars: EnvVarMeta[] = []
 let workspaceVars: BankVarMeta[] = []
-let interfaceCaps: string[] = []
+let varSets: BankVarSetMeta[] = []
 
 export interface TplCompletionDeps {
   loadFunctions: () => Promise<FunctionMeta[]>
@@ -71,6 +72,7 @@ export interface TplCompletionDeps {
 
 const DIRECTIVE_MAP = new Map(DIRECTIVE_DOCS.map((d) => [d.key, d]))
 const HOVER_CTX_MAP: Record<string, string> = {
+  env: 'tplProvider.ctxEnv',
   vars: 'tplProvider.ctxVars',
   request: 'tplProvider.ctxRequest',
   path: 'tplProvider.ctxPath',
@@ -144,8 +146,8 @@ export function setCompletionWorkspaceVars(vars: BankVarMeta[]): void {
   workspaceVars = vars.slice()
 }
 
-export function setCompletionCaptureVars(caps: string[]): void {
-  interfaceCaps = caps.slice()
+export function setCompletionVarSets(sets: BankVarSetMeta[]): void {
+  varSets = sets.slice()
 }
 
 export function disposeTplCompletion(): void {
@@ -162,7 +164,7 @@ export function disposeTplCompletion(): void {
   _functionsPromise = null
   envVars = []
   workspaceVars = []
-  interfaceCaps = []
+  varSets = []
 }
 
 export function registerTplCompletion(
@@ -200,7 +202,7 @@ export function registerTplCompletion(
         includeEnvVars: true,
         envVars: envVars.map((v) => ({
           key: v.key,
-          envName: v.envName,
+          envName: v.scope ? `${v.envName ?? v.key} [${v.scope}]` : v.envName,
           description: v.description,
           isSecret: v.isSecret,
         })),
@@ -210,7 +212,18 @@ export function registerTplCompletion(
           source: v.source,
           isSecret: v.isSecret,
         })),
-        interfaceVars: interfaceCaps.map((name) => ({ name })),
+        varSets: varSets.map((s) => ({
+          slug: s.slug,
+          name: s.name,
+          isBuiltin: s.isBuiltin,
+          description: s.description,
+          variables: s.variables.map((v) => ({
+            name: v.name,
+            description: v.description,
+            source: v.source,
+            isSecret: v.isSecret,
+          })),
+        })),
         functions,
         locale: activeLocale(),
         templateSuggest: true,

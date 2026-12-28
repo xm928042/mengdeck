@@ -1,16 +1,22 @@
 import { computed, onMounted, ref } from 'vue'
+import { useBankStore } from '../stores/bank.ts'
+import { useStorageStore } from '../stores/storage.ts'
 import { useWorkbenchStore } from '../stores/workbench.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import type { FunctionMeta } from '../utils/fnText.ts'
 import { getCachedTemplateFunctions, loadTemplateFunctionCatalog } from '../utils/templateCatalog.ts'
 import { collectWorkspaceVarCatalog } from '../utils/varContext.ts'
-import type { VarSuggestContext, VarSuggestMode, VarSuggestScene } from '../utils/varSuggest.ts'
+import type {
+  VarSuggestContext,
+  VarSuggestMode,
+  VarSuggestScene,
+  VarSuggestSetEntry,
+} from '../utils/varSuggest.ts'
 
 export interface UseTemplateVarContextOptions {
   mode?: () => VarSuggestMode
   scene?: () => VarSuggestScene | undefined
-  interfaceVars?: () => string[]
-  apiKey?: () => string | null
+  varSets?: () => VarSuggestSetEntry[]
 }
 
 const sharedFunctions = ref<FunctionMeta[]>(getCachedTemplateFunctions())
@@ -32,6 +38,8 @@ export async function ensureTemplateFunctionsLoaded(): Promise<FunctionMeta[]> {
 export function useTemplateVarContext(options: UseTemplateVarContextOptions = {}) {
   const workspace = useWorkspaceStore()
   const workbench = useWorkbenchStore()
+  const storage = useStorageStore()
+  const bank = useBankStore()
 
   onMounted(() => {
     void ensureTemplateFunctionsLoaded()
@@ -40,10 +48,11 @@ export function useTemplateVarContext(options: UseTemplateVarContextOptions = {}
   const varCatalog = computed(() =>
     collectWorkspaceVarCatalog(
       workspace.draftProject,
-      workspace.activeEnvSlug,
+      workspace.activeWorkspaceId ? workspace.activeEnvSlug : storage.activePersonalEnvSlug,
       workspace.secretKeyCache,
-      options.interfaceVars?.() ?? [],
-      options.apiKey?.() ?? workbench.selectedMockApiKey,
+      options.varSets?.() ?? [],
+      storage.personalEnvs,
+      bank.personalSets,
     ),
   )
 
@@ -52,7 +61,7 @@ export function useTemplateVarContext(options: UseTemplateVarContextOptions = {}
     scene: options.scene?.(),
     envVars: varCatalog.value.envVars,
     globalVars: varCatalog.value.globalVars,
-    interfaceVars: varCatalog.value.interfaceVars,
+    varSets: varCatalog.value.varSets,
     functions: sharedFunctions.value,
     locale: workbench.locale,
   }))

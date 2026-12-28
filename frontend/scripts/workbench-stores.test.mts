@@ -116,7 +116,7 @@ test('workspace store handles CRUD, secret-leak protection on save, port_in_use 
         },
       ],
       apis: [createDefaultApiSpec('graphql', 'imported')],
-      bank: { datasources: [], variables: [], operations: [] },
+      bank: { datasources: [], sets: [] },
       scenarios: [],
       load_plans: [],
       assets_manifest: [],
@@ -1085,46 +1085,50 @@ test('regression [P2-4] & [P3]: mergeImportedProject merges bank, preserves loca
             is_enabled: true,
           },
         ],
-        variables: [
+        sets: [
           {
-            key: 'default_currency',
-            name: 'Dup Currency',
-            scope: 'global',
-            api_key: null,
-            value: 'USD',
-            is_secret: false,
-            source: 'manual',
-          },
-          {
-            key: 'tax_rate',
-            name: 'Tax Rate',
-            scope: 'global',
-            api_key: null,
-            value: '0.13',
-            is_secret: false,
-            source: 'manual',
-          },
-        ],
-        operations: [
-          {
-            key: 'count_orders', // already exists -> skipped
-            name: 'Dup Count',
-            op_type: 'db_query',
-            datasource_key: 'local_sqlite',
-            sql_text: 'SELECT 1',
-            timeout_ms: 1000,
-            is_write: false,
-            capture_rules: [],
-          },
-          {
-            key: 'fetch_latest_order',
-            name: 'Fetch Latest Order',
-            op_type: 'db_query',
-            datasource_key: 'orders_pg',
-            sql_text: 'SELECT * FROM orders LIMIT 1',
-            timeout_ms: 2000,
-            is_write: false,
-            capture_rules: [],
+            slug: 'global',
+            name: 'Global Variables',
+            description: '',
+            is_builtin: true,
+            variables: [
+              {
+                key: 'default_currency',
+                name: 'Dup Currency',
+                value: 'USD',
+                is_secret: false,
+                source: 'manual',
+              },
+              {
+                key: 'tax_rate',
+                name: 'Tax Rate',
+                value: '0.13',
+                is_secret: false,
+                source: 'manual',
+              },
+            ],
+            operations: [
+              {
+                key: 'count_orders', // already exists -> skipped
+                name: 'Dup Count',
+                op_type: 'db_query',
+                datasource_key: 'local_sqlite',
+                sql_text: 'SELECT 1',
+                timeout_ms: 1000,
+                is_write: false,
+                capture_rules: [],
+              },
+              {
+                key: 'fetch_latest_order',
+                name: 'Fetch Latest Order',
+                op_type: 'db_query',
+                datasource_key: 'orders_pg',
+                sql_text: 'SELECT * FROM orders LIMIT 1',
+                timeout_ms: 2000,
+                is_write: false,
+                capture_rules: [],
+              },
+            ],
           },
         ],
       },
@@ -1172,10 +1176,11 @@ test('regression [P2-4] & [P3]: mergeImportedProject merges bank, preserves loca
 
   // Bank merged without overwriting existing entries
   assert.equal(project.bank.datasources.length, 2)
-  assert.equal(project.bank.variables.length, 2)
-  assert.equal(project.bank.operations.length, 2)
+  const globalSet = (project.bank.sets ?? []).find((s) => s.slug === 'global')!
+  assert.equal(globalSet.variables.length, 2)
+  assert.equal(globalSet.operations.length, 2)
   assert.equal(
-    project.bank.variables.find((v) => v.key === 'default_currency')?.value,
+    globalSet.variables.find((v) => v.key === 'default_currency')?.value,
     'CNY',
   )
 

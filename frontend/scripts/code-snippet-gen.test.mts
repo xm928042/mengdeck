@@ -354,9 +354,11 @@ test('environment variable resolution: nested 3-layer, cycles, scopes, precedenc
       SHARED: 'from-global',
       GQL_ID: 'gql-99',
     },
-    interfaceVars: {
-      TRACE: 'if-trace-01',
-      SHARED: 'from-interface',
+    varSets: {
+      checkout_ctx: {
+        TRACE: 'if-trace-01',
+        SHARED: 'from-varset',
+      },
     },
     secretKeys: new Set(['API_KEY', 'GLOBAL_SECRET', 'global.GLOBAL_SECRET']),
   }
@@ -373,7 +375,7 @@ test('environment variable resolution: nested 3-layer, cycles, scopes, precedenc
     ],
     headers: [
       { id: 'h1', key: '${vars.HDR_KEY}', value: '${vars.global.TENANT}', enabled: true },
-      { id: 'h2', key: 'X-If-Trace', value: '${vars.interface.TRACE}', enabled: true },
+      { id: 'h2', key: 'X-If-Trace', value: '${vars.checkout_ctx.TRACE}', enabled: true },
       { id: 'h3', key: 'X-Secret-Ref', value: '${vars.API_KEY}', enabled: true },
       { id: 'h4', key: 'Authorization', value: 'Bearer ${vars.ACCIDENTAL_SK}', enabled: true },
     ],
@@ -468,21 +470,29 @@ test('environment variable resolution: nested 3-layer, cycles, scopes, precedenc
     ],
     bank: {
       datasources: [],
-      operations: [],
-      variables: [
+      sets: [
         {
-          scope: 'global',
-          name: 'TENANT',
-          key: 'TENANT',
-          value: 'acme',
-          is_secret: false,
-        },
-        {
-          scope: 'global',
-          name: 'BANK_SECRET',
-          key: 'BANK_SECRET',
-          value: 'DO_NOT_EXPOSE_BANK',
-          is_secret: true,
+          slug: 'global',
+          name: 'Global Variables',
+          description: '',
+          is_builtin: true,
+          variables: [
+            {
+              name: 'TENANT',
+              key: 'TENANT',
+              value: 'acme',
+              is_secret: false,
+              source: 'manual',
+            },
+            {
+              name: 'BANK_SECRET',
+              key: 'BANK_SECRET',
+              value: 'DO_NOT_EXPOSE_BANK',
+              is_secret: true,
+              source: 'manual',
+            },
+          ],
+          operations: [],
         },
       ],
     },

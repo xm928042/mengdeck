@@ -3,9 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   CheckCircle2,
+  Cloud,
+  Copy,
+  ExternalLink,
   FolderOpen,
+  HardDrive,
   KeyRound,
   Keyboard,
+  LogOut,
   Moon,
   Plus,
   Radar,
@@ -22,6 +27,8 @@ import SmSelect from '../common/SmSelect.vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
 import { hostClient } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import {
   useWorkbenchStore,
   type SettingsModalTab,
@@ -33,11 +40,13 @@ import type {
   BreakpointScope,
   CaptureSettings,
   HttpsDecryptMode,
+  PkceStartResult,
   PlatformInfo,
+  ServerProfileSummary,
   UpstreamProxyMode,
 } from '../../types/host.ts'
 import { suggestedPinningDomains } from '../../utils/captureHelpers.ts'
-import { formatHostError } from '../../utils/hostError.ts'
+import { formatHostError, parseHostError } from '../../utils/hostError.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 
@@ -45,6 +54,8 @@ const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const capture = useCaptureStore()
+const storage = useStorageStore()
+const mockProjects = useMockProjectsStore()
 
 const platformInfo = ref<PlatformInfo | null>(null)
 const minimizeToTray = ref(true)
@@ -74,8 +85,31 @@ interface QuickScopeChip {
   tag?: 'local' | 'server'
 }
 
+// Storage Location state
+const storageTargetPath = ref('')
+const storageMigrate = ref(true)
+
+// Cloud Accounts & PKCE Auth state (NEVER retain plaintext password or token after submit)
+type CloudAuthMethod = 'pkce' | 'password' | 'token'
+const cloudAuthMethod = ref<CloudAuthMethod>('pkce')
+const cloudServerUrl = ref('')
+const cloudProfileName = ref('')
+const cloudAllowInsecureHttp = ref(false)
+const cloudUsername = ref('')
+const cloudPassword = ref('')
+const cloudToken = ref('')
+const cloudProjectCode = ref('')
+const cloudBusy = ref(false)
+const cloudPasswordChangeRequired = ref(false)
+const cloudPkceSession = ref<PkceStartResult | null>(null)
+let pkcePollTimer: ReturnType<typeof setInterval> | null = null
+let pkcePollInFlight = false
+
+const isSmpTokenInput = computed<boolean>(() => cloudToken.value.trim().startsWith('smp_'))
+
 const navTabs = computed<Array<{ id: SettingsModalTab; label: string }>>(() => [
   { id: 'general', label: t('settings.tabGeneral') },
+  { id: 'cloud', label: t('settings.tabCloud') },
   { id: 'capture', label: t('settings.tabCapture') },
   { id: 'keychain', label: t('settings.tabKeychain') },
   { id: 'shortcuts', label: t('settings.tabShortcuts') },
@@ -175,8 +209,25 @@ const shortcuts = computed(() => [
   { label: t('settings.shortcutCaptureToggleBreakpoints'), keys: formatShortcut('Shift+B') },
 ])
 
+function wipeCloudSecrets(): void {
+  cloudPassword.value = ''
+  cloudToken.value = ''
+}
+
+function clearPkcePollTimer(): void {
+  if (pkcePollTimer !== null) {
+    clearInterval(pkcePollTimer)
+    pkcePollTimer = null
+  }
+  pkcePollInFlight = false
+}
+
 function closeModal(): void {
   newSecretValue.value = ''
+  wipeCloudSecrets()
+  clearPkcePollTimer()
+  cloudPkceSession.value = null
+  cloudPasswordChangeRequired.value = false
   workbench.setSettingsModalOpen(false)
 }
 
@@ -204,11 +255,20 @@ function syncCaptureDraft(): void {
 async function loadPlatformAndSecrets(): Promise<void> {
   statusMessage.value = ''
   errorMessage.value = ''
+  cloudPasswordChangeRequired.value = false
   syncCaptureDraft()
   try {
     platformInfo.value = await hostClient.getPlatformInfo()
   } catch (err: unknown) {
     errorMessage.value = formatHostError(err, workbench.locale)
+  }
+
+  await Promise.all([
+    storage.refreshStorageStatus(),
+    storage.refreshServerProfiles(),
+  ])
+  if (!storageTargetPath.value && storage.root) {
+    storageTargetPath.value = storage.root
   }
 
   if (workspace.activeEnvSlug) {
@@ -273,6 +333,293 @@ async function handleOpenLogsDir(): Promise<void> {
     statusMessage.value = t('settings.logsDirOpened')
   } catch (err: unknown) {
     errorMessage.value = formatHostError(err, workbench.locale)
+  }
+}
+
+async function handleBrowseStoragePath(): Promise<void> {
+  errorMessage.value = ''
+  try {
+    const picked = await hostClient.pickFolder()
+    if (picked) {
+      storageTargetPath.value = picked
+    }
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  }
+}
+
+async function handleApplyStorageChange(): Promise<void> {
+  const target = storageTargetPath.value.trim()
+  if (!target) {
+    errorMessage.value = t('settings.storageInvalidPathErr')
+    return
+  }
+  const confirmed = await workbench.requestConfirm({
+    title: t('settings.storageConfirmTitle'),
+    message: storageMigrate.value
+      ? t('settings.storageConfirmMigrateMsg', { path: target })
+      : t('settings.storageConfirmSwitchMsg', { path: target }),
+    tone: 'warning',
+  })
+  if (!confirmed) return
+
+  statusMessage.value = ''
+  errorMessage.value = ''
+  const next = await storage.changeRoot(target, storageMigrate.value)
+  if (!next) {
+    if (storage.lastError) {
+      errorMessage.value = formatHostError(storage.lastError, workbench.locale)
+    }
+    return
+  }
+  storageTargetPath.value = next.root
+  statusMessage.value = t('settings.storageChangedMsg', { path: next.root })
+  await Promise.all([
+    mockProjects.refreshAll(),
+    storage.refreshPersonalEnvs(),
+  ])
+}
+
+async function refreshCloudStateAfterAuth(): Promise<void> {
+  await Promise.all([
+    storage.refreshServerProfiles(),
+    mockProjects.refreshCloudProjects(),
+    storage.refreshPersonalEnvs(),
+  ])
+}
+
+async function handleSwitchServerProfile(profile: ServerProfileSummary): Promise<void> {
+  if (cloudBusy.value || profile.is_active) return
+  cloudBusy.value = true
+  statusMessage.value = ''
+  errorMessage.value = ''
+  try {
+    const active = await hostClient.serverProfileActivate(profile.id)
+    await refreshCloudStateAfterAuth()
+    statusMessage.value = t('settings.cloudSwitchedMsg', {
+      name: active.display_name || active.username || active.name || active.server_url,
+    })
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+async function handleLogoutServerProfile(profile: ServerProfileSummary): Promise<void> {
+  if (cloudBusy.value) return
+  const displayName = profile.display_name || profile.username || profile.name || profile.server_url
+  const confirmed = await workbench.requestConfirm({
+    title: t('settings.cloudConfirmLogoutTitle'),
+    message: t('settings.cloudConfirmLogoutMsg', {
+      name: displayName,
+      url: profile.server_url,
+    }),
+    tone: 'danger',
+  })
+  if (!confirmed) return
+
+  cloudBusy.value = true
+  statusMessage.value = ''
+  errorMessage.value = ''
+  try {
+    await hostClient.serverProfileLogout(profile.id)
+    await refreshCloudStateAfterAuth()
+    statusMessage.value = t('settings.cloudLoggedOutMsg', { name: displayName })
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+function openAuthorizeUrl(url: string): void {
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
+}
+
+async function handleCopyAuthorizeUrl(url: string): Promise<void> {
+  statusMessage.value = ''
+  errorMessage.value = ''
+  try {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      errorMessage.value = t('settings.cloudPkceCopyFailedErr')
+      return
+    }
+    await navigator.clipboard.writeText(url)
+    statusMessage.value = t('settings.cloudPkceCopiedMsg')
+  } catch {
+    errorMessage.value = t('settings.cloudPkceCopyFailedErr')
+  }
+}
+
+async function pollPkceStatusOnce(sessionId: string): Promise<void> {
+  if (pkcePollInFlight) return
+  pkcePollInFlight = true
+  try {
+    const status = await hostClient.serverAuthPkceStatus(sessionId)
+    if (!status || cloudPkceSession.value?.session_id !== sessionId) return
+    if (status.status === 'pending') return
+
+    clearPkcePollTimer()
+    cloudPkceSession.value = null
+    if (status.status === 'completed') {
+      await refreshCloudStateAfterAuth()
+      statusMessage.value = t('settings.cloudPkceSuccessMsg', {
+        name:
+          status.profile.display_name ||
+          status.profile.username ||
+          status.profile.name ||
+          status.profile.server_url,
+      })
+    } else if (status.status === 'cancelled') {
+      statusMessage.value = t('settings.cloudPkceCancelledMsg')
+    } else if (status.status === 'timed_out') {
+      errorMessage.value = t('settings.cloudPkceTimedOutErr')
+    } else if (status.status === 'failed') {
+      errorMessage.value = formatHostError(status.error, workbench.locale)
+    }
+  } catch (err: unknown) {
+    clearPkcePollTimer()
+    cloudPkceSession.value = null
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    pkcePollInFlight = false
+  }
+}
+
+async function handleStartPkceLogin(): Promise<void> {
+  const url = cloudServerUrl.value.trim()
+  if (!url) {
+    errorMessage.value = t('settings.cloudMissingServerUrlErr')
+    return
+  }
+  if (cloudBusy.value) return
+  clearPkcePollTimer()
+  cloudBusy.value = true
+  statusMessage.value = ''
+  errorMessage.value = ''
+  cloudPasswordChangeRequired.value = false
+  try {
+    const started = await hostClient.serverAuthStartPkce({
+      server_url: url,
+      profile_name: cloudProfileName.value.trim() || null,
+      allow_insecure_http: cloudAllowInsecureHttp.value,
+    })
+    cloudPkceSession.value = started
+    openAuthorizeUrl(started.authorize_url)
+    pkcePollTimer = setInterval(() => {
+      void pollPkceStatusOnce(started.session_id)
+    }, 1500)
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+async function handleCancelPkceLogin(): Promise<void> {
+  const session = cloudPkceSession.value
+  clearPkcePollTimer()
+  cloudPkceSession.value = null
+  if (!session) return
+  try {
+    await hostClient.serverAuthCancelPkce(session.session_id)
+    statusMessage.value = t('settings.cloudPkceCancelledMsg')
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  }
+}
+
+async function handlePasswordLogin(): Promise<void> {
+  const url = cloudServerUrl.value.trim()
+  const username = cloudUsername.value.trim()
+  const password = cloudPassword.value
+  if (!url) {
+    errorMessage.value = t('settings.cloudMissingServerUrlErr')
+    wipeCloudSecrets()
+    return
+  }
+  if (!username || !password) {
+    errorMessage.value = t('settings.cloudMissingCredsErr')
+    wipeCloudSecrets()
+    return
+  }
+  if (cloudBusy.value) return
+
+  cloudBusy.value = true
+  statusMessage.value = ''
+  errorMessage.value = ''
+  cloudPasswordChangeRequired.value = false
+  try {
+    const profile = await hostClient.serverAuthLoginPassword({
+      server_url: url,
+      username,
+      password,
+      profile_name: cloudProfileName.value.trim() || null,
+      allow_insecure_http: cloudAllowInsecureHttp.value,
+    })
+    await refreshCloudStateAfterAuth()
+    statusMessage.value = t('settings.cloudLoginSuccessMsg', {
+      name: profile.display_name || profile.username || profile.name || profile.server_url,
+    })
+  } catch (err: unknown) {
+    const parsed = parseHostError(err)
+    if (parsed.code === 'auth.password_change_required') {
+      cloudPasswordChangeRequired.value = true
+    }
+    errorMessage.value = formatHostError(parsed, workbench.locale)
+  } finally {
+    // Strictly clear plaintext password immediately on submit settlement.
+    wipeCloudSecrets()
+    cloudBusy.value = false
+  }
+}
+
+async function handleTokenLogin(): Promise<void> {
+  const url = cloudServerUrl.value.trim()
+  const token = cloudToken.value.trim()
+  const projectCode = cloudProjectCode.value.trim()
+  if (!url) {
+    errorMessage.value = t('settings.cloudMissingServerUrlErr')
+    wipeCloudSecrets()
+    return
+  }
+  if (!token) {
+    errorMessage.value = t('settings.cloudMissingTokenErr')
+    wipeCloudSecrets()
+    return
+  }
+  if (token.startsWith('smp_') && !projectCode) {
+    errorMessage.value = t('settings.cloudMissingProjectCodeErr')
+    wipeCloudSecrets()
+    return
+  }
+  if (cloudBusy.value) return
+
+  cloudBusy.value = true
+  statusMessage.value = ''
+  errorMessage.value = ''
+  cloudPasswordChangeRequired.value = false
+  try {
+    const profile = await hostClient.serverAuthLoginToken({
+      server_url: url,
+      token,
+      profile_name: cloudProfileName.value.trim() || null,
+      project_code: projectCode || null,
+      allow_insecure_http: cloudAllowInsecureHttp.value,
+    })
+    await refreshCloudStateAfterAuth()
+    statusMessage.value = t('settings.cloudLoginSuccessMsg', {
+      name: profile.display_name || profile.username || profile.name || profile.server_url,
+    })
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    // Strictly clear plaintext token immediately on submit settlement.
+    wipeCloudSecrets()
+    cloudBusy.value = false
   }
 }
 
@@ -464,13 +811,22 @@ watch(
       void loadPlatformAndSecrets()
     } else {
       newSecretValue.value = ''
+      wipeCloudSecrets()
+      clearPkcePollTimer()
+      cloudPkceSession.value = null
+      cloudPasswordChangeRequired.value = false
     }
   },
 )
 
 watch(
   () => workbench.settingsModalTab,
-  () => {
+  (nextTab) => {
+    if (nextTab !== 'cloud') {
+      wipeCloudSecrets()
+      clearPkcePollTimer()
+      cloudPasswordChangeRequired.value = false
+    }
     if (settingsBodyRef.value) {
       settingsBodyRef.value.scrollTop = 0
     }
@@ -495,6 +851,8 @@ function handleKeyDown(event: KeyboardEvent): void {
 onMounted(() => document.addEventListener('keydown', handleKeyDown))
 onBeforeUnmount(() => {
   newSecretValue.value = ''
+  wipeCloudSecrets()
+  clearPkcePollTimer()
   document.removeEventListener('keydown', handleKeyDown)
 })
 </script>
@@ -539,6 +897,7 @@ onBeforeUnmount(() => {
                 @click="workbench.setSettingsModalTab(tab.id)"
               >
                 <Settings v-if="tab.id === 'general'" :size="14" aria-hidden="true" />
+                <Cloud v-else-if="tab.id === 'cloud'" :size="14" aria-hidden="true" />
                 <Radar v-else-if="tab.id === 'capture'" :size="14" aria-hidden="true" />
                 <KeyRound v-else-if="tab.id === 'keychain'" :size="14" aria-hidden="true" />
                 <Keyboard v-else :size="14" aria-hidden="true" />
@@ -656,6 +1015,412 @@ onBeforeUnmount(() => {
                       }}
                     </span>
                   </div>
+                </section>
+
+                <!-- Storage Location Section -->
+                <section class="settings-section" data-testid="settings-storage-section">
+                  <div class="section-header">
+                    <h3 class="section-title">
+                      <HardDrive :size="14" class="title-icon" aria-hidden="true" />
+                      <span>{{ t('settings.storageSectionTitle') }}</span>
+                    </h3>
+                    <span
+                      v-if="storage.status?.used_fallback"
+                      class="sm-pill-badge sm-pill-badge--warning"
+                      data-testid="storage-fallback-badge"
+                    >
+                      {{ t('settings.storageFallbackBadge') }}
+                    </span>
+                  </div>
+
+                  <div class="form-field">
+                    <span class="field-label">{{ t('settings.storageCurrentPath') }}</span>
+                    <code class="storage-current-path sm-mono" data-testid="storage-root-path">
+                      {{ storage.root || '—' }}
+                    </code>
+                  </div>
+
+                  <div
+                    v-if="storage.status?.notice"
+                    class="sm-alert sm-alert--warning"
+                    role="alert"
+                    data-testid="storage-fallback-notice"
+                  >
+                    <ShieldAlert :size="15" class="alert-icon" aria-hidden="true" />
+                    <span>{{ formatHostError(storage.status.notice, workbench.locale) }}</span>
+                  </div>
+
+                  <div class="form-field">
+                    <label class="field-label" for="sm-storage-target">
+                      {{ t('settings.storageTargetLabel') }}
+                    </label>
+                    <div class="scope-input-row">
+                      <input
+                        id="sm-storage-target"
+                        v-model="storageTargetPath"
+                        type="text"
+                        class="sm-input sm-mono scope-input"
+                        :placeholder="t('settings.storageTargetPlaceholder')"
+                        :disabled="storage.changing"
+                        data-testid="storage-target-input"
+                      />
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="storage.changing"
+                        data-testid="storage-browse-btn"
+                        @click="handleBrowseStoragePath"
+                      >
+                        <FolderOpen :size="13" aria-hidden="true" />
+                        <span>{{ t('settings.storageBrowseBtn') }}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <label class="sm-checkbox-label">
+                      <input
+                        v-model="storageMigrate"
+                        type="checkbox"
+                        class="sm-checkbox"
+                        :disabled="storage.changing"
+                        data-testid="storage-migrate-checkbox"
+                      />
+                      <span>{{ t('settings.storageMigrateCheckbox') }}</span>
+                    </label>
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--primary sm-btn--sm"
+                      :disabled="storage.changing || !storageTargetPath.trim()"
+                      data-testid="storage-apply-btn"
+                      @click="handleApplyStorageChange"
+                    >
+                      <RefreshCw :size="12" aria-hidden="true" />
+                      <span>
+                        {{
+                          storage.changing
+                            ? t('settings.storageApplyingBtn')
+                            : t('settings.storageApplyBtn')
+                        }}
+                      </span>
+                    </button>
+                  </div>
+                </section>
+              </template>
+
+              <!-- Tab: Cloud Accounts -->
+              <template v-else-if="workbench.settingsModalTab === 'cloud'">
+                <section class="settings-section" data-testid="cloud-profiles-section">
+                  <div class="section-header">
+                    <h3 class="section-title">
+                      <Cloud :size="14" class="title-icon" aria-hidden="true" />
+                      <span>{{ t('settings.cloudProfilesTitle') }}</span>
+                    </h3>
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--ghost sm-btn--sm"
+                      :disabled="storage.profilesLoading"
+                      @click="storage.refreshServerProfiles()"
+                    >
+                      <RefreshCw :size="12" aria-hidden="true" />
+                      <span>{{ t('workbench.refreshList') }}</span>
+                    </button>
+                  </div>
+
+                  <div v-if="storage.serverProfiles.length === 0" class="secret-empty">
+                    {{ t('settings.cloudProfilesEmpty') }}
+                  </div>
+                  <div v-else class="cloud-profile-list">
+                    <div
+                      v-for="profile in storage.serverProfiles"
+                      :key="profile.id"
+                      class="cloud-profile-row"
+                      :class="{ 'is-active': profile.is_active }"
+                      :data-testid="`cloud-profile-${profile.id}`"
+                    >
+                      <div class="cloud-profile-meta">
+                        <div class="cloud-profile-name-row">
+                          <strong>{{ profile.display_name || profile.username || profile.name }}</strong>
+                          <span v-if="profile.is_active" class="sm-pill-badge sm-pill-badge--success">
+                            {{ t('settings.cloudActiveBadge') }}
+                          </span>
+                          <span class="sm-pill-badge sm-mono">{{ profile.auth_kind }}</span>
+                        </div>
+                        <span class="cloud-profile-url sm-mono">{{ profile.server_url }}</span>
+                      </div>
+                      <div class="cloud-profile-actions">
+                        <button
+                          v-if="!profile.is_active"
+                          type="button"
+                          class="sm-btn sm-btn--sm"
+                          :disabled="cloudBusy"
+                          :data-testid="`cloud-switch-${profile.id}`"
+                          @click="handleSwitchServerProfile(profile)"
+                        >
+                          {{ t('settings.cloudSwitchBtn') }}
+                        </button>
+                        <button
+                          type="button"
+                          class="sm-btn sm-btn--sm danger-hover"
+                          :disabled="cloudBusy"
+                          :data-testid="`cloud-logout-${profile.id}`"
+                          @click="handleLogoutServerProfile(profile)"
+                        >
+                          <LogOut :size="12" aria-hidden="true" />
+                          <span>{{ t('settings.cloudLogoutBtn') }}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="settings-section" data-testid="cloud-login-section">
+                  <h3 class="section-title">{{ t('settings.cloudLoginTitle') }}</h3>
+
+                  <div class="cloud-field-grid">
+                    <div class="form-field">
+                      <label class="field-label" for="sm-cloud-server-url">
+                        {{ t('settings.cloudServerUrlLabel') }}
+                      </label>
+                      <input
+                        id="sm-cloud-server-url"
+                        v-model="cloudServerUrl"
+                        type="url"
+                        class="sm-input sm-mono"
+                        :placeholder="t('settings.cloudServerUrlPlaceholder')"
+                        :disabled="cloudBusy"
+                        data-testid="cloud-server-url-input"
+                      />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="sm-cloud-profile-name">
+                        {{ t('settings.cloudProfileNameLabel') }}
+                      </label>
+                      <input
+                        id="sm-cloud-profile-name"
+                        v-model="cloudProfileName"
+                        type="text"
+                        class="sm-input"
+                        :placeholder="t('settings.cloudProfileNamePlaceholder')"
+                        :disabled="cloudBusy"
+                      />
+                    </div>
+                  </div>
+
+                  <label class="sm-checkbox-label">
+                    <input
+                      v-model="cloudAllowInsecureHttp"
+                      type="checkbox"
+                      class="sm-checkbox"
+                      :disabled="cloudBusy"
+                      data-testid="cloud-allow-insecure-http"
+                    />
+                    <span>{{ t('settings.cloudAllowInsecureHttp') }}</span>
+                  </label>
+
+                  <div class="segmented" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="seg-btn"
+                      :class="{ 'is-active': cloudAuthMethod === 'pkce' }"
+                      :aria-selected="cloudAuthMethod === 'pkce'"
+                      data-testid="cloud-method-pkce"
+                      @click="cloudAuthMethod = 'pkce'; wipeCloudSecrets(); cloudPasswordChangeRequired = false"
+                    >
+                      {{ t('settings.cloudAuthMethodPkce') }}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="seg-btn"
+                      :class="{ 'is-active': cloudAuthMethod === 'password' }"
+                      :aria-selected="cloudAuthMethod === 'password'"
+                      data-testid="cloud-method-password"
+                      @click="cloudAuthMethod = 'password'; clearPkcePollTimer(); cloudPkceSession = null"
+                    >
+                      {{ t('settings.cloudAuthMethodPassword') }}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="seg-btn"
+                      :class="{ 'is-active': cloudAuthMethod === 'token' }"
+                      :aria-selected="cloudAuthMethod === 'token'"
+                      data-testid="cloud-method-token"
+                      @click="cloudAuthMethod = 'token'; clearPkcePollTimer(); cloudPkceSession = null; cloudPasswordChangeRequired = false"
+                    >
+                      {{ t('settings.cloudAuthMethodToken') }}
+                    </button>
+                  </div>
+
+                  <!-- PKCE Browser Login -->
+                  <div v-if="cloudAuthMethod === 'pkce'" class="cloud-method-panel">
+                    <div v-if="!cloudPkceSession" class="inline-row">
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--primary sm-btn--sm"
+                        :disabled="cloudBusy || !cloudServerUrl.trim()"
+                        data-testid="cloud-start-pkce-btn"
+                        @click="handleStartPkceLogin"
+                      >
+                        <ExternalLink :size="13" aria-hidden="true" />
+                        <span>{{ t('settings.cloudStartPkceBtn') }}</span>
+                      </button>
+                    </div>
+                    <div v-else class="pkce-pending-box" data-testid="cloud-pkce-pending-box">
+                      <div class="pkce-pending-header">
+                        <strong>{{ t('settings.cloudPkcePendingTitle') }}</strong>
+                        <button
+                          type="button"
+                          class="sm-btn sm-btn--sm danger-hover"
+                          data-testid="cloud-pkce-cancel-btn"
+                          @click="handleCancelPkceLogin"
+                        >
+                          {{ t('settings.cloudPkceCancelBtn') }}
+                        </button>
+                      </div>
+                      <code class="pkce-url sm-mono" data-testid="cloud-pkce-authorize-url">
+                        {{ cloudPkceSession.authorize_url }}
+                      </code>
+                      <div class="inline-row">
+                        <button
+                          type="button"
+                          class="sm-btn sm-btn--primary sm-btn--sm"
+                          data-testid="cloud-pkce-open-btn"
+                          @click="openAuthorizeUrl(cloudPkceSession.authorize_url)"
+                        >
+                          <ExternalLink :size="12" aria-hidden="true" />
+                          <span>{{ t('settings.cloudPkceOpenBrowserBtn') }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="sm-btn sm-btn--sm"
+                          data-testid="cloud-pkce-copy-btn"
+                          @click="handleCopyAuthorizeUrl(cloudPkceSession.authorize_url)"
+                        >
+                          <Copy :size="12" aria-hidden="true" />
+                          <span>{{ t('settings.cloudPkceCopyUrlBtn') }}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Password Login -->
+                  <form
+                    v-else-if="cloudAuthMethod === 'password'"
+                    class="cloud-method-panel"
+                    @submit.prevent="handlePasswordLogin"
+                  >
+                    <div
+                      v-if="cloudPasswordChangeRequired"
+                      class="sm-alert sm-alert--warning"
+                      role="alert"
+                      data-testid="cloud-password-change-required"
+                    >
+                      <ShieldAlert :size="15" class="alert-icon" aria-hidden="true" />
+                      <div class="cloud-warn-copy">
+                        <strong>{{ t('settings.cloudPasswordChangeRequiredTitle') }}</strong>
+                        <span>{{ t('settings.cloudPasswordChangeRequiredDesc') }}</span>
+                      </div>
+                    </div>
+                    <div class="cloud-field-grid">
+                      <div class="form-field">
+                        <label class="field-label" for="sm-cloud-username">
+                          {{ t('settings.cloudUsernameLabel') }}
+                        </label>
+                        <input
+                          id="sm-cloud-username"
+                          v-model="cloudUsername"
+                          type="text"
+                          class="sm-input"
+                          :placeholder="t('settings.cloudUsernamePlaceholder')"
+                          :disabled="cloudBusy"
+                          autocomplete="username"
+                          data-testid="cloud-username-input"
+                        />
+                      </div>
+                      <div class="form-field">
+                        <label class="field-label" for="sm-cloud-password">
+                          {{ t('settings.cloudPasswordLabel') }}
+                        </label>
+                        <input
+                          id="sm-cloud-password"
+                          v-model="cloudPassword"
+                          type="password"
+                          class="sm-input sm-mono"
+                          :placeholder="t('settings.cloudPasswordPlaceholder')"
+                          :disabled="cloudBusy"
+                          autocomplete="new-password"
+                          data-testid="cloud-password-input"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <button
+                        type="submit"
+                        class="sm-btn sm-btn--primary sm-btn--sm"
+                        :disabled="cloudBusy || !cloudServerUrl.trim() || !cloudUsername.trim() || !cloudPassword"
+                        data-testid="cloud-password-login-btn"
+                      >
+                        <span>
+                          {{
+                            cloudBusy
+                              ? t('settings.cloudLoggingInBtn')
+                              : t('settings.cloudLoginBtn')
+                          }}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+
+                  <!-- Manual Token Login -->
+                  <form
+                    v-else
+                    class="cloud-method-panel"
+                    @submit.prevent="handleTokenLogin"
+                  >
+                    <div class="form-field">
+                      <label class="field-label" for="sm-cloud-token">
+                        {{ t('settings.cloudTokenLabel') }}
+                      </label>
+                      <input
+                        id="sm-cloud-token"
+                        v-model="cloudToken"
+                        type="password"
+                        class="sm-input sm-mono"
+                        :placeholder="t('settings.cloudTokenPlaceholder')"
+                        :disabled="cloudBusy"
+                        autocomplete="new-password"
+                        data-testid="cloud-token-input"
+                      />
+                    </div>
+                    <div v-if="isSmpTokenInput || cloudProjectCode" class="form-field">
+                      <label class="field-label" for="sm-cloud-project-code">
+                        {{ t('settings.cloudProjectCodeLabel') }}
+                      </label>
+                      <input
+                        id="sm-cloud-project-code"
+                        v-model="cloudProjectCode"
+                        type="text"
+                        class="sm-input sm-mono"
+                        :placeholder="t('settings.cloudProjectCodePlaceholder')"
+                        :disabled="cloudBusy"
+                        data-testid="cloud-project-code-input"
+                      />
+                    </div>
+                    <div>
+                      <button
+                        type="submit"
+                        class="sm-btn sm-btn--primary sm-btn--sm"
+                        :disabled="cloudBusy || !cloudServerUrl.trim() || !cloudToken.trim() || (isSmpTokenInput && !cloudProjectCode.trim())"
+                        data-testid="cloud-token-login-btn"
+                      >
+                        <KeyRound :size="12" aria-hidden="true" />
+                        <span>{{ t('settings.cloudTokenLoginBtn') }}</span>
+                      </button>
+                    </div>
+                  </form>
                 </section>
               </template>
 
@@ -1561,5 +2326,117 @@ onBeforeUnmount(() => {
   .settings-nav-btn {
     width: auto;
   }
+  .secret-form-grid,
+  .cloud-field-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.storage-current-path {
+  display: block;
+  padding: 6px 8px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-secondary);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.cloud-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+}
+
+.cloud-profile-row.is-active {
+  border-color: var(--sm-wb-success-border);
+}
+
+.cloud-profile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cloud-profile-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.cloud-profile-url {
+  font-size: 11.5px;
+  color: var(--sm-wb-text-muted);
+  word-break: break-all;
+}
+
+.cloud-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cloud-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cloud-method-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.pkce-pending-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+}
+
+.pkce-pending-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.pkce-url {
+  display: block;
+  padding: 6px 8px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-bg);
+  font-size: 11.5px;
+  word-break: break-all;
+  user-select: all;
+}
+
+.cloud-warn-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 </style>

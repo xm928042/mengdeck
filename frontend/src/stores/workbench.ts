@@ -12,7 +12,7 @@ export type ActivityModule =
   | 'load'
   | 'bank'
   | 'sync'
-export type SettingsModalTab = 'general' | 'capture' | 'keychain' | 'shortcuts'
+export type SettingsModalTab = 'general' | 'cloud' | 'capture' | 'keychain' | 'shortcuts'
 export type SplitDirection = 'horizontal' | 'vertical'
 export type WorkbenchTheme = 'dark' | 'light'
 export type WorkbenchLocale = 'zh-CN' | 'en-US'

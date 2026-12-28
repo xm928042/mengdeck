@@ -47,8 +47,8 @@ function badgeLabel(kind: VarSuggestionKind): string {
       return t('varSuggest.badgeEnv')
     case 'global':
       return t('varSuggest.badgeGlobal')
-    case 'interface':
-      return t('varSuggest.badgeInterface')
+    case 'var_set':
+      return t('varSuggest.badgeVarSet')
     case 'context':
       return t('varSuggest.badgeContext')
     case 'faker':

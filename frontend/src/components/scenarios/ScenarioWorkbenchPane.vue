@@ -241,7 +241,9 @@ const availableApiKeySet = computed<Set<string>>(
   () => new Set(availableApiOptions.value.map((item) => item.key)),
 )
 
-const availableBankOps = computed<BankOperationSpec[]>(() => workspace.activeBank.operations)
+const availableBankOps = computed<BankOperationSpec[]>(() =>
+  (workspace.activeBank.sets ?? []).flatMap((set) => set.operations ?? []),
+)
 
 const availableBankOpKeySet = computed<Set<string>>(
   () => new Set(availableBankOps.value.map((op) => op.key)),
