@@ -3240,6 +3240,7 @@ mod tests {
                         expected: Some(json!(200)),
                     }],
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
                 teardown_steps: Vec::new(),
             }],
@@ -3908,6 +3909,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         });
 
         let injection = collect_worker_secret_injection(
@@ -4061,6 +4063,7 @@ mod tests {
                     value: None,
                     is_secret: true,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             });
@@ -4097,6 +4100,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         });
         let err_pre_setvar = check_non_loopback_high_load_gate(
             &pre_setvar_proj,
@@ -4137,6 +4141,7 @@ mod tests {
             }],
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         });
         let err_pre_extract = check_non_loopback_high_load_gate(
             &pre_extract_proj,
@@ -4200,6 +4205,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         });
         let err_post_bank = check_non_loopback_high_load_gate(
             &post_bank_proj,
@@ -4243,6 +4249,10 @@ mod tests {
                     body: None,
                     timeout_ms: Some(1_000),
                     follow_redirects: false,
+                    query: BTreeMap::new(),
+                    body_format: None,
+                    form_data: Vec::new(),
+                    urlencoded: BTreeMap::new(),
                 }),
                 timeout_ms: 1_000,
                 max_rows: None,
@@ -4262,6 +4272,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         }];
         let mut visited = HashSet::new();
         let mut saw_api = false;
@@ -4389,6 +4400,7 @@ mod tests {
                     value: None,
                     is_secret: true,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             },
@@ -4403,6 +4415,7 @@ mod tests {
                     value: None,
                     is_secret: true,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             },
@@ -4497,6 +4510,7 @@ mod tests {
                     value: None,
                     is_secret: true,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             },
@@ -4511,6 +4525,7 @@ mod tests {
                     value: None,
                     is_secret: true,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             },
@@ -4715,6 +4730,7 @@ mod tests {
                 extract: Vec::new(),
                 assertions: Vec::new(),
                 target_set_slug: None,
+                operation_set_slug: None,
             });
             project
         })

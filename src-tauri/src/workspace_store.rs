@@ -403,6 +403,34 @@ impl SavedRequestSpec {
             body_mode,
             body: opt_non_empty(&self.body_text),
             binary_file_path: opt_non_empty(&self.binary_file_path),
+            graphql_query: opt_non_empty(&self.graphql_query),
+            graphql_variables: opt_non_empty(&self.graphql_variables)
+                .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
+            grpc_message_json: opt_non_empty(&self.grpc_message_json),
+            grpc_metadata: self
+                .grpc_metadata
+                .iter()
+                .filter(|kv| kv.enabled)
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect(),
+            ws_send_text: opt_non_empty(&self.ws_send_text),
+            multipart_fields: self
+                .multipart_fields
+                .iter()
+                .filter_map(|f| serde_json::to_value(f).ok())
+                .collect(),
+            path_params: self
+                .path_params
+                .iter()
+                .filter(|kv| kv.enabled)
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect(),
+            extract_rules: self
+                .extract_rules
+                .iter()
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect(),
+            settings: serde_json::to_value(&self.settings).ok(),
             auth: ProtocolRequestAuthSpec {
                 kind: auth_kind,
                 token: opt_non_empty(&self.auth.token),
@@ -1108,14 +1136,7 @@ pub fn ensure_workspace_gitignore(
 /// Returns the built-in `"global"` Data Bank variable set (`is_builtin: true`).
 #[must_use]
 pub fn default_global_bank_set() -> BankVariableSetSpec {
-    BankVariableSetSpec {
-        slug: "global".to_string(),
-        name: "Global".to_string(),
-        description: String::new(),
-        is_builtin: true,
-        variables: Vec::new(),
-        operations: Vec::new(),
-    }
+    simmock_protocol::builtin_global_set_spec()
 }
 
 /// Ensures `bank/sets/global.set.json` exists inside `root` without overwriting an existing file.
@@ -4173,6 +4194,7 @@ mod tests {
                         extract: Vec::new(),
                         assertions: Vec::new(),
                         target_set_slug: None,
+                        operation_set_slug: None,
                     }],
                     post_steps: Vec::new(),
                     grpc: None,
@@ -4467,6 +4489,7 @@ mod tests {
                             value: Some("CNY".to_string()),
                             is_secret: false,
                             source: "manual".to_string(),
+                            description: None,
                         },
                         BankVariableSpec {
                             key: "signing_secret".to_string(),
@@ -4474,6 +4497,7 @@ mod tests {
                             value: None,
                             is_secret: true,
                             source: "manual".to_string(),
+                            description: None,
                         },
                     ],
                     operations: vec![BankOperationSpec {
@@ -4514,6 +4538,7 @@ mod tests {
                     extract: Vec::new(),
                     assertions: Vec::new(),
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
                 main_steps: vec![ScenarioStepSpec {
                     id: "main-create".to_string(),
@@ -4536,6 +4561,7 @@ mod tests {
                         expected: Some(json!(201)),
                     }],
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
                 teardown_steps: vec![ScenarioStepSpec {
                     id: "teardown-wait".to_string(),
@@ -4549,6 +4575,7 @@ mod tests {
                     extract: Vec::new(),
                     assertions: Vec::new(),
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
             }],
             load_plans: vec![LoadPlanSpec {
@@ -5864,6 +5891,7 @@ mod tests {
                 value: Some("plaintext-secret".to_string()),
                 is_secret: true,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: Vec::new(),
         };
@@ -5895,6 +5923,7 @@ mod tests {
                 value: Some("ORD-100".to_string()),
                 is_secret: false,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: Vec::new(),
         };
@@ -5991,6 +6020,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: Some("global".to_string()),
+            operation_set_slug: None,
         }];
         req.post_steps = vec![ScenarioStepSpec {
             id: "post-step".to_string(),
@@ -6004,6 +6034,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         }];
         save_workspace_requests(&root, &[req.clone()], &[], None, false).expect("save request with steps");
         let with_req = load_workspace(&root).expect("load with request");

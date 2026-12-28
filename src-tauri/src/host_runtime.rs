@@ -8251,6 +8251,7 @@ service Greeter {
                 extract: Vec::new(),
                 assertions: Vec::new(),
                 target_set_slug: None,
+                operation_set_slug: None,
             }],
             main_steps: vec![
                 ScenarioStepSpec {
@@ -8265,6 +8266,7 @@ service Greeter {
                     extract: Vec::new(),
                     assertions: Vec::new(),
                     target_set_slug: None,
+                    operation_set_slug: None,
                 },
                 ScenarioStepSpec {
                     id: "main-api".to_string(),
@@ -8289,6 +8291,7 @@ service Greeter {
                         },
                     ],
                     target_set_slug: None,
+                    operation_set_slug: None,
                 },
             ],
             teardown_steps: vec![ScenarioStepSpec {
@@ -8303,6 +8306,7 @@ service Greeter {
                 extract: Vec::new(),
                 assertions: Vec::new(),
                 target_set_slug: None,
+                operation_set_slug: None,
             }],
         });
 
@@ -11271,6 +11275,7 @@ service Greeter {
                     value: Some("PERSONAL-ONLY-VALUE".to_string()),
                     is_secret: false,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             })
@@ -11297,6 +11302,7 @@ service Greeter {
                     value: Some("smp_0123456789abcdef0123456789".to_string()),
                     is_secret: false,
                     source: "manual".to_string(),
+                    description: None,
                 }],
                 operations: Vec::new(),
             })
@@ -11365,6 +11371,7 @@ service Greeter {
                 extract: Vec::new(),
                 assertions: Vec::new(),
                 target_set_slug: Some("personal_only".to_string()),
+                operation_set_slug: None,
             }],
             post_steps: Vec::new(),
             settings: crate::workspace_store::RequestSettingsSpec::default(),
@@ -11460,6 +11467,7 @@ service Greeter {
                         value: Some("initial".to_string()),
                         is_secret: false,
                         source: "manual".to_string(),
+                        description: None,
                     },
                     simmock_protocol::BankVariableSpec {
                         key: "captured_secret".to_string(),
@@ -11467,6 +11475,7 @@ service Greeter {
                         value: None,
                         is_secret: true,
                         source: "manual".to_string(),
+                        description: None,
                     },
                 ],
                 operations: vec![BankOperationSpec {
@@ -11484,6 +11493,10 @@ service Greeter {
                         body: None,
                         timeout_ms: Some(3_000),
                         follow_redirects: false,
+                        query: BTreeMap::new(),
+                        body_format: None,
+                        form_data: Vec::new(),
+                        urlencoded: BTreeMap::new(),
                     }),
                     timeout_ms: 3_000,
                     max_rows: None,
@@ -11572,6 +11585,7 @@ service Greeter {
                 value: Some("init".to_string()),
                 is_secret: false,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: vec![BankOperationSpec {
                 key: "bump".to_string(),
@@ -11588,6 +11602,10 @@ service Greeter {
                     body: None,
                     timeout_ms: Some(3_000),
                     follow_redirects: false,
+                    query: BTreeMap::new(),
+                    body_format: None,
+                    form_data: Vec::new(),
+                    urlencoded: BTreeMap::new(),
                 }),
                 timeout_ms: 3_000,
                 max_rows: None,
@@ -11613,6 +11631,7 @@ service Greeter {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: Some("session".to_string()),
+            operation_set_slug: None,
         }];
         project.apis.push(ApiSpec {
             protocol: ProtocolKind::Http,
@@ -12065,6 +12084,7 @@ service Greeter {
                     value: Some("init".to_string()),
                     is_secret: false,
                     source: "manual".to_string(),
+                    description: None,
                 },
                 simmock_protocol::BankVariableSpec {
                     key: "short_smp".to_string(),
@@ -12072,6 +12092,7 @@ service Greeter {
                     value: None,
                     is_secret: false,
                     source: "manual".to_string(),
+                    description: None,
                 },
                 simmock_protocol::BankVariableSpec {
                     key: "pref_smp".to_string(),
@@ -12079,6 +12100,7 @@ service Greeter {
                     value: None,
                     is_secret: false,
                     source: "manual".to_string(),
+                    description: None,
                 },
                 simmock_protocol::BankVariableSpec {
                     key: "bearer".to_string(),
@@ -12086,6 +12108,7 @@ service Greeter {
                     value: None,
                     is_secret: false,
                     source: "manual".to_string(),
+                    description: None,
                 },
             ],
             operations: vec![BankOperationSpec {
@@ -12103,6 +12126,10 @@ service Greeter {
                     body: None,
                     timeout_ms: Some(3_000),
                     follow_redirects: false,
+                    query: BTreeMap::new(),
+                    body_format: None,
+                    form_data: Vec::new(),
+                    urlencoded: BTreeMap::new(),
                 }),
                 timeout_ms: 3_000,
                 max_rows: None,
@@ -12326,6 +12353,7 @@ service Greeter {
                 value: None,
                 is_secret: true,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: vec![
                 BankOperationSpec {
@@ -12352,6 +12380,10 @@ service Greeter {
                         body: None,
                         timeout_ms: Some(3_000),
                         follow_redirects: false,
+                        query: BTreeMap::new(),
+                        body_format: None,
+                        form_data: Vec::new(),
+                        urlencoded: BTreeMap::new(),
                     }),
                     timeout_ms: 3_000,
                     max_rows: None,
@@ -12375,6 +12407,10 @@ service Greeter {
                         body: None,
                         timeout_ms: Some(1_500),
                         follow_redirects: false,
+                        query: BTreeMap::new(),
+                        body_format: None,
+                        form_data: Vec::new(),
+                        urlencoded: BTreeMap::new(),
                     }),
                     timeout_ms: 2_000,
                     max_rows: None,
@@ -12458,6 +12494,7 @@ service Greeter {
                 value: None,
                 is_secret: true,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: Vec::new(),
         });

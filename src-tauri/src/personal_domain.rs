@@ -140,6 +140,7 @@ pub fn apply_runtime_var_overrides_to_sets(
                     value: Some(value.clone()),
                     is_secret: false,
                     source: "extracted".to_string(),
+                    description: None,
                 });
             }
         }

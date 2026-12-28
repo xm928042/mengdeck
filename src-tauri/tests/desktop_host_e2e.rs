@@ -1046,6 +1046,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         }],
         main_steps: vec![
             ScenarioStepSpec {
@@ -1060,6 +1061,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
                 extract: Vec::new(),
                 assertions: Vec::new(),
                 target_set_slug: None,
+                operation_set_slug: None,
             },
             ScenarioStepSpec {
                 id: "main-verify-api".to_string(),
@@ -1091,6 +1093,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
                     },
                 ],
                 target_set_slug: None,
+                operation_set_slug: None,
             },
         ],
         teardown_steps: vec![ScenarioStepSpec {
@@ -1105,6 +1108,7 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         }],
     });
 
@@ -1286,6 +1290,7 @@ async fn e2e_isolated_load_worker_runs_compare_and_emergency_stop() {
                 expected: Some(json!(200)),
             }],
             target_set_slug: None,
+            operation_set_slug: None,
         }],
         teardown_steps: Vec::new(),
     });
@@ -1557,6 +1562,7 @@ async fn e2e_full_shutdown_reclaims_all_resources_and_rejects_new_work() {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         }],
         teardown_steps: Vec::new(),
     });
