@@ -3090,7 +3090,7 @@ mod tests {
         let mut examples = Vec::new();
 
         if let Some(expected_secret) = expected_secret_header {
-            global_headers.insert("X-Load-Token".to_string(), "${vars.LOAD_SECRET}".to_string());
+            global_headers.insert("X-Load-Token".to_string(), "${env.LOAD_SECRET}".to_string());
             env_vars.push(EnvVariableSpec {
                 key: "LOAD_SECRET".to_string(),
                 default_value: None,
