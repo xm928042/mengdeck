@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Cloud,
   CloudUpload,
+  Copy,
   Play,
   RefreshCw,
   Search,
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
@@ -23,6 +25,7 @@ import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvironmentSpec } from '../../types/host.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import {
+  buildLocalMockUrl,
   resolveGatewayProjectErrors,
   validateOptionalStandalonePort,
 } from '../../utils/mockHub.ts'
@@ -31,6 +34,7 @@ import { formatShortcut } from '../../utils/shortcut.ts'
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const domainContext = useDomainContextStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
 const sync = useSyncStore()
@@ -54,13 +58,31 @@ const gatewayErrors = computed(() =>
   resolveGatewayProjectErrors(storage.gatewayStatus?.project_errors, mockProjects.projects),
 )
 
+const isPersonalDomain = computed(
+  () => domainContext.isPersonal || !workspace.activeWorkspaceId,
+)
+
+const domainBadgeText = computed(() =>
+  domainContext.formatBadgeLabel(workbench.locale === 'en-US' ? 'en-US' : 'zh-CN'),
+)
+
 const runtimeEnvs = computed<EnvironmentSpec[]>(() =>
-  workspace.activeWorkspaceId ? workspace.activeEnvironments : storage.personalEnvs,
+  isPersonalDomain.value ? storage.personalEnvs : workspace.activeEnvironments,
 )
 
 const activeEnvSlug = computed<string | null>(() =>
-  workspace.activeWorkspaceId ? workspace.activeEnvSlug : storage.activePersonalEnvSlug,
+  isPersonalDomain.value ? storage.activePersonalEnvSlug : workspace.activeEnvSlug,
 )
+
+async function handleCopyProjectUrl(port: number, slug: string): Promise<void> {
+  const url = buildLocalMockUrl(port, slug)
+  try {
+    await navigator.clipboard.writeText(url)
+    actionError.value = ''
+  } catch {
+    actionError.value = `${t('mockHub.copyFailedFallback')} ${url}`
+  }
+}
 
 const activeEnv = computed<EnvironmentSpec | null>(() => {
   const slug = activeEnvSlug.value
@@ -202,7 +224,7 @@ function handleOpenMockHub(): void {
 async function handleSelectEnv(slug: string | null): Promise<void> {
   envMenuOpen.value = false
   actionError.value = ''
-  if (workspace.activeWorkspaceId) {
+  if (!isPersonalDomain.value && workspace.activeWorkspaceId) {
     const rec = await workspace.setActiveEnv(slug)
     if (!rec && workspace.lastError) {
       actionError.value = formatHostError(workspace.lastError, workbench.locale)
@@ -320,9 +342,17 @@ function handleOpenAccountOrSync(): void {
                     {{ proj.record.name || proj.record.project_code }}
                   </div>
                   <div class="popover-item-sub sm-mono truncate">
-                    /mock/{{ proj.record.project_code }}
+                    {{ buildLocalMockUrl(proj.gateway_port ?? displayGatewayPort, proj.record.local_route_slug || proj.record.project_code) }}
                   </div>
                 </div>
+                <button
+                  type="button"
+                  class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+                  :title="t('topbar.copyGatewayUrl')"
+                  @click.stop="handleCopyProjectUrl(proj.gateway_port ?? displayGatewayPort, proj.record.local_route_slug || proj.record.project_code)"
+                >
+                  <Copy :size="11" />
+                </button>
                 <span v-if="proj.gateway_port !== null" class="port-tag sm-mono">
                   :{{ proj.gateway_port }}
                 </span>
@@ -398,8 +428,15 @@ function handleOpenAccountOrSync(): void {
       </button>
     </div>
 
-    <!-- Right Zone: Runtime Environment Switcher + Server Account / Sync Pill -->
+    <!-- Right Zone: Domain Badge + Runtime Environment Switcher + Server Account / Sync Pill -->
     <div class="bar-section bar-section--right">
+      <span
+        class="sm-pill-badge"
+        :class="isPersonalDomain ? 'sm-env-pill--local' : 'sm-env-pill--server'"
+        data-testid="topbar-domain-badge"
+      >
+        {{ domainBadgeText }}
+      </span>
       <div ref="envDropdownRef" class="dropdown-anchor">
         <button
           type="button"
@@ -440,7 +477,7 @@ function handleOpenAccountOrSync(): void {
             </div>
 
             <PersonalParseErrorsBanner
-              v-if="!workspace.activeWorkspaceId"
+              v-if="isPersonalDomain"
               :errors="storage.personalEnvParseErrors"
               :locale="workbench.locale"
               compact
@@ -484,7 +521,7 @@ function handleOpenAccountOrSync(): void {
               </div>
             </template>
 
-            <div v-if="workspace.activeWorkspaceId" class="popover-footer">
+            <div class="popover-footer">
               <button
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--sm popover-footer-btn"

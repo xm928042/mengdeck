@@ -13,10 +13,14 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
+import { hostClient } from '../../services/hostClient.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvVariableSpec, EnvironmentScope, EnvironmentSpec } from '../../types/host.ts'
 import {
+  buildEnvSecretSlot,
   createDefaultEnvVariable,
   createDefaultEnvironment,
   envSecretScope,
@@ -33,6 +37,18 @@ interface EditableEnvVariable extends EnvVariableSpec {
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const domainContext = useDomainContextStore()
+const storage = useStorageStore()
+
+const isPersonalMode = computed(() => domainContext.isPersonal || !workspace.activeWorkspaceId)
+const activeEnvsList = computed<EnvironmentSpec[]>(() =>
+  isPersonalMode.value ? storage.personalEnvs : workspace.activeEnvironments,
+)
+const activeEnvSlugValue = computed<string | null>(() =>
+  isPersonalMode.value ? storage.activePersonalEnvSlug : workspace.activeEnvSlug,
+)
+const secretFallbackWarn = ref('')
+const slotSecretExists = ref<Record<string, boolean>>({})
 
 let nextRowId = 1
 let envSelectSeq = 0
@@ -55,11 +71,11 @@ const statusMessage = ref('')
 const errorMessage = ref('')
 
 const localEnvs = computed(() =>
-  workspace.activeEnvironments.filter((env) => env.scope === 'local'),
+  activeEnvsList.value.filter((env) => env.scope === 'local'),
 )
 
 const serverEnvs = computed(() =>
-  workspace.activeEnvironments.filter((env) => env.scope === 'server'),
+  activeEnvsList.value.filter((env) => env.scope === 'server'),
 )
 
 const currentSecretScope = computed(() =>
@@ -96,7 +112,7 @@ const renameWarningScopeLabel = computed(() =>
 const renameWarningCountValue = computed(() => initialScopeSecretsCount.value)
 
 const selectedEnvIsActive = computed(
-  () => Boolean(committedSlug.value && workspace.activeEnvSlug === committedSlug.value),
+  () => Boolean(committedSlug.value && activeEnvSlugValue.value === committedSlug.value),
 )
 
 const canSetSelectedEnvActive = computed(() =>
@@ -104,8 +120,10 @@ const canSetSelectedEnvActive = computed(() =>
     committedSlug.value &&
       !slugError.value &&
       !selectedEnvIsActive.value &&
-      workspace.snapshot?.project.environments.some((e) => e.slug === committedSlug.value) &&
-      workspace.activeEnvironments.some((e) => e.slug === committedSlug.value),
+      (isPersonalMode.value
+        ? storage.personalEnvs.some((e) => e.slug === committedSlug.value)
+        : workspace.snapshot?.project.environments.some((e) => e.slug === committedSlug.value) &&
+          workspace.activeEnvironments.some((e) => e.slug === committedSlug.value)),
   ),
 )
 
@@ -123,7 +141,7 @@ function envHasInvalidVariables(env: EnvironmentSpec): boolean {
 
 const workspaceHasInvalidVars = computed<boolean>(
   () =>
-    workspace.activeEnvironments.some((env) => envHasInvalidVariables(env)) ||
+    activeEnvsList.value.some((env) => envHasInvalidVariables(env)) ||
     draftVariables.value.some((row) => !isValidVarKey(row)),
 )
 
@@ -137,6 +155,36 @@ function clearSecretBuffers(): void {
 function clearNotices(): void {
   statusMessage.value = ''
   errorMessage.value = ''
+  secretFallbackWarn.value = ''
+}
+
+function buildCurrentSlot(envSlug: string, varKey: string) {
+  return buildEnvSecretSlot({
+    domain: isPersonalMode.value ? 'personal' : 'project',
+    projectCode: isPersonalMode.value ? null : workspace.snapshot?.record.project_code ?? null,
+    envSlug,
+    varKey,
+  })
+}
+
+async function refreshSlotPresence(env: EnvironmentSpec | null): Promise<void> {
+  if (!env) {
+    slotSecretExists.value = {}
+    return
+  }
+  const map: Record<string, boolean> = {}
+  await Promise.all(
+    env.variables
+      .filter((v) => v.is_secret && v.key.trim())
+      .map(async (v) => {
+        try {
+          map[v.key.trim()] = await hostClient.secretHasSlot(buildCurrentSlot(env.slug, v.key.trim()))
+        } catch {
+          map[v.key.trim()] = false
+        }
+      }),
+  )
+  slotSecretExists.value = map
 }
 
 function toEditableVars(variables: EnvVariableSpec[]): EditableEnvVariable[] {
@@ -179,10 +227,13 @@ async function selectEnv(slug: string): Promise<void> {
   clearNotices()
   const seq = ++envSelectSeq
   const opWorkspaceId = workspace.activeWorkspaceId
-  const target = workspace.activeEnvironments.find((e) => e.slug === slug) ?? null
+  const target = activeEnvsList.value.find((e) => e.slug === slug) ?? null
   loadEnvIntoEditor(target)
   if (target) {
-    await workspace.refreshSecretKeys(envSecretScope(target.slug))
+    await Promise.all([
+      workspace.refreshSecretKeys(envSecretScope(target.slug)),
+      refreshSlotPresence(target),
+    ])
     if (seq !== envSelectSeq || workspace.activeWorkspaceId !== opWorkspaceId) {
       return
     }
@@ -193,18 +244,21 @@ async function hydrateOnOpen(): Promise<void> {
   clearNotices()
   const seq = ++envSelectSeq
   const opWorkspaceId = workspace.activeWorkspaceId
-  const envs = workspace.activeEnvironments
+  const envs = activeEnvsList.value
   if (envs.length === 0) {
     loadEnvIntoEditor(null)
     return
   }
   const preferred =
     envs.find((e) => e.slug === selectedSlug.value) ??
-    envs.find((e) => e.slug === workspace.activeEnvSlug) ??
+    envs.find((e) => e.slug === activeEnvSlugValue.value) ??
     envs.find((e) => e.is_default) ??
     envs[0]
   loadEnvIntoEditor(preferred)
-  await workspace.refreshSecretKeys(envSecretScope(preferred.slug))
+  await Promise.all([
+    workspace.refreshSecretKeys(envSecretScope(preferred.slug)),
+    refreshSlotPresence(preferred),
+  ])
   if (seq !== envSelectSeq || workspace.activeWorkspaceId !== opWorkspaceId) {
     return
   }
@@ -236,7 +290,7 @@ function validateDraftSlug(candidateSlug: string): string {
   if (!isValidEnvSlug(trimmed)) {
     return t('envManager.slugInvalid')
   }
-  const collision = workspace.activeEnvironments.some(
+  const collision = activeEnvsList.value.some(
     (e) => e.slug !== committedSlug.value && e.slug === trimmed,
   )
   if (collision) {
@@ -246,7 +300,7 @@ function validateDraftSlug(candidateSlug: string): string {
 }
 
 function commitNonSlugEdits(): void {
-  if (!committedSlug.value) return
+  if (!committedSlug.value || isPersonalMode.value) return
   workspace.upsertEnvironment(buildCurrentEnvSpec(committedSlug.value), committedSlug.value)
 }
 
@@ -260,6 +314,9 @@ function commitSlugRename(): boolean {
   }
   if (targetSlug === committedSlug.value) {
     draftSlug.value = targetSlug
+    return true
+  }
+  if (isPersonalMode.value) {
     return true
   }
 
@@ -302,6 +359,7 @@ function handleScopeChange(nextScope: EnvironmentScope): void {
 function handleDefaultToggle(): void {
   clearNotices()
   if (!committedSlug.value) return
+  if (isPersonalMode.value) return
   if (draftIsDefault.value) {
     workspace.setDefaultEnvironment(committedSlug.value)
   } else {
@@ -311,8 +369,18 @@ function handleDefaultToggle(): void {
 
 async function handleCreateEnv(scope: EnvironmentScope): Promise<void> {
   clearNotices()
-  const existingSlugs = workspace.activeEnvironments.map((e) => e.slug)
+  const existingSlugs = activeEnvsList.value.map((e) => e.slug)
   const fresh = createDefaultEnvironment(scope, existingSlugs)
+  if (isPersonalMode.value) {
+    const saved = await storage.savePersonalEnv(fresh)
+    if (saved) {
+      loadEnvIntoEditor(saved)
+      statusMessage.value = t('envManager.personalSaved', { slug: saved.slug })
+    } else if (storage.lastError) {
+      errorMessage.value = formatHostError(storage.lastError, workbench.locale)
+    }
+    return
+  }
   const inserted = workspace.upsertEnvironment(fresh)
   if (inserted) {
     loadEnvIntoEditor(inserted)
@@ -326,6 +394,22 @@ async function handleDeleteEnv(env: EnvironmentSpec): Promise<void> {
     typeof window !== 'undefined' &&
     !window.confirm(t('envManager.confirmDeleteEnv', { name: env.name, slug: env.slug }))
   ) {
+    return
+  }
+  if (isPersonalMode.value) {
+    const deleted = await storage.deletePersonalEnv(env.slug)
+    if (!deleted) {
+      if (storage.lastError) {
+        errorMessage.value = formatHostError(storage.lastError, workbench.locale)
+      }
+      return
+    }
+    statusMessage.value = t('envManager.personalDeleted', { slug: env.slug })
+    if (selectedSlug.value === env.slug) {
+      const nextEnv = storage.personalEnvs[0] ?? null
+      loadEnvIntoEditor(nextEnv)
+      await refreshSlotPresence(nextEnv)
+    }
     return
   }
   const deleted = workspace.deleteEnvironment(env.slug)
@@ -349,6 +433,11 @@ async function handleSetActiveEnv(): Promise<void> {
   }
   if (!canSetSelectedEnvActive.value) {
     errorMessage.value = t('envManager.setActiveSaveFirst')
+    return
+  }
+  if (isPersonalMode.value) {
+    storage.setActivePersonalEnvSlug(committedSlug.value)
+    statusMessage.value = t('envManager.setActiveSuccess', { slug: committedSlug.value })
     return
   }
   const opSlug = committedSlug.value
@@ -409,7 +498,8 @@ function isValidVarKey(row: EditableEnvVariable): boolean {
 
 function isSecretStored(row: EditableEnvVariable): boolean {
   if (!isValidVarKey(row)) return false
-  return storedSecretKeys.value.includes(row.key.trim())
+  const key = row.key.trim()
+  return Boolean(slotSecretExists.value[key]) || storedSecretKeys.value.includes(key)
 }
 
 async function handleSaveSecretValue(row: EditableEnvVariable): Promise<void> {
@@ -432,17 +522,18 @@ async function handleSaveSecretValue(row: EditableEnvVariable): Promise<void> {
   clearNotices()
   secretBusy.value = true
   try {
-    await workspace.setSecretValue(scope, key, val)
+    const storedInOs = await hostClient.secretSetSlot(buildCurrentSlot(opEnvSlug, key), val)
     if (committedSlug.value !== opEnvSlug || workspace.activeWorkspaceId !== opWorkspaceId) {
       return
     }
-    if (workspace.lastError) {
-      errorMessage.value = formatHostError(workspace.lastError, workbench.locale)
-      return
+    slotSecretExists.value = { ...slotSecretExists.value, [key]: true }
+    if (!storedInOs) {
+      secretFallbackWarn.value = t('envManager.secretFallbackWarning')
     }
     statusMessage.value = t('envManager.secretSavedSuccess', { key, scope })
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
   } finally {
-    // Always wipe plaintext secret input from memory immediately.
     if (row._rowId in secretInputs.value) {
       secretInputs.value[row._rowId] = ''
     }
@@ -467,15 +558,14 @@ async function handleDeleteSecretValue(row: EditableEnvVariable): Promise<void> 
   clearNotices()
   secretBusy.value = true
   try {
-    const ok = await workspace.deleteSecretValue(scope, key)
+    await hostClient.secretDeleteSlot(buildCurrentSlot(opEnvSlug, key))
     if (committedSlug.value !== opEnvSlug || workspace.activeWorkspaceId !== opWorkspaceId) {
       return
     }
-    if (!ok && workspace.lastError) {
-      errorMessage.value = formatHostError(workspace.lastError, workbench.locale)
-      return
-    }
+    slotSecretExists.value = { ...slotSecretExists.value, [key]: false }
     statusMessage.value = t('envManager.secretDeletedSuccess', { key, scope })
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
   } finally {
     secretBusy.value = false
   }
@@ -503,6 +593,30 @@ async function handleRefreshSecrets(): Promise<void> {
 async function handleSaveWorkspace(): Promise<void> {
   clearNotices()
   clearSecretBuffers()
+  if (isPersonalMode.value) {
+    if (!committedSlug.value) return
+    const targetSlug = draftSlug.value.trim()
+    const validationErr = validateDraftSlug(targetSlug)
+    slugError.value = validationErr
+    if (validationErr) {
+      errorMessage.value = t('envManager.fixSlugBeforeSave')
+      return
+    }
+    if (workspaceHasInvalidVars.value) {
+      errorMessage.value = t('envManager.fixVarsBeforeSave')
+      return
+    }
+    const prevSlug = targetSlug !== committedSlug.value ? committedSlug.value : null
+    const saved = await storage.savePersonalEnv(buildCurrentEnvSpec(targetSlug), prevSlug)
+    if (saved) {
+      loadEnvIntoEditor(saved)
+      await refreshSlotPresence(saved)
+      statusMessage.value = t('envManager.personalSaved', { slug: saved.slug })
+    } else if (storage.lastError) {
+      errorMessage.value = formatHostError(storage.lastError, workbench.locale)
+    }
+    return
+  }
   if (committedSlug.value && !commitSlugRename()) {
     errorMessage.value = t('envManager.fixSlugBeforeSave')
     return
@@ -613,7 +727,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div v-if="workspace.activeEnvironments.length === 0" class="env-rail-empty">
+            <div v-if="activeEnvsList.length === 0" class="env-rail-empty">
               {{ t('envManager.emptyList') }}
             </div>
 
@@ -645,7 +759,7 @@ onBeforeUnmount(() => {
                   <div class="env-rail-item-meta">
                     <span class="sm-mono env-rail-slug truncate">{{ env.slug }}</span>
                     <span
-                      v-if="workspace.activeEnvSlug === env.slug"
+                      v-if="activeEnvSlugValue === env.slug"
                       class="sm-pill-badge sm-pill-badge--success"
                     >
                       {{ t('envManager.activeBadge') }}
@@ -684,7 +798,7 @@ onBeforeUnmount(() => {
                   <div class="env-rail-item-meta">
                     <span class="sm-mono env-rail-slug truncate">{{ env.slug }}</span>
                     <span
-                      v-if="workspace.activeEnvSlug === env.slug"
+                      v-if="activeEnvSlugValue === env.slug"
                       class="sm-pill-badge sm-pill-badge--success"
                     >
                       {{ t('envManager.activeBadge') }}
@@ -700,6 +814,13 @@ onBeforeUnmount(() => {
 
           <!-- Right Editor -->
           <section class="env-editor sm-scroll">
+            <div v-if="isPersonalMode" class="sm-alert sm-alert--info" data-testid="env-personal-mode-hint">
+              <span>{{ t('envManager.personalModeHint') }}</span>
+            </div>
+            <div v-if="secretFallbackWarn" class="sm-alert sm-alert--warning" role="alert" data-testid="env-secret-fallback-warn">
+              <AlertTriangle :size="14" class="alert-icon" />
+              <span>{{ secretFallbackWarn }}</span>
+            </div>
             <div v-if="errorMessage" class="sm-alert sm-alert--danger" role="alert">
               <AlertTriangle :size="14" class="alert-icon" />
               <span>{{ errorMessage }}</span>

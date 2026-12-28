@@ -25,6 +25,7 @@ import {
 import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore } from '../../stores/debug.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
@@ -66,6 +67,7 @@ import { httpMethodTone, protocolTone, type SmSelectOption } from '../../utils/s
 import SmSelect from '../common/SmSelect.vue'
 import SidebarItemHoverCard from './SidebarItemHoverCard.vue'
 import {
+  buildPersonalRequestTree,
   buildRequestCollectionTree,
   flattenRequestTree,
   generateUniqueDirectoryPath,
@@ -151,10 +153,19 @@ const REQ_MENU_EST_HEIGHT_PX = 120
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const domainContext = useDomainContextStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
 const undoHistory = useUndoHistoryStore()
+
+const isPersonalMode = computed(() => domainContext.isPersonal || !workspace.activeWorkspaceId)
+const sidebarRequests = computed<SavedRequestSpec[]>(() =>
+  isPersonalMode.value ? requests.personalRequests : requests.activeRequests,
+)
+const sidebarDirectories = computed<string[]>(() =>
+  isPersonalMode.value ? requests.personalDirectories : requests.activeDirectories,
+)
 
 function recordTreeChange(
   before: ReturnType<typeof requests.captureTreeSnapshot>,
@@ -480,10 +491,10 @@ const isFiltering = computed<boolean>(
 )
 
 const filteredRequests = computed<SavedRequestSpec[]>(() => {
-  const all = requests.activeRequests
+  const all = sidebarRequests.value
   const proto = protocolFilter.value
   const q = debouncedQuery.value.toLowerCase()
-  const remoteIds = remoteMatchedRequestIds.value
+  const remoteIds = isPersonalMode.value ? null : remoteMatchedRequestIds.value
 
   return all.filter((req) => {
     if (proto !== 'all' && req.protocol !== proto) return false
@@ -497,9 +508,13 @@ const filteredRequests = computed<SavedRequestSpec[]>(() => {
 })
 
 const requestTree = computed(() =>
-  buildRequestCollectionTree(requests.activeDirectories, filteredRequests.value, {
-    includeEmptyDirectories: !isFiltering.value,
-  }),
+  isPersonalMode.value
+    ? buildPersonalRequestTree(sidebarDirectories.value, filteredRequests.value, {
+        includeEmptyDirectories: !isFiltering.value,
+      })
+    : buildRequestCollectionTree(sidebarDirectories.value, filteredRequests.value, {
+        includeEmptyDirectories: !isFiltering.value,
+      }),
 )
 
 const flattenedRows = computed<FlattenedTreeRow[]>(() =>
@@ -508,7 +523,7 @@ const flattenedRows = computed<FlattenedTreeRow[]>(() =>
     showRootWhenEmpty:
       requestTree.value.folders.length === 0 &&
       !isFiltering.value &&
-      requests.activeRequests.length > 0,
+      sidebarRequests.value.length > 0,
   }),
 )
 
@@ -580,17 +595,43 @@ function migrateCollapsedDirKeys(oldPrefix: string, newPrefix: string): void {
   }
 }
 
+function openPersonalRequestInTab(req: SavedRequestSpec): void {
+  const existing = tabs.tabs.find((tab) => tabs.getPersonalRequestId(tab.id) === req.id)
+  if (existing) {
+    tabs.activeTabId = existing.id
+    return
+  }
+  const tab = tabs.openQuickRequestTab(req.protocol, {
+    title: req.name || req.url,
+    method: req.method,
+  })
+  tabs.setPersonalRequestId(tab.id, req.id)
+  tabs.setQuickAssertions(tab.id, req.assertions ?? [])
+  tabs.setQuickPreSteps(tab.id, req.pre_steps ?? [])
+  tabs.setQuickPostSteps(tab.id, req.post_steps ?? [])
+  debug.hydrateFromSavedRequest(tab.id, req)
+  tabs.markTabDirty(tab.id, false)
+}
+
 function isRequestActive(req: SavedRequestSpec): boolean {
   const active = tabs.activeTab
-  if (!active || active.kind !== 'saved_request') return false
+  if (!active) return false
+  if (isPersonalMode.value) {
+    return tabs.getPersonalRequestId(active.id) === req.id
+  }
+  if (active.kind !== 'saved_request') return false
   return active.workspaceId === workspace.activeWorkspaceId && active.requestId === req.id
 }
 
 function handleSelectRequest(req: SavedRequestSpec): void {
   hideHoverCard()
   if (suppressNextClick) return
-  if (!workspace.activeWorkspaceId) return
   workbench.setActiveModule('api_caller')
+  if (isPersonalMode.value) {
+    openPersonalRequestInTab(req)
+    return
+  }
+  if (!workspace.activeWorkspaceId) return
   tabs.openRequestTab(workspace.activeWorkspaceId, req)
 }
 
@@ -868,6 +909,21 @@ function openRequestContextMenu(req: SavedRequestSpec, event: MouseEvent): void 
 function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
   closeCreateMenu()
   closeAllRowMenus()
+  if (isPersonalMode.value) {
+    const normalizedDir = normalizeDirectoryPath(directoryPath)
+    const draft = requests.createDefaultSavedRequest(protocol, normalizedDir)
+    void requests.savePersonalRequest(draft).then((saved) => {
+      if (saved) {
+        if (normalizedDir) expandDirAndAncestors(normalizedDir)
+        else collapsedDirs['__root__'] = false
+        workbench.setActiveModule('api_caller')
+        openPersonalRequestInTab(saved)
+      } else if (requests.lastError) {
+        showSidebarError(formatHostError(requests.lastError, workbench.locale))
+      }
+    })
+    return
+  }
   if (!workspace.activeWorkspaceId) return
   let normalizedDir = normalizeDirectoryPath(directoryPath)
   if (!normalizedDir) {
@@ -920,6 +976,23 @@ function handleCreateDirectory(
 ): void {
   closeCreateMenu()
   closeAllRowMenus()
+  if (isPersonalMode.value) {
+    const nextPath = generateUniqueDirectoryPath(
+      requests.personalDirectories,
+      requests.personalRequests,
+      parentPath,
+      t('workbench.defaultFolderName'),
+    )
+    void requests.createPersonalDirectory(nextPath).then((ok) => {
+      if (ok) {
+        expandDirAndAncestors(nextPath)
+        clearSidebarError()
+      } else {
+        showSidebarError(t('workbench.dirConflictError'))
+      }
+    })
+    return
+  }
   if (!workspace.activeWorkspaceId) return
   const nextPath = generateUniqueDirectoryPath(
     requests.activeDirectories,
@@ -950,6 +1023,15 @@ function handleCreateDirectory(
 
 function handleDuplicateRequest(req: SavedRequestSpec): void {
   closeRequestActionMenu()
+  if (isPersonalMode.value) {
+    void requests.duplicatePersonalRequest(req.id).then((copy) => {
+      if (copy) {
+        workbench.setActiveModule('api_caller')
+        openPersonalRequestInTab(copy)
+      }
+    })
+    return
+  }
   if (!workspace.activeWorkspaceId) return
   const beforeTree = requests.captureTreeSnapshot()
   const copy = requests.duplicateRequest(req.id)
@@ -971,6 +1053,15 @@ async function handleDeleteRequest(req: SavedRequestSpec): Promise<void> {
     tone: 'danger',
   })
   if (!accepted) return
+  if (isPersonalMode.value) {
+    const deleted = await requests.deletePersonalRequest(req.id)
+    if (deleted) {
+      for (const tab of tabs.tabs.filter((item) => tabs.getPersonalRequestId(item.id) === req.id)) {
+        tabs.closeTab(tab.id)
+      }
+    }
+    return
+  }
   const beforeTree = requests.captureTreeSnapshot()
   const deleted = requests.deleteRequest(req.id)
   if (deleted) {
@@ -1005,6 +1096,18 @@ function cancelRenameRequest(): void {
 }
 
 function commitRenameRequest(reqId: string): void {
+  if (isPersonalMode.value) {
+    const nextName = renameRequestInput.value
+    void requests.renamePersonalRequest(reqId, nextName).then((updated) => {
+      if (updated) {
+        for (const tab of tabs.tabs.filter((item) => tabs.getPersonalRequestId(item.id) === reqId)) {
+          tab.title = updated.name || updated.url
+        }
+      }
+    })
+    cancelRenameRequest()
+    return
+  }
   const beforeTree = requests.captureTreeSnapshot()
   const updated = requests.renameRequest(reqId, renameRequestInput.value)
   if (updated && workspace.activeWorkspaceId) {
@@ -1129,6 +1232,19 @@ function commitRenameDir(oldDirPath: string): void {
     cancelRenameDir()
     return
   }
+  if (isPersonalMode.value) {
+    void requests.renamePersonalDirectory(oldDirPath, nextPath).then((renamed) => {
+      if (renamed) {
+        migrateCollapsedDirKeys(oldDirPath, nextPath)
+        collapsedDirs[nextPath] = false
+        clearSidebarError()
+        cancelRenameDir()
+      } else {
+        showSidebarError(t('workbench.dirConflictError'))
+      }
+    })
+    return
+  }
   const beforeTree = requests.captureTreeSnapshot()
   const renamed = requests.renameDirectory(oldDirPath, nextPath)
   if (renamed) {
@@ -1160,6 +1276,32 @@ async function handleDeleteDirRow(dirPath: string, isRoot: boolean): Promise<voi
     tone: 'danger',
   })
   if (!accepted) return
+  if (isPersonalMode.value) {
+    if (isRoot) {
+      const ids = requests.personalRequests
+        .filter((item) => !normalizeDirectoryPath(item.directory_path))
+        .map((item) => item.id)
+      await Promise.all(ids.map((id) => requests.deletePersonalRequest(id)))
+      for (const tab of tabs.tabs.filter((tItem) => ids.includes(tabs.getPersonalRequestId(tItem.id) ?? ''))) {
+        tabs.closeTab(tab.id)
+      }
+      delete collapsedDirs['__root__']
+    } else {
+      const ids = requests.personalRequests
+        .filter((item) => isSameOrDescendantDir(item.directory_path, dirPath))
+        .map((item) => item.id)
+      await requests.deletePersonalDirectory(dirPath, true)
+      for (const tab of tabs.tabs.filter((tItem) => ids.includes(tabs.getPersonalRequestId(tItem.id) ?? ''))) {
+        tabs.closeTab(tab.id)
+      }
+      for (const key of Object.keys(collapsedDirs)) {
+        if (key !== '__root__' && isSameOrDescendantDir(key, dirPath)) {
+          delete collapsedDirs[key]
+        }
+      }
+    }
+    return
+  }
   const beforeTree = requests.captureTreeSnapshot()
   const removedIds = isRoot
     ? requests.deleteRootRequests()
@@ -1470,6 +1612,31 @@ function onTreePointerUp(): void {
   }
 
   if (state.kind === 'request') {
+    if (isPersonalMode.value) {
+      if (target.kind === 'root' || target.kind === 'root_group') {
+        void requests.movePersonalRequest(state.requestId, '').then((moved) => {
+          if (moved) collapsedDirs['__root__'] = false
+        })
+      } else if (target.kind === 'dir') {
+        void requests.movePersonalRequest(state.requestId, target.dirPath).then((moved) => {
+          if (moved) expandDirAndAncestors(target.dirPath)
+        })
+      } else if (target.kind === 'request') {
+        const pos: 'before' | 'after' = target.position === 'before' ? 'before' : 'after'
+        void requests
+          .movePersonalRequest(state.requestId, target.dirPath, {
+            requestId: target.requestId,
+            position: pos,
+          })
+          .then((moved) => {
+            if (moved) {
+              if (target.dirPath) expandDirAndAncestors(target.dirPath)
+              else collapsedDirs['__root__'] = false
+            }
+          })
+      }
+      return
+    }
     const beforeTree = requests.captureTreeSnapshot()
     if (target.kind === 'root' || target.kind === 'root_group') {
       const moved = requests.moveRequest(state.requestId, '')
@@ -1586,6 +1753,22 @@ function onTreePointerUp(): void {
       }
     }
 
+    if (isPersonalMode.value) {
+      void requests.movePersonalDirectory(state.dirPath, destParent, anchor).then((res) => {
+        if (res.ok && res.newPath) {
+          if (res.reason !== 'noop') {
+            migrateCollapsedDirKeys(state.dirPath, res.newPath)
+            if (destParent) expandDirAndAncestors(destParent)
+            clearSidebarError()
+          }
+        } else if (res.reason === 'cycle') {
+          showSidebarError(t('workbench.dirMoveCycleError'))
+        } else if (res.reason === 'conflict') {
+          showSidebarError(t('workbench.dirConflictError'))
+        }
+      })
+      return
+    }
     const beforeTree = requests.captureTreeSnapshot()
     const res = requests.moveDirectory(state.dirPath, destParent, anchor)
     if (res.ok && res.newPath) {
@@ -2050,16 +2233,12 @@ onBeforeUnmount(() => {
 
       <template v-if="sidebarView === 'collections'">
         <div class="search-action-row">
-          <div
-            class="search-box search-box--with-filter"
-            :class="{ 'is-disabled': !workspace.activeWorkspaceId }"
-          >
+          <div class="search-box search-box--with-filter">
             <SmSelect
               class="search-proto-select"
               :class="{ 'is-filtered': protocolFilter !== 'all' }"
               :model-value="protocolFilter"
               :options="protocolFilterOptions"
-              :disabled="!workspace.activeWorkspaceId"
               :menu-min-width="104"
               :aria-label="t('workbench.filterByProtocol')"
               data-testid="sidebar-protocol-filter"
@@ -2073,7 +2252,6 @@ onBeforeUnmount(() => {
                 type="text"
                 class="search-input"
                 :class="{ 'has-value': Boolean(searchQuery) }"
-                :disabled="!workspace.activeWorkspaceId"
                 :placeholder="t('workbench.filterRequestsPlaceholder')"
               />
               <button
@@ -2092,7 +2270,6 @@ onBeforeUnmount(() => {
               type="button"
               class="search-add-btn"
               :class="{ 'is-open': createMenuOpen }"
-              :disabled="!workspace.activeWorkspaceId"
               :title="t('workbench.createAction')"
               :aria-label="t('workbench.createAction')"
               :aria-expanded="createMenuOpen"
@@ -2168,7 +2345,7 @@ onBeforeUnmount(() => {
 
         <!-- Inline Sidebar Error Notice -->
         <div
-          v-if="sidebarError && workspace.activeWorkspaceId"
+          v-if="sidebarError"
           class="sidebar-inline-error"
           role="alert"
         >
@@ -2333,28 +2510,9 @@ onBeforeUnmount(() => {
       :class="{ 'is-tree-dragging': isDraggingActive }"
       @scroll.passive="closeAllRowMenus"
     >
-      <!-- No workspace open -->
-      <div v-if="!workspace.activeWorkspaceId" class="sm-empty-state">
-        <FolderOpen :size="26" class="empty-icon" />
-        <p class="empty-text">{{ t('tree.noWorkspaceSelected') }}</p>
-        <div v-if="sidebarError" class="sm-alert sm-alert--danger" role="alert">
-          <span>{{ sidebarError }}</span>
-        </div>
-        <div class="empty-actions">
-          <button
-            type="button"
-            class="sm-btn sm-btn--primary sm-btn--sm"
-            @click="workbench.openCreateProjectModal()"
-          >
-            <Plus :size="13" />
-            <span>{{ t('workbench.workspaceCreate') }}</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Workspace has zero saved requests -->
+      <!-- Empty collection (personal or project) -->
       <div
-        v-else-if="requests.activeRequests.length === 0 && requests.activeDirectories.length === 0"
+        v-if="sidebarRequests.length === 0 && sidebarDirectories.length === 0"
         class="sm-empty-state"
       >
         <Folder :size="26" class="empty-icon" />

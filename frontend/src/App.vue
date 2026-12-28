@@ -41,6 +41,7 @@ import { hostClient, isTauriRuntime } from './services/hostClient.ts'
 import { useBankStore } from './stores/bank.ts'
 import { useCaptureStore } from './stores/capture.ts'
 import { useDebugStore } from './stores/debug.ts'
+import { useDomainContextStore } from './stores/domainContext.ts'
 import { useLoadStore } from './stores/load.ts'
 import { useMockProjectsStore } from './stores/mockProjects.ts'
 import { useRequestsStore } from './stores/requests.ts'
@@ -84,6 +85,7 @@ const mockProjects = useMockProjectsStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const domainContext = useDomainContextStore()
 const sync = useSyncStore()
 const bank = useBankStore()
 const capture = useCaptureStore()
@@ -141,9 +143,8 @@ const commandShortcut = computed(() => formatShortcut('K'))
 
 const hasWorkbenchSidebar = computed(
   () =>
-    Boolean(workspace.activeWorkspaceId) &&
-    (workbench.activeModule === 'api_caller' ||
-      (workbench.activeModule === 'mock_service' && Boolean(mockProjects.editingProjectId))),
+    workbench.activeModule === 'api_caller' ||
+    (workbench.activeModule === 'mock_service' && Boolean(mockProjects.editingProjectId)),
 )
 
 const hasSidebar = computed(
@@ -217,10 +218,7 @@ function handleToggleActiveSidebar(): void {
 }
 
 const showWelcome = computed(
-  () =>
-    workbench.activeModule === 'api_caller' &&
-    !workspace.activeWorkspaceId &&
-    tabs.tabs.length === 0,
+  () => workbench.activeModule === 'api_caller' && tabs.tabs.length === 0,
 )
 
 const externalConflictPaths = computed(() => {
@@ -324,12 +322,23 @@ const activeTabExtractVarNames = computed<string[]>(() => {
 
 watch(
   () => [
+    domainContext.isPersonal,
     workspace.draftProject,
     workspace.activeEnvSlug,
     workspace.secretKeyCache,
+    storage.personalEnvs,
+    storage.activePersonalEnvSlug,
+    bank.personalSets,
   ] as const,
-  ([project, envSlug, secretKeys]) => {
-    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys)
+  ([isPersonal, project, wsEnvSlug, secretKeys, personalEnvs, personalEnvSlug, personalSets]) => {
+    const catalog = collectWorkspaceVarCatalog(
+      isPersonal ? null : project,
+      isPersonal ? personalEnvSlug : wsEnvSlug,
+      secretKeys,
+      [],
+      personalEnvs,
+      personalSets,
+    )
     setCompletionEnvVars(
       catalog.envVars.map((item) => ({
         key: item.key,
@@ -418,16 +427,37 @@ async function handleOpenLocalFolder(): Promise<void> {
   }
 }
 
-async function handleOpenFirstRegisteredWorkspace(): Promise<void> {
-  welcomeError.value = ''
-  const first = workspace.workspaces[0]
-  if (!first) return
-  const snap = await workspace.selectWorkspace(first.record.id)
-  if (snap) {
-    workbench.setActiveModule('api_caller')
-  } else if (workspace.lastError) {
-    welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
+async function refreshAfterStorageRootChanged(): Promise<void> {
+  sync.resetForStorageRootChange()
+  storage.setActivePersonalEnvSlug(null)
+  await Promise.all([
+    requests.refreshPersonalRequests(),
+    storage.refreshPersonalEnvs(),
+    bank.refreshPersonalSets(),
+    bank.refreshPersonalDatasources(),
+    mockProjects.refreshAll(),
+  ])
+}
+
+async function handleResetStorageToDefault(): Promise<void> {
+  const next = await storage.resetToDefault()
+  if (next) {
+    await refreshAfterStorageRootChanged()
+    undoHistory.showUndoToast(
+      'info',
+      t('settings.storageResetDoneMsg', { path: next.root }),
+      3500,
+    )
+  } else if (storage.lastError) {
+    welcomeError.value = formatHostError(storage.lastError, workbench.locale)
   }
+}
+
+async function handleOpenMockProjectFromWelcome(projectRecordId: string): Promise<void> {
+  const target = mockProjects.projects.find((item) => item.record.id === projectRecordId)
+  if (!target) return
+  mockProjects.editingProjectId = target.record.id
+  workbench.setActiveModule('mock_service')
 }
 
 async function handleAcceptExternalReload(): Promise<void> {
@@ -843,6 +873,20 @@ async function registerHostListeners(): Promise<void> {
   } catch {
     // Non-fatal outside Tauri runtime.
   }
+
+  try {
+    const unlistenRoot = await hostClient.onStorageRootChanged((nextStatus) => {
+      storage.applyStorageStatus(nextStatus)
+      void refreshAfterStorageRootChanged()
+    })
+    if (unmounted) {
+      unlistenRoot()
+    } else {
+      unlistenFns.push(unlistenRoot)
+    }
+  } catch {
+    // Non-fatal outside Tauri runtime.
+  }
 }
 
 onMounted(async () => {
@@ -882,17 +926,22 @@ onMounted(async () => {
   void capture.hydrate()
   void capture.subscribeEvents()
 
+  domainContext.enterPersonal()
   await storage.initialize()
-  await mockProjects.refreshProjects()
+  await Promise.all([
+    requests.refreshPersonalRequests(),
+    storage.refreshPersonalEnvs(),
+    bank.refreshPersonalSets(),
+    bank.refreshPersonalDatasources(),
+    mockProjects.refreshProjects(),
+    mockProjects.refreshSyncStatuses(),
+  ])
   if (!unmounted && storage.isServerSignedIn) {
     void mockProjects.refreshCloudProjects()
   }
 
-  const list = await workspace.refreshWorkspaces()
+  await workspace.refreshWorkspaces()
   await workspace.refreshMockStatuses()
-  if (!unmounted && !workspace.activeWorkspaceId && list.length > 0) {
-    await workspace.selectWorkspace(list[0].record.id)
-  }
 })
 
 onBeforeUnmount(() => {
@@ -935,6 +984,42 @@ function badgeForRequest(req: SavedRequestSpec) {
 
     <!-- Zone 1: Top Workbench Bar -->
     <TopWorkbenchBar />
+
+    <!-- Non-blocking Storage Root Fallback / Invalid Notice Banner -->
+    <div
+      v-if="storage.rootInvalidNotice"
+      class="external-conflict-banner"
+      role="alert"
+      data-testid="storage-root-invalid-banner"
+    >
+      <div class="conflict-copy">
+        <AlertTriangle :size="15" class="conflict-icon" />
+        <div class="conflict-text">
+          <strong class="conflict-title">{{ t('settings.storageRootInvalidTitle') }}</strong>
+          <span class="conflict-desc">
+            {{ formatHostError(storage.rootInvalidNotice, workbench.locale) }}
+          </span>
+        </div>
+      </div>
+      <div class="conflict-actions">
+        <button
+          type="button"
+          class="sm-btn sm-btn--sm sm-btn--primary"
+          :disabled="storage.changing"
+          data-testid="storage-reset-default-btn"
+          @click="handleResetStorageToDefault"
+        >
+          <span>{{ t('settings.storageResetDefaultBtn') }}</span>
+        </button>
+        <button
+          type="button"
+          class="sm-btn sm-btn--sm"
+          @click="storage.dismissRootInvalidNotice()"
+        >
+          <span>{{ t('mockHub.dismiss') }}</span>
+        </button>
+      </div>
+    </div>
 
     <!-- Non-blocking Workspace Parse Error Banner (surfaces critical errors above bottom status bar) -->
     <div
@@ -1061,6 +1146,15 @@ function badgeForRequest(req: SavedRequestSpec) {
               <button
                 type="button"
                 class="sm-btn sm-btn--primary"
+                data-testid="welcome-quick-request"
+                @click="tabs.openQuickRequestTab('http')"
+              >
+                <Zap :size="14" />
+                <span>{{ t('workbench.quickRequest') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
                 data-testid="welcome-open-mock-hub"
                 @click="mockProjects.backToHub(); workbench.setActiveModule('mock_service')"
               >
@@ -1076,25 +1170,33 @@ function badgeForRequest(req: SavedRequestSpec) {
                 <FolderPlus :size="14" />
                 <span>{{ t('mockHub.createProject') }}</span>
               </button>
-              <button
-                v-if="workspace.workspaces.length > 0"
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-open-demo"
-                @click="handleOpenFirstRegisteredWorkspace"
-              >
-                <Layers :size="14" />
-                <span>{{ t('workbench.openDemoWorkspace') }}</span>
-              </button>
-              <button
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-quick-request"
-                @click="tabs.openQuickRequestTab('http')"
-              >
-                <Zap :size="14" />
-                <span>{{ t('workbench.quickRequest') }}</span>
-              </button>
+            </div>
+
+            <div class="recent-apis-block" data-testid="welcome-storage-summary">
+              <div class="recent-apis-heading">
+                {{ t('workbench.homePersonalStorageLabel') }}:
+                <span class="sm-mono">{{ storage.root || '~/Documents/MengDeck' }}</span>
+              </div>
+              <div class="recent-apis-heading">{{ t('workbench.homeRecentProjectsTitle') }}</div>
+              <div v-if="mockProjects.projects.length === 0" class="welcome-hint">
+                {{ t('workbench.homeRecentProjectsEmpty') }}
+              </div>
+              <div v-else class="recent-apis-list">
+                <button
+                  v-for="proj in mockProjects.projects.slice(0, 6)"
+                  :key="proj.record.id"
+                  type="button"
+                  class="recent-api-chip"
+                  @click="handleOpenMockProjectFromWelcome(proj.record.id)"
+                >
+                  <span
+                    class="sm-status-dot"
+                    :class="{ 'sm-status-dot--running': proj.mounted_on_gateway }"
+                  />
+                  <span class="recent-api-name">{{ proj.record.name || proj.record.project_code }}</span>
+                  <span class="recent-api-path sm-mono">/mock/{{ proj.record.local_route_slug || proj.record.project_code }}</span>
+                </button>
+              </div>
             </div>
 
             <div class="welcome-shortcut-row">

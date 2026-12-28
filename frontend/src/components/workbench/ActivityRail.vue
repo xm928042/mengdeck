@@ -18,6 +18,7 @@ import {
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useWorkbenchStore, type ActivityModule } from '../../stores/workbench.ts'
 
 interface RailModuleItem {
@@ -43,6 +44,7 @@ const props = withDefaults(
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const capture = useCaptureStore()
+const domainContext = useDomainContextStore()
 
 const modules: RailModuleItem[] = [
   { id: 'api_caller', labelKey: 'workbench.moduleApiCaller', icon: Send },
@@ -165,6 +167,9 @@ function handleRailLeave(): void {
 }
 
 function selectModule(mod: ActivityModule): void {
+  if (mod === 'api_caller' || mod === 'bank') {
+    domainContext.enterPersonal()
+  }
   workbench.setActiveModule(mod)
 }
 

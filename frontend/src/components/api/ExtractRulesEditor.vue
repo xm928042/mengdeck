@@ -41,7 +41,7 @@ function createExtractRuleId(): string {
 
 const tableWrapRef = ref<HTMLElement | null>(null)
 const draftRuleId = ref(createExtractRuleId())
-const draftSaveAsSecret = ref(false)
+const draftSaveAsSecret = ref(true)
 
 interface DisplayExtractRule {
   rule: RequestExtractRuleSpec
@@ -79,7 +79,7 @@ function addRule(): void {
     enabled: false,
     variable_name: '',
     source: '',
-    save_as_secret: false,
+    save_as_secret: true,
   })
   emit('update:modelValue', next)
   void nextTick(() => {
@@ -128,7 +128,7 @@ function handleRulePatch(
     save_as_secret: patch.save_as_secret ?? draftSaveAsSecret.value,
   }
   draftRuleId.value = createExtractRuleId()
-  draftSaveAsSecret.value = false
+  draftSaveAsSecret.value = true
   emit('update:modelValue', [...cloneRules(), promoted])
   void nextTick(() => {
     const wrap = tableWrapRef.value

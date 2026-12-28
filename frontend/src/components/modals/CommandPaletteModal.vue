@@ -28,7 +28,9 @@ import {
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -60,6 +62,8 @@ const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const capture = useCaptureStore()
+const domainContext = useDomainContextStore()
+const storage = useStorageStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const undoHistory = useUndoHistoryStore()
@@ -77,23 +81,33 @@ const allCommands = computed<CommandEntry[]>(() => {
   const entries: CommandEntry[] = []
   const wsId = workspace.activeWorkspaceId
 
+  const isPersonal = domainContext.isPersonal || !wsId
   // 1. Saved API Caller Requests + Mock Service Routes
-  if (wsId) {
-    for (const req of requests.activeRequests) {
-      entries.push({
-        id: `req:${req.id}`,
-        group: 'requests',
-        title: req.name || req.url || req.id,
-        subtitle: req.directory_path ? `${req.url} · ${req.directory_path}` : req.url,
-        badge: protocolDisplayBadge(req.protocol, req.method),
-        keywords: `request caller ${req.name} ${req.url} ${req.method} ${req.protocol} ${req.directory_path}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('api_caller')
+  const reqList = isPersonal ? requests.personalRequests : requests.activeRequests
+  for (const req of reqList) {
+    entries.push({
+      id: `req:${req.id}`,
+      group: 'requests',
+      title: req.name || req.url || req.id,
+      subtitle: req.directory_path ? `${req.url} · ${req.directory_path}` : req.url,
+      badge: protocolDisplayBadge(req.protocol, req.method),
+      keywords: `request caller ${req.name} ${req.url} ${req.method} ${req.protocol} ${req.directory_path}`.toLowerCase(),
+      run: () => {
+        workbench.setActiveModule('api_caller')
+        if (isPersonal) {
+          const tab = tabs.openQuickRequestTab(req.protocol, {
+            title: req.name || req.url,
+            method: req.method,
+          })
+          tabs.setPersonalRequestId(tab.id, req.id)
+        } else if (wsId) {
           tabs.openRequestTab(wsId, req)
-        },
-      })
-    }
+        }
+      },
+    })
+  }
 
+  if (wsId) {
     for (const api of workspace.activeApis) {
       const key = computeApiKey(api)
       entries.push({
@@ -109,33 +123,43 @@ const allCommands = computed<CommandEntry[]>(() => {
         },
       })
     }
+  }
 
-    // 2. Environments
-    entries.push({
-      id: 'env:__none__',
-      group: 'envs',
-      title: t('workbench.noEnvSelected'),
-      activeMark: workspace.activeEnvSlug === null,
-      keywords: `env environment none clear ${t('workbench.noEnvSelected')}`.toLowerCase(),
-      run: async () => {
+  // 2. Environments (personal or project)
+  const envList = isPersonal ? storage.personalEnvs : workspace.activeEnvironments
+  const currentEnvSlug = isPersonal ? storage.activePersonalEnvSlug : workspace.activeEnvSlug
+  entries.push({
+    id: 'env:__none__',
+    group: 'envs',
+    title: t('workbench.noEnvSelected'),
+    activeMark: currentEnvSlug === null,
+    keywords: `env environment none clear ${t('workbench.noEnvSelected')}`.toLowerCase(),
+    run: async () => {
+      if (isPersonal) {
+        storage.setActivePersonalEnvSlug(null)
+      } else {
         await workspace.setActiveEnv(null)
+      }
+    },
+  })
+
+  for (const env of envList) {
+    entries.push({
+      id: `env:${env.slug}`,
+      group: 'envs',
+      title: env.name,
+      subtitle: env.slug,
+      envScope: env.scope,
+      activeMark: currentEnvSlug === env.slug,
+      keywords: `env environment ${env.name} ${env.slug} ${env.scope}`.toLowerCase(),
+      run: async () => {
+        if (isPersonal) {
+          storage.setActivePersonalEnvSlug(env.slug)
+        } else {
+          await workspace.setActiveEnv(env.slug)
+        }
       },
     })
-
-    for (const env of workspace.activeEnvironments) {
-      entries.push({
-        id: `env:${env.slug}`,
-        group: 'envs',
-        title: env.name,
-        subtitle: env.slug,
-        envScope: env.scope,
-        activeMark: workspace.activeEnvSlug === env.slug,
-        keywords: `env environment ${env.name} ${env.slug} ${env.scope}`.toLowerCase(),
-        run: async () => {
-          await workspace.setActiveEnv(env.slug)
-        },
-      })
-    }
   }
 
   // 3. Actions
@@ -292,80 +316,82 @@ const allCommands = computed<CommandEntry[]>(() => {
         workbench.setImportExportModalOpen(true)
       },
     })
-
-    entries.push(
-      {
-        id: 'action:open-env-manager',
-        group: 'actions',
-        title: t('workbench.commandOpenEnvManager'),
-        icon: Sliders,
-        keywords: `env environment local server variables keychain ${t('workbench.commandOpenEnvManager')}`.toLowerCase(),
-        run: () => {
-          workbench.setEnvManagerModalOpen(true)
-        },
-      },
-      {
-        id: 'action:module-api-caller',
-        group: 'actions',
-        title: t('workbench.commandGoApiCaller'),
-        icon: Send,
-        keywords: `api caller simmock request debug ${t('workbench.commandGoApiCaller')}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('api_caller')
-        },
-      },
-      {
-        id: 'action:module-mock-service',
-        group: 'actions',
-        title: t('workbench.commandGoMockService'),
-        icon: Server,
-        keywords: `mock service routes stub proxy port ${t('workbench.commandGoMockService')}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('mock_service')
-        },
-      },
-      {
-        id: 'action:module-scenarios',
-        group: 'actions',
-        title: t('workbench.commandGoScenarios'),
-        icon: GitBranch,
-        keywords: `scenario setup main teardown steps ${t('workbench.commandGoScenarios')}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('scenarios')
-        },
-      },
-      {
-        id: 'action:module-load',
-        group: 'actions',
-        title: t('workbench.commandGoLoad'),
-        icon: Gauge,
-        keywords: `load stress benchmark vu rps sla csv worker report ${t('workbench.commandGoLoad')}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('load')
-        },
-      },
-      {
-        id: 'action:module-bank',
-        group: 'actions',
-        title: t('workbench.commandGoBank'),
-        icon: Database,
-        keywords: `data bank datasource sql redis variables operations ${t('workbench.commandGoBank')}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('bank')
-        },
-      },
-      {
-        id: 'action:module-sync',
-        group: 'actions',
-        title: t('workbench.commandGoSync'),
-        icon: RefreshCw,
-        keywords: `sync diff pull push server conflict ${t('workbench.commandGoSync')}`.toLowerCase(),
-        run: () => {
-          workbench.setActiveModule('sync')
-        },
-      },
-    )
   }
+
+  entries.push(
+    {
+      id: 'action:open-env-manager',
+      group: 'actions',
+      title: t('workbench.commandOpenEnvManager'),
+      icon: Sliders,
+      keywords: `env environment local server variables keychain ${t('workbench.commandOpenEnvManager')}`.toLowerCase(),
+      run: () => {
+        workbench.setEnvManagerModalOpen(true)
+      },
+    },
+    {
+      id: 'action:module-api-caller',
+      group: 'actions',
+      title: t('workbench.commandGoApiCaller'),
+      icon: Send,
+      keywords: `api caller simmock request debug ${t('workbench.commandGoApiCaller')}`.toLowerCase(),
+      run: () => {
+        domainContext.enterPersonal()
+        workbench.setActiveModule('api_caller')
+      },
+    },
+    {
+      id: 'action:module-mock-service',
+      group: 'actions',
+      title: t('workbench.commandGoMockService'),
+      icon: Server,
+      keywords: `mock service routes stub proxy port ${t('workbench.commandGoMockService')}`.toLowerCase(),
+      run: () => {
+        workbench.setActiveModule('mock_service')
+      },
+    },
+    {
+      id: 'action:module-scenarios',
+      group: 'actions',
+      title: t('workbench.commandGoScenarios'),
+      icon: GitBranch,
+      keywords: `scenario setup main teardown steps ${t('workbench.commandGoScenarios')}`.toLowerCase(),
+      run: () => {
+        workbench.setActiveModule('scenarios')
+      },
+    },
+    {
+      id: 'action:module-load',
+      group: 'actions',
+      title: t('workbench.commandGoLoad'),
+      icon: Gauge,
+      keywords: `load stress benchmark vu rps sla csv worker report ${t('workbench.commandGoLoad')}`.toLowerCase(),
+      run: () => {
+        workbench.setActiveModule('load')
+      },
+    },
+    {
+      id: 'action:module-bank',
+      group: 'actions',
+      title: t('workbench.commandGoBank'),
+      icon: Database,
+      keywords: `data bank datasource sql redis variables operations ${t('workbench.commandGoBank')}`.toLowerCase(),
+      run: () => {
+        domainContext.enterPersonal()
+        workbench.setActiveModule('bank')
+      },
+    },
+    {
+      id: 'action:module-sync',
+      group: 'actions',
+      title: t('workbench.commandGoSync'),
+      icon: RefreshCw,
+      keywords: `sync diff pull push server conflict ${t('workbench.commandGoSync')}`.toLowerCase(),
+      run: () => {
+        workbench.setActiveModule('sync')
+      },
+    },
+  )
 
   entries.push(
     {

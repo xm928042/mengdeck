@@ -32,6 +32,8 @@ import LoadProfilePreviewChart from './LoadProfilePreviewChart.vue'
 import SmSelect from '../common/SmSelect.vue'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { useLoadStore } from '../../stores/load.ts'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -78,6 +80,36 @@ interface StageDraftState {
 const MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024
 
 const { t } = useI18n()
+const mockProjects = useMockProjectsStore()
+const storage = useStorageStore()
+const selectedTargetProjectId = ref<string>('')
+const bindingProject = ref(false)
+const bindProjectError = ref('')
+
+const targetProjectOptions = computed<SmSelectOption[]>(() =>
+  mockProjects.projects.map((p) => ({
+    value: p.record.id,
+    label: `${p.record.name || p.record.project_code} (${p.record.project_code})`,
+  })),
+)
+
+async function handleBindTargetProject(): Promise<void> {
+  const id = selectedTargetProjectId.value || mockProjects.projects[0]?.record.id
+  const proj = mockProjects.projects.find((p) => p.record.id === id)
+  if (!proj) return
+  bindingProject.value = true
+  bindProjectError.value = ''
+  try {
+    const snap = await workspace.openMockProjectFolder(storage.root, proj.record.relative_path)
+    if (snap) {
+      mockProjects.editingProjectId = proj.record.id
+    } else if (workspace.lastError) {
+      bindProjectError.value = formatHostError(workspace.lastError, workbench.locale)
+    }
+  } finally {
+    bindingProject.value = false
+  }
+}
 
 const envOverrideOptions = computed<SmSelectOption[]>(() => [
   { value: '', label: planDefaultEnvLabel.value },
@@ -1336,21 +1368,43 @@ function formatTimestamp(iso: string): string {
 
 <template>
   <section class="sm-load-pane" data-testid="load-runner-workbench-pane">
-    <!-- No-Workspace Empty State -->
+    <!-- Select Target Mock Project (D-01: Load plans stay project-scoped) -->
     <div v-if="!workspace.activeWorkspaceId" class="load-empty-wrap">
-      <div class="sm-empty-state load-empty-card">
+      <div class="sm-empty-state load-empty-card" data-testid="load-project-picker">
         <Gauge :size="26" class="load-accent-icon" />
-        <h2 class="load-empty-title">{{ t('load.noWorkspaceTitle') }}</h2>
-        <p class="load-empty-desc">{{ t('load.noWorkspaceDesc') }}</p>
-        <button
-          type="button"
-          class="sm-btn sm-btn--primary"
-          data-testid="load-back-collections-btn"
-          @click="workbench.setActiveModule('api_caller')"
-        >
-          <ArrowLeft :size="14" />
-          <span>{{ t('load.backToCollections') }}</span>
-        </button>
+        <h2 class="load-empty-title">{{ t('load.selectProjectTitle') }}</h2>
+        <p class="load-empty-desc">{{ t('load.selectProjectDesc') }}</p>
+        <template v-if="mockProjects.projects.length > 0">
+          <div class="inline-control-row" style="width: 100%; max-width: 360px; justify-content: center;">
+            <SmSelect
+              v-model="selectedTargetProjectId"
+              :options="targetProjectOptions"
+              :placeholder="t('load.selectProjectPlaceholder')"
+              data-testid="load-project-select"
+            />
+            <button
+              type="button"
+              class="sm-btn sm-btn--primary"
+              :disabled="bindingProject"
+              data-testid="load-project-bind-btn"
+              @click="handleBindTargetProject"
+            >
+              <span>{{ t('load.openProjectBtn') }}</span>
+            </button>
+          </div>
+          <p v-if="bindProjectError" class="sm-alert sm-alert--danger" role="alert">{{ bindProjectError }}</p>
+        </template>
+        <template v-else>
+          <p class="load-empty-desc">{{ t('load.selectProjectEmpty') }}</p>
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary"
+            data-testid="load-go-mock-hub-btn"
+            @click="mockProjects.backToHub(); workbench.setActiveModule('mock_service')"
+          >
+            <span>{{ t('load.goMockHubBtn') }}</span>
+          </button>
+        </template>
       </div>
     </div>
 

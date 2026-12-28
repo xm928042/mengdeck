@@ -17,6 +17,7 @@ import OutboundConsoleDrawer from '../traffic/OutboundConsoleDrawer.vue'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useDebugStore } from '../../stores/debug.ts'
 import { useLoadStore } from '../../stores/load.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -27,6 +28,7 @@ import { formatDisplayPath } from '../../utils/workspacePath.ts'
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
 const capture = useCaptureStore()
 const load = useLoadStore()
 const debug = useDebugStore()
@@ -57,7 +59,9 @@ const runningPortsText = computed(() => {
   return runningMocks.value.map((s) => `:${s.port}`).join(', ')
 })
 
-const workspacePath = computed(() => formatDisplayPath(workspace.snapshot?.record.root_path ?? ''))
+const storageDisplayPath = computed(() =>
+  formatDisplayPath(storage.root || workspace.snapshot?.record.root_path || ''),
+)
 
 const latestLoadTick = computed(() => {
   const ticks = load.liveTicks
@@ -160,11 +164,11 @@ onBeforeUnmount(() => {
       <div class="status-left">
         <span
           class="status-item status-path"
-          :title="workspacePath || t('workbench.statusNoWorkspace')"
+          :title="storageDisplayPath || '~/Documents/MengDeck'"
         >
           <Folder :size="12" class="status-icon" />
           <span class="sm-mono truncate">
-            {{ workspacePath || t('workbench.statusNoWorkspace') }}
+            {{ storageDisplayPath || '~/Documents/MengDeck' }}
           </span>
         </span>
 

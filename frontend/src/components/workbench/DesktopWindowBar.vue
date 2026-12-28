@@ -4,6 +4,8 @@ import { useI18n } from 'vue-i18n'
 import { Check, Copy, Minus, Square, X } from 'lucide-vue-next'
 import { isTauriRuntime } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import {
@@ -26,6 +28,8 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const domainContext = useDomainContextStore()
+const storage = useStorageStore()
 const capture = useCaptureStore()
 
 const rootRef = ref<HTMLElement | null>(null)
@@ -35,19 +39,19 @@ const isMaximized = ref(false)
 let unlistenResize: (() => void) | null = null
 
 const windowTitle = computed(() => {
-  const wsName = workspace.snapshot?.record.name || workspace.snapshot?.record.project_code
-  return wsName ? `MengDeck — ${wsName}` : 'MengDeck'
+  const badge = domainContext.formatBadgeLabel(workbench.locale === 'en-US' ? 'en-US' : 'zh-CN')
+  return `MengDeck — ${badge}`
 })
 
 const menuGroups = computed<DesktopMenuGroup[]>(() =>
   buildDesktopMenuBar({
     t: (key: string) => t(key),
-    hasWorkspace: Boolean(workspace.activeWorkspaceId),
+    hasWorkspace: Boolean(workspace.activeWorkspaceId || storage.gatewayStatus),
     hasSidebar: props.hasSidebar,
     sidebarVisible: props.sidebarVisible,
     trafficDrawerOpen: workbench.trafficDrawerOpen,
     theme: workbench.theme,
-    mockRunning: Boolean(workspace.activeMockStatus?.running),
+    mockRunning: Boolean(workspace.activeMockStatus?.running || storage.isGatewayRunning),
     captureRunning: capture.status.running,
     systemProxyEnabled: capture.status.system_proxy_enabled,
     recordingPaused: capture.status.recording_paused,

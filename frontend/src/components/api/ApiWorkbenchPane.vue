@@ -32,7 +32,9 @@ import {
   useDebugStore,
   type TabDebugState,
 } from '../../stores/debug.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import {
   useUndoHistoryStore,
@@ -91,6 +93,8 @@ const bank = useBankStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const domainContext = useDomainContextStore()
+const storage = useStorageStore()
 const undoHistory = useUndoHistoryStore()
 const pendingDiscreteLabelKey = ref<string | null>(null)
 
@@ -674,23 +678,40 @@ async function handleSend(): Promise<void> {
   const tab = activeTab.value
   const state = debugState.value
   if (!tab || !state) return
+  const isPersonal = domainContext.isPersonal || !workspace.activeWorkspaceId
+  const targetDomain: 'personal' | 'project' = isPersonal ? 'personal' : 'project'
+  const targetWorkspaceId = isPersonal ? null : workspace.activeWorkspaceId
+  const targetEnvSlug = isPersonal ? storage.activePersonalEnvSlug : workspace.activeEnvSlug
   if (state.protocol === 'websocket') {
     if (state.wsStatus === 'connected') {
-      await debug.sendWebSocketFrame(tab.id, workspace.activeWorkspaceId, workspace.activeEnvSlug)
+      await debug.sendWebSocketFrame(tab.id, targetWorkspaceId, targetEnvSlug)
     } else if (state.wsStatus !== 'connecting') {
       await handleConnectWs()
     }
     return
   }
   if (state.running) return
-  await debug.executeActiveProtocol(
+  const persistedMutations = await debug.executeActiveProtocol(
     tab.id,
-    workspace.activeWorkspaceId,
-    workspace.activeEnvSlug,
+    targetWorkspaceId,
+    targetEnvSlug,
     activeAssertions.value,
+    {
+      domain: targetDomain,
+      preSteps: activePreSteps.value,
+      postSteps: activePostSteps.value,
+    },
   )
+  if (persistedMutations.length > 0) {
+    if (isPersonal) {
+      await bank.refreshPersonalSets()
+    } else if (workspace.activeWorkspaceId && !workspace.isDirty) {
+      void workspace.selectWorkspace(workspace.activeWorkspaceId)
+    }
+    showToast('success', t('api.persistedMutationsToast', { n: persistedMutations.length }))
+  }
   const applied = state.httpResult?.extracted_vars?.filter((v) => v.applied) ?? []
-  if (applied.length > 0 && workspace.activeWorkspaceId) {
+  if (applied.length > 0 && !isPersonal && workspace.activeWorkspaceId) {
     if (applied.some((v) => v.save_as_secret) && workspace.activeEnvSlug) {
       void workspace.refreshSecretKeys(`env/${workspace.activeEnvSlug}`)
     }
