@@ -6180,6 +6180,105 @@ impl DesktopHostRuntime {
         })?
     }
 
+    /// Saves Personal Domain request directories manifest (`requests/collection.json`).
+    pub async fn personal_request_save_directories(
+        &self,
+        directories: Vec<String>,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || {
+            personal_domain::save_personal_request_directories(&storage_root, directories)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存个人请求目录任务异常中断：{err}"),
+                format!("Personal request directories save task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Batch-saves Personal Domain requests (updating `sort_order` / `directory_path`) and
+    /// `directories` without deleting unlisted or corrupted `.req.json` files.
+    pub async fn personal_request_save_batch(
+        &self,
+        requests: Vec<SavedRequestSpec>,
+        directories: Vec<String>,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || {
+            personal_domain::save_personal_request_batch(&storage_root, requests, directories)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("批量保存个人请求任务异常中断：{err}"),
+                format!("Personal request batch save task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Creates a Personal Domain request directory under `requests/`.
+    pub async fn personal_request_directory_create(
+        &self,
+        path: &str,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let owned = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            personal_domain::create_personal_request_directory(&storage_root, &owned)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("创建个人请求目录任务异常中断：{err}"),
+                format!("Personal request directory create task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Renames a Personal Domain request directory and rewrites `directory_path` on its requests.
+    pub async fn personal_request_directory_rename(
+        &self,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let old_owned = old_path.to_string();
+        let new_owned = new_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            personal_domain::rename_personal_request_directory(&storage_root, &old_owned, &new_owned)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("重命名个人请求目录任务异常中断：{err}"),
+                format!("Personal request directory rename task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Deletes a Personal Domain request directory (optionally deleting its managed `.req.json`
+    /// files or moving them to the parent/root directory).
+    pub async fn personal_request_directory_delete(
+        &self,
+        path: &str,
+        delete_requests: bool,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        let owned = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            personal_domain::delete_personal_request_directory(&storage_root, &owned, delete_requests)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("删除个人请求目录任务异常中断：{err}"),
+                format!("Personal request directory delete task panicked: {err}"),
+            )
+        })?
+    }
+
     /// Computes the canonical SHA-256 hash of Personal Domain files on disk.
     pub async fn personal_space_canonical_hash(&self) -> Result<String, DesktopHostError> {
         let storage_root = self.ensure_storage_root().await?;

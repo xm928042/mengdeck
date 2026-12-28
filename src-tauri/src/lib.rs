@@ -766,6 +766,11 @@ pub fn run() {
             commands::personal_request_list,
             commands::personal_request_save,
             commands::personal_request_delete,
+            commands::personal_request_save_directories,
+            commands::personal_request_save_batch,
+            commands::personal_request_directory_create,
+            commands::personal_request_directory_rename,
+            commands::personal_request_directory_delete,
             // Team Server Auth, Multi-Server Profiles, Cloud Projects & Personal Sync
             commands::server_profile_list,
             commands::server_profile_activate,

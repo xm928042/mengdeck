@@ -2154,6 +2154,66 @@ pub async fn personal_request_delete(
     runtime.personal_request_delete(trimmed).await
 }
 
+/// Validates and persists Personal Domain request directories (`requests/collection.json`).
+#[tauri::command]
+pub async fn personal_request_save_directories(
+    runtime: State<'_, DesktopHostRuntime>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime.personal_request_save_directories(directories).await
+}
+
+/// Batch-saves Personal Domain requests (updating `sort_order` / `directory_path`) and
+/// `directories` without deleting unlisted or corrupted `.req.json` files.
+#[tauri::command]
+pub async fn personal_request_save_batch(
+    runtime: State<'_, DesktopHostRuntime>,
+    requests: Vec<SavedRequestSpec>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime
+        .personal_request_save_batch(requests, directories)
+        .await
+}
+
+/// Creates a Personal Domain request directory under `<storage_root>/requests/`.
+#[tauri::command]
+pub async fn personal_request_directory_create(
+    runtime: State<'_, DesktopHostRuntime>,
+    path: String,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&path, "请求目录路径", "path")?;
+    runtime.personal_request_directory_create(trimmed).await
+}
+
+/// Renames a Personal Domain request directory and rewrites `directory_path` on its requests.
+#[tauri::command]
+pub async fn personal_request_directory_rename(
+    runtime: State<'_, DesktopHostRuntime>,
+    old_path: String,
+    new_path: String,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let old_trimmed = require_non_empty_arg(&old_path, "原目录路径", "old_path")?;
+    let new_trimmed = require_non_empty_arg(&new_path, "新目录路径", "new_path")?;
+    runtime
+        .personal_request_directory_rename(old_trimmed, new_trimmed)
+        .await
+}
+
+/// Deletes a Personal Domain request directory (moves requests to parent when `delete_requests` is
+/// omitted/`false`; deletes only managed `.req.json` files strictly inside `requests/` when `true`).
+#[tauri::command]
+pub async fn personal_request_directory_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    path: String,
+    delete_requests: Option<bool>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&path, "请求目录路径", "path")?;
+    runtime
+        .personal_request_directory_delete(trimmed, delete_requests.unwrap_or(false))
+        .await
+}
+
 /// Lists all saved Team Server profiles (zero plaintext tokens).
 #[tauri::command]
 pub async fn server_profile_list(

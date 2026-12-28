@@ -1893,6 +1893,71 @@ pub fn save_workspace_requests(
     Ok(())
 }
 
+/// Validates, deduplicates, and atomically writes `requests/collection.json`.
+pub(crate) fn save_request_directories_manifest(
+    root: &Path,
+    directories: &[String],
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<Vec<String>, DesktopHostError> {
+    let mut normalized_dirs = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    for dir in directories {
+        let segs = sanitize_logical_directory_segments(dir)?;
+        if segs.is_empty() {
+            continue;
+        }
+        let joined = segs.join("/");
+        if seen_dirs.insert(joined.clone()) {
+            normalized_dirs.push(joined);
+        }
+    }
+    ensure_dir_all_tracked(root, tracker)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let requests_dir = resolve_safe_workspace_path(&canonical_root, "requests")?;
+    ensure_dir_all_tracked(&requests_dir, tracker)?;
+    let manifest_path = resolve_safe_workspace_path(&canonical_root, "requests/collection.json")?;
+    let collection_manifest = RequestCollectionManifest {
+        directories: normalized_dirs.clone(),
+    };
+    atomic_write_bytes(
+        &manifest_path,
+        to_pretty_json_deterministic(&collection_manifest)?.as_bytes(),
+        tracker,
+    )?;
+    Ok(normalized_dirs)
+}
+
+/// Validates a batch of saved requests (unique non-empty IDs, safe directory paths, zero plaintext
+/// secrets) before any disk mutation occurs.
+pub(crate) fn validate_saved_request_batch(
+    requests: &[SavedRequestSpec],
+) -> Result<(), DesktopHostError> {
+    let mut seen_ids = HashSet::new();
+    for (idx, req) in requests.iter().enumerate() {
+        let trimmed_id = req.id.trim();
+        if trimmed_id.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                format!("第 {} 条 API 请求缺少有效的 id", idx + 1),
+                format!("Saved request at index {idx} is missing a non-empty id"),
+            ));
+        }
+        if !seen_ids.insert(trimmed_id.to_string()) {
+            return Err(DesktopHostError::invalid_input(
+                format!("检测到重复的请求 id `{trimmed_id}`"),
+                format!("Duplicate saved request id `{trimmed_id}`"),
+            ));
+        }
+        let _ = sanitize_logical_directory_segments(&req.directory_path)?;
+        let display_rel = if req.name.trim().is_empty() {
+            format!("requests/{trimmed_id}.req.json")
+        } else {
+            format!("requests/{} ({trimmed_id})", req.name.trim())
+        };
+        validate_saved_request_secrets(req, &display_rel)?;
+    }
+    Ok(())
+}
+
 /// Atomically upserts a single saved request file under `<root>/requests/` without scanning or
 /// deleting any unrelated, manually placed, or corrupted `.req.json` files.
 pub(crate) fn save_single_request_file(
@@ -3656,7 +3721,7 @@ fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), De
     Ok(())
 }
 
-fn sanitize_logical_directory_segments(directory_path: &str) -> Result<Vec<String>, DesktopHostError> {
+pub(crate) fn sanitize_logical_directory_segments(directory_path: &str) -> Result<Vec<String>, DesktopHostError> {
     if directory_path.contains('\0') || directory_path.contains('\\') {
         return Err(invalid_workspace_path_error(
             format!("非法的接口目录路径 `{directory_path}`：禁止反斜杠或 NUL 字符"),

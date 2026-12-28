@@ -559,6 +559,239 @@ pub fn delete_personal_request(storage_root: &Path, id: &str) -> Result<bool, De
     workspace_store::delete_single_request_by_id(storage_root, id, None)
 }
 
+fn normalize_non_empty_request_dir(raw: &str) -> Result<String, DesktopHostError> {
+    let segs = workspace_store::sanitize_logical_directory_segments(raw)?;
+    if segs.is_empty() {
+        return Err(DesktopHostError::invalid_input(
+            "请求目录路径不能为空",
+            "Request directory path must not be empty",
+        ));
+    }
+    Ok(segs.join("/"))
+}
+
+fn dir_matches_or_is_descendant(candidate: &str, prefix: &str) -> bool {
+    candidate == prefix
+        || candidate
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn rewrite_dir_prefix(current: &str, old_prefix: &str, new_prefix: &str) -> String {
+    if current == old_prefix {
+        new_prefix.to_string()
+    } else if let Some(rest) = current.strip_prefix(old_prefix) {
+        if rest.starts_with('/') {
+            format!("{new_prefix}{rest}")
+        } else {
+            current.to_string()
+        }
+    } else {
+        current.to_string()
+    }
+}
+
+fn remove_empty_request_dir_if_safe(canonical_root: &Path, logical_dir: &str) {
+    let Ok(requests_dir) = workspace_store::resolve_safe_workspace_path(canonical_root, "requests")
+    else {
+        return;
+    };
+    let Ok(canon_requests) = fs::canonicalize(&requests_dir) else {
+        return;
+    };
+    let rel = format!("requests/{logical_dir}");
+    let Ok(target) = workspace_store::resolve_safe_workspace_path(canonical_root, &rel) else {
+        return;
+    };
+    if !target.is_dir() {
+        return;
+    }
+    let Ok(canon_target) = fs::canonicalize(&target) else {
+        return;
+    };
+    if !canon_target.starts_with(&canon_requests) || canon_target == canon_requests {
+        return;
+    }
+    // Non-recursive removal guarantees non-empty folders (e.g. holding broken.req.json) stay intact.
+    let _ = fs::remove_dir(&canon_target);
+}
+
+/// Validates and saves `directories` to `<storage_root>/requests/collection.json` without touching
+/// any `.req.json` files.
+pub fn save_personal_request_directories(
+    storage_root: &Path,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    workspace_store::save_request_directories_manifest(storage_root, &directories, None)?;
+    list_personal_requests(storage_root)
+}
+
+/// Batch-saves Personal Domain requests (updating `sort_order` / `directory_path` and moving each
+/// request's own superseded file) and persists `directories` to `requests/collection.json`.
+///
+/// Strictly preserves all unlisted and corrupted `.req.json` files (`allow_delete_unlisted = false`).
+pub fn save_personal_request_batch(
+    storage_root: &Path,
+    requests: Vec<SavedRequestSpec>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    // Fail closed before touching disk if any request or directory is invalid / contains secrets.
+    workspace_store::validate_saved_request_batch(&requests)?;
+    workspace_store::save_request_directories_manifest(storage_root, &directories, None)?;
+    for req in &requests {
+        workspace_store::save_single_request_file(storage_root, req, None)?;
+    }
+    list_personal_requests(storage_root)
+}
+
+/// Creates a Personal Domain request directory in `requests/collection.json` and on disk.
+pub fn create_personal_request_directory(
+    storage_root: &Path,
+    path: &str,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let normalized = normalize_non_empty_request_dir(path)?;
+    let mut dirs = list_personal_requests(storage_root)?.directories;
+    if !dirs.iter().any(|d| d == &normalized) {
+        dirs.push(normalized.clone());
+    }
+    workspace_store::save_request_directories_manifest(storage_root, &dirs, None)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    let abs_dir = workspace_store::resolve_safe_workspace_path(
+        &canonical_root,
+        &format!("requests/{normalized}"),
+    )?;
+    workspace_store::ensure_dir_all_tracked(&abs_dir, None)?;
+    list_personal_requests(storage_root)
+}
+
+/// Renames a Personal Domain request directory (and its descendant entries), updating
+/// `directory_path` on all valid requests inside it while leaving corrupted `.req.json` untouched.
+pub fn rename_personal_request_directory(
+    storage_root: &Path,
+    old_path: &str,
+    new_path: &str,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let old_norm = normalize_non_empty_request_dir(old_path)?;
+    let new_norm = normalize_non_empty_request_dir(new_path)?;
+    if dir_matches_or_is_descendant(&new_norm, &old_norm) && new_norm != old_norm {
+        return Err(DesktopHostError::invalid_input(
+            format!("不能将目录 `{old_norm}` 重命名到其子目录 `{new_norm}` 内"),
+            format!("Cannot rename directory `{old_norm}` into its descendant `{new_norm}`"),
+        ));
+    }
+    if old_norm == new_norm {
+        return list_personal_requests(storage_root);
+    }
+
+    let snapshot = list_personal_requests(storage_root)?;
+    let mut next_dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut old_dirs_to_cleanup = Vec::new();
+    for dir in &snapshot.directories {
+        let segs = match workspace_store::sanitize_logical_directory_segments(dir) {
+            Ok(s) if !s.is_empty() => s.join("/"),
+            _ => continue,
+        };
+        if dir_matches_or_is_descendant(&segs, &old_norm) {
+            old_dirs_to_cleanup.push(segs.clone());
+            let rewritten = rewrite_dir_prefix(&segs, &old_norm, &new_norm);
+            if seen.insert(rewritten.clone()) {
+                next_dirs.push(rewritten);
+            }
+        } else if seen.insert(segs.clone()) {
+            next_dirs.push(segs);
+        }
+    }
+    if seen.insert(new_norm.clone()) {
+        next_dirs.push(new_norm.clone());
+    }
+    if !old_dirs_to_cleanup.iter().any(|d| d == &old_norm) {
+        old_dirs_to_cleanup.push(old_norm.clone());
+    }
+
+    for mut req in snapshot.requests {
+        let req_dir = workspace_store::sanitize_logical_directory_segments(&req.directory_path)
+            .map(|s| s.join("/"))
+            .unwrap_or_default();
+        if dir_matches_or_is_descendant(&req_dir, &old_norm) {
+            req.directory_path = rewrite_dir_prefix(&req_dir, &old_norm, &new_norm);
+            workspace_store::save_single_request_file(storage_root, &req, None)?;
+        }
+    }
+
+    workspace_store::save_request_directories_manifest(storage_root, &next_dirs, None)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    let abs_new = workspace_store::resolve_safe_workspace_path(
+        &canonical_root,
+        &format!("requests/{new_norm}"),
+    )?;
+    workspace_store::ensure_dir_all_tracked(&abs_new, None)?;
+
+    old_dirs_to_cleanup.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for old_d in &old_dirs_to_cleanup {
+        remove_empty_request_dir_if_safe(&canonical_root, old_d);
+    }
+    list_personal_requests(storage_root)
+}
+
+/// Deletes a Personal Domain request directory (and descendant entries) from
+/// `requests/collection.json`.
+///
+/// When `delete_requests == false`, valid requests inside the deleted subtree are moved safely to
+/// the parent directory (or root `""`). When `delete_requests == true`, only managed `.req.json`
+/// files strictly inside `<storage_root>/requests/` are deleted (corrupted files are preserved).
+pub fn delete_personal_request_directory(
+    storage_root: &Path,
+    path: &str,
+    delete_requests: bool,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let norm = normalize_non_empty_request_dir(path)?;
+    let parent_dir = norm
+        .rsplit_once('/')
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_default();
+
+    let snapshot = list_personal_requests(storage_root)?;
+    let mut removed_dirs = vec![norm.clone()];
+    let mut next_dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in &snapshot.directories {
+        let segs = match workspace_store::sanitize_logical_directory_segments(dir) {
+            Ok(s) if !s.is_empty() => s.join("/"),
+            _ => continue,
+        };
+        if dir_matches_or_is_descendant(&segs, &norm) {
+            if !removed_dirs.iter().any(|d| d == &segs) {
+                removed_dirs.push(segs);
+            }
+        } else if seen.insert(segs.clone()) {
+            next_dirs.push(segs);
+        }
+    }
+
+    for mut req in snapshot.requests {
+        let req_dir = workspace_store::sanitize_logical_directory_segments(&req.directory_path)
+            .map(|s| s.join("/"))
+            .unwrap_or_default();
+        if dir_matches_or_is_descendant(&req_dir, &norm) {
+            if delete_requests {
+                let _ = workspace_store::delete_single_request_by_id(storage_root, &req.id, None)?;
+            } else {
+                req.directory_path = parent_dir.clone();
+                workspace_store::save_single_request_file(storage_root, &req, None)?;
+            }
+        }
+    }
+
+    workspace_store::save_request_directories_manifest(storage_root, &next_dirs, None)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    removed_dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for old_d in &removed_dirs {
+        remove_empty_request_dir_if_safe(&canonical_root, old_d);
+    }
+    list_personal_requests(storage_root)
+}
+
 /// Executes a Personal Domain Data Bank operation (`db_query`, `redis_cmd`, or `http_call`) under
 /// [`DesktopLocalPolicy`], persisting non-secret captured mutations strictly to SQLite runtime
 /// state without modifying `.set.json` files or dirtying cloud sync hashes.
@@ -939,5 +1172,125 @@ mod tests {
         assert!(!good_path.exists());
         assert_eq!(fs::read(&broken_path).expect("read broken after del"), broken_bytes);
         assert_eq!(fs::read(&manual_path).expect("read manual after del"), manual_bytes);
+    }
+
+    #[test]
+    fn personal_request_directories_crud_rename_delete_batch_reorder_and_preserve_broken() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        // 1. Create directories (including nested).
+        let snap = create_personal_request_directory(root, "orders").expect("create orders");
+        assert_eq!(snap.directories, vec!["orders"]);
+        let snap =
+            create_personal_request_directory(root, "orders/admin").expect("create orders/admin");
+        assert_eq!(snap.directories, vec!["orders", "orders/admin"]);
+        assert!(root.join("requests/orders/admin").is_dir());
+
+        // 2. Save requests into nested directory + seed root & nested broken `.req.json`.
+        let mut r1 = sample_req("req-1", "First", "https://example.com/1", "orders/admin");
+        r1.sort_order = 1;
+        let mut r2 = sample_req("req-2", "Second", "https://example.com/2", "orders/admin");
+        r2.sort_order = 2;
+        save_personal_request(root, r1.clone()).expect("save r1");
+        save_personal_request(root, r2.clone()).expect("save r2");
+
+        let broken_root = root.join("requests/broken.req.json");
+        let broken_nested = root.join("requests/orders/admin/broken-nested.req.json");
+        let broken_bytes = b"{ not valid json".to_vec();
+        fs::write(&broken_root, &broken_bytes).expect("write broken root");
+        fs::write(&broken_nested, &broken_bytes).expect("write broken nested");
+
+        // 3. Batch save reorders sort_order & moves r2 to parent `orders`; broken files survive!
+        r2.directory_path = "orders".to_string();
+        r2.sort_order = 0;
+        r1.sort_order = 1;
+        let after_batch = save_personal_request_batch(
+            root,
+            vec![r1.clone(), r2.clone()],
+            vec!["orders".to_string(), "orders/admin".to_string()],
+        )
+        .expect("batch save");
+        assert_eq!(fs::read(&broken_root).unwrap(), broken_bytes);
+        assert_eq!(fs::read(&broken_nested).unwrap(), broken_bytes);
+        assert!(after_batch
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "requests/broken.req.json"));
+        assert!(after_batch
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "requests/orders/admin/broken-nested.req.json"));
+        let b_r1 = after_batch.requests.iter().find(|r| r.id == "req-1").unwrap();
+        let b_r2 = after_batch.requests.iter().find(|r| r.id == "req-2").unwrap();
+        assert_eq!(b_r1.directory_path, "orders/admin");
+        assert_eq!(b_r1.sort_order, 1);
+        assert_eq!(b_r2.directory_path, "orders");
+        assert_eq!(b_r2.sort_order, 0);
+
+        // 4. Rename `orders` -> `billing`: updates directories & request directory_path!
+        let renamed = rename_personal_request_directory(root, "orders", "billing")
+            .expect("rename orders -> billing");
+        assert_eq!(renamed.directories, vec!["billing", "billing/admin"]);
+        assert_eq!(
+            renamed
+                .requests
+                .iter()
+                .find(|r| r.id == "req-1")
+                .unwrap()
+                .directory_path,
+            "billing/admin"
+        );
+        assert_eq!(
+            renamed
+                .requests
+                .iter()
+                .find(|r| r.id == "req-2")
+                .unwrap()
+                .directory_path,
+            "billing"
+        );
+        assert_eq!(fs::read(&broken_nested).unwrap(), broken_bytes);
+
+        // 5. Delete `billing/admin` with delete_requests=false -> moves req-1 to parent `billing`.
+        let moved = delete_personal_request_directory(root, "billing/admin", false)
+            .expect("delete billing/admin without deleting requests");
+        assert_eq!(moved.directories, vec!["billing"]);
+        assert_eq!(
+            moved
+                .requests
+                .iter()
+                .find(|r| r.id == "req-1")
+                .unwrap()
+                .directory_path,
+            "billing"
+        );
+
+        // 6. Delete `billing` with delete_requests=true -> deletes req-1 & req-2, keeps broken!
+        let purged = delete_personal_request_directory(root, "billing", true)
+            .expect("delete billing with requests");
+        assert!(purged.directories.is_empty());
+        assert!(purged.requests.is_empty());
+        assert_eq!(fs::read(&broken_root).unwrap(), broken_bytes);
+        assert_eq!(fs::read(&broken_nested).unwrap(), broken_bytes);
+
+        // 7. Validation guards: traversal, rename into descendant, duplicate ID, plaintext secret.
+        assert!(create_personal_request_directory(root, "../escape").is_err());
+        assert!(rename_personal_request_directory(root, "a", "a/b").is_err());
+        let dup_err = save_personal_request_batch(root, vec![r1.clone(), r1.clone()], vec![])
+            .expect_err("duplicate IDs must fail");
+        assert_eq!(dup_err.code, "desktop.invalid_input");
+
+        let mut bad_sec = sample_req("bad-sec", "Bad", "https://example.com", "secret-dir");
+        bad_sec.headers.push(crate::workspace_store::RequestKvItem {
+            key: "Authorization".to_string(),
+            value: "Bearer real-plaintext-secret-token".to_string(),
+            enabled: true,
+            description: String::new(),
+        });
+        let sec_err = save_personal_request_batch(root, vec![bad_sec], vec!["secret-dir".to_string()])
+            .expect_err("plaintext secret must fail closed");
+        assert_eq!(sec_err.code, "protocol.secret_plaintext_forbidden");
+        assert!(!root.join("requests/secret-dir").exists());
     }
 }
