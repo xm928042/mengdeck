@@ -1245,7 +1245,7 @@ impl CaptureStore {
             "log": {
                 "version": "1.2",
                 "creator": {
-                    "name": "SimMock Desktop",
+                    "name": "MengDeck",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
                 "entries": har_entries,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 启动 SimMock 桌面端（Tauri + Vue，Vite HMR @ http://127.0.0.1:5273）。
+# 启动 MengDeck 桌面端（Tauri + Vue，Vite HMR @ http://127.0.0.1:5273）。
 # 端口默认 5273（可用 DESKTOP_PORT 覆盖），与 simmock-server 的 5173 错开，
 # 两个开发环境可同时启动、互不冲突。
 # 脚本自行托管 Vite（工作目录固定为 frontend/），并通过 --config 屏蔽 tauri.conf.json 中

@@ -81,7 +81,7 @@ export function resolveEntryAppLabel(
   const name = entry.client_app_name?.trim()
   if (name) return name
   const kind = resolveEntryAppKind(entry)
-  if (kind === 'replay') return 'SimMock'
+  if (kind === 'replay') return 'MengDeck'
   const rawId = entry.client_app_id?.trim()
   if (rawId && rawId.toLowerCase().startsWith('remote:')) {
     return rawId.slice('remote:'.length)

@@ -1,7 +1,7 @@
 # Page Override: Traffic Capture（接口抓包）
 
-> **Source of Truth**: `design-system/simmock-desktop/pages/traffic-capture.md`  
-> **Inherits**: [MASTER.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/simmock-desktop/MASTER.md)（Minimalism & Swiss Style「精密工作台」）  
+> **Source of Truth**: `design-system/mengdeck/pages/traffic-capture.md`  
+> **Inherits**: [MASTER.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/MASTER.md)（Minimalism & Swiss Style「精密工作台」）  
 > **Linked PRD**: [2026-12-25-http-https-traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/docs/prd/2026-12-25-http-https-traffic-capture.md)  
 > **Rule**: 本文件仅声明「接口抓包」及其联动外壳（设置弹窗 / macOS 原生菜单 / 系统托盘 / 状态栏 / 右键菜单）的页面级布局与组件规范；全部色值、圆角、字号、字体、动效与 z-index 一律复用 [tokens.css](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/styles/tokens.css) 与 [dark.css](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/styles/dark.css) 中的 `--sm-*` 变量，**严禁硬编码裸 hex/rgb 色值，严禁使用任何 emoji 图标**。
 
@@ -41,7 +41,7 @@
 ### 2.4 macOS 原生顶部菜单栏（[menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/menu.rs)）
 
 ```text
-SimMock | 文件 | 编辑 | 视图 | Mock | 抓包 (Capture) | 窗口
+MengDeck | 文件 | 编辑 | 视图 | Mock | 抓包 (Capture) | 窗口
                                       ├── 打开接口抓包            Cmd+Shift+C
                                       ├── ─────────────────────
                                       ├── [v] 启动 / 停止抓包代理  Cmd+Shift+P
@@ -59,7 +59,7 @@ SimMock | 文件 | 编辑 | 视图 | Mock | 抓包 (Capture) | 窗口
 ### 2.5 三端系统托盘右键菜单（[tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/tray.rs)）
 
 ```text
-显示 SimMock
+显示 MengDeck
 ──────────────────────────────
 抓包代理：运行中 (:8888) · 2 个挂起   (只读状态行)
 [v] 启动 / 停止抓包代理
@@ -125,7 +125,7 @@ SimMock | 文件 | 编辑 | 视图 | Mock | 抓包 (Capture) | 窗口
 | [侧栏 200px]     │ [第3层主区 · 序列流量表 (52%)]                            ║ [右侧 全能检视器] [复制] | [分栏] ║
 | [域名(4)|应用(3)]│ #   S    Method  Code  App        Host         Path  Time ║ [编辑重放] [重放 ▾] [拦截 ▾] [⋯]  ║
 | [过滤应用/域名…] │ 142 BRK  POST    HOLD  Chrome     api.foo.com  /pay  --   ║----------------------------------|
-| [v 书签 (2)]     │ 141 RPL  POST    200   SimMock    api.foo.com  /pay  79ms ║ [Overview] [Request] [Response]  |
+| [v 书签 (2)]     │ 141 RPL  POST    200   MengDeck   api.foo.com  /pay  79ms ║ [Overview] [Request] [Response]  |
 |   ★ api.foo.com  │ 140 TLS  GET     304   Chrome     cdn.bar.com  /a.js 21ms ║----------------------------------|
 |   ★ Chrome       │ 139 ERR  GET     ERR   Unknown    pin.baz.com  /cfg  --   ║ 客户端应用: Google Chrome (48210)|
 | 全部流量     142 │ 138 HTTP GET     200   192.168..  local.test   /ping  3ms ║ TLS: 已解密 (MITM) | Remote: ... |

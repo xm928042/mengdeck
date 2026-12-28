@@ -1737,7 +1737,7 @@ test('capture app tree grouping, AND filter, bookmarks, hidden apps, and deleteB
       seq_no: 6,
       host: 'api.alpha.test',
       client_app_id: 'simmock:replay',
-      client_app_name: 'SimMock',
+      client_app_name: 'MengDeck',
       client_app_kind: 'replay',
       is_replay: true,
       status_code: 200,
@@ -1764,7 +1764,7 @@ test('capture app tree grouping, AND filter, bookmarks, hidden apps, and deleteB
   assert.equal(resolveAppIconCategory('com.microsoft.VSCode', 'VS Code', 'local_app'), 'editor')
   assert.equal(resolveAppIconCategory('exe:curl', 'curl', 'local_app'), 'terminal')
   assert.equal(resolveAppIconCategory('app:postman', 'Postman', 'local_app'), 'api_tool')
-  assert.equal(resolveAppIconCategory('simmock:replay', 'SimMock', 'replay'), 'replay')
+  assert.equal(resolveAppIconCategory('simmock:replay', 'MengDeck', 'replay'), 'replay')
 
   // Combined appFocus + hostFocus AND filtering.
   const andFiltered = filterCaptureEntries(entries, {

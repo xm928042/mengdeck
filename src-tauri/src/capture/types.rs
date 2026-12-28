@@ -420,11 +420,11 @@ impl CaptureSettings {
                     return Err(DesktopHostError::new(
                         "capture.upstream_self_port",
                         format!(
-                            "手动上游代理不能指向 SimMock 抓包自身监听端口（:{}），否则会造成代理自循环",
+                            "手动上游代理不能指向 MengDeck 抓包自身监听端口（:{}），否则会造成代理自循环",
                             self.port
                         ),
                         format!(
-                            "Manual upstream proxy cannot point to SimMock's own capture port (:{}), which would cause a proxy loop",
+                            "Manual upstream proxy cannot point to MengDeck's own capture port (:{}), which would cause a proxy loop",
                             self.port
                         ),
                     ));

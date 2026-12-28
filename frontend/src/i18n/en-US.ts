@@ -1,6 +1,6 @@
 export default {
   app: {
-    title: 'SimMock',
+    title: 'MengDeck',
   },
   nav: {
     settings: 'Settings',
@@ -413,7 +413,7 @@ export default {
     workspaceRevealInFileManager: 'Open in File Manager',
     workspacePathLabel: 'Location',
     browserPreviewRevealDirHint: 'Cannot open system file manager in browser preview mode. Please use the desktop app.',
-    workspaceEmptyTitle: 'Welcome to SimMock Desktop Workbench',
+    workspaceEmptyTitle: 'Welcome to MengDeck',
     workspaceEmptyDesc: 'Open an existing Git-friendly workspace folder or create a new multi-protocol project for HTTP, GraphQL, SSE, WebSocket, and gRPC.',
     workspaceEmptyHint: 'You can also open a Quick Request tab immediately without creating a workspace.',
     quickRequest: 'Quick Request',
@@ -962,7 +962,7 @@ export default {
     mergeIntoWorkspace: 'Merge Into Workspace',
     diagnosticsTitle: 'Import Diagnostics ({n})',
     skippedScriptsTitle: 'Skipped Postman pm.* Scripts ({n})',
-    skippedScriptsDesc: 'SimMock enforces zero JS sandboxing. These scripts were skipped; use native visual steps or declarative assertions instead:',
+    skippedScriptsDesc: 'MengDeck enforces zero JS sandboxing. These scripts were skipped; use native visual steps or declarative assertions instead:',
     skippedScriptSuggestion: 'Native Alternative',
     exportGenerate: 'Generate Export',
     exportCopy: 'Copy to Clipboard',
@@ -2212,7 +2212,7 @@ export default {
     },
     app: {
       unknown: 'Unknown App',
-      replay: 'SimMock (Replay)',
+      replay: 'MengDeck (Replay)',
       remoteDevice: 'Remote Device',
       localApp: 'Local App',
       metaLabel: 'Client App',
@@ -2509,7 +2509,7 @@ export default {
     mobile: {
       modalTitle: 'Mobile LAN Capture & Cert QR',
       lanToggleLabel: 'LAN Listening (0.0.0.0)',
-      lanToggleHint: 'Allows phones on the same Wi-Fi to proxy through SimMock and scan the QR code to download the root CA.',
+      lanToggleHint: 'Allows phones on the same Wi-Fi to proxy through MengDeck and scan the QR code to download the root CA.',
       lanOnBtn: 'Enabled (Switch to Local)',
       lanOffBtn: 'Enable LAN Listening',
       loopbackWarning: 'Currently bound to 127.0.0.1 only, so mobile devices cannot connect. Enable LAN Listening above.',
@@ -2703,7 +2703,7 @@ export default {
     openFolder: 'Open Workspace Folder…',
     importExport: 'Import / Export…',
     settings: 'Settings…',
-    quit: 'Quit SimMock',
+    quit: 'Quit MengDeck',
     undo: 'Undo',
     redo: 'Redo',
     cut: 'Cut',
@@ -2731,12 +2731,12 @@ export default {
     closeWindow: 'Close Window',
     openLogsDir: 'Open Logs Directory',
     shortcuts: 'Keyboard Shortcuts',
-    about: 'About SimMock',
+    about: 'About MengDeck',
     windowControlsLabel: 'Window Controls',
     appMenuLabel: 'Application Menu Bar',
   },
   about: {
-    title: 'About SimMock',
+    title: 'About MengDeck',
     description: 'Local-first multi-protocol API debugger, programmable mock server, HTTP/HTTPS capture proxy, and load testing studio.',
     versionLabel: 'Version',
     platformLabel: 'Platform',

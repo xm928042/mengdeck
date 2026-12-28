@@ -5,7 +5,7 @@
 > **状态**：`已锁版`  
 > **涉及仓库**：`simmock-desktop`（单仓原生能力，零修改 `simmock-core` 与 `simmock-server`）  
 > **关联架构文档**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md) · [2026-12-25-product-positioning-and-module-boundaries.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/2026-12-25-product-positioning-and-module-boundaries.md)  
-> **关联 UI 设计规格**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/simmock-desktop/pages/traffic-capture.md)
+> **关联 UI 设计规格**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/pages/traffic-capture.md)
 
 ---
 
@@ -325,7 +325,7 @@ flowchart TD
 1. **Phase A — 代理与 CA 内核**：`mitm_ca.rs` + `proxy_server.rs`（HTTP/1.1、CONNECT 直通/MITM、ALPN、上游代理链、防自循环、解压与 2MB 流式采样、Timing 埋点）+ 集成测试。
 2. **Phase B — 系统代理、崩溃自愈与 SQLite 存储**：`sys_proxy.rs`（三端适配 + 原代理探测 + 快照恢复）+ `capture_store.rs`（WAL 批写、FIFO、HAR 1.2）+ IPC 命令与 `50ms` 批推送。
 3. **Phase C — 断点截取与重放引擎**：`breakpoints.rs`（请求/响应断点、伪造响应、超时/并发/`4 MB` 护栏）+ `replay.rs`（原样/高级重放）。
-4. **Phase D — 全套 UI、设置页签、菜单托盘、右键与 i18n**：按 [traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/simmock-desktop/pages/traffic-capture.md) 实现工作台、虚拟列表、断点编辑器、`SettingsModal` 4 页签改造、`menu.rs` / `tray.rs` / `StatusBar` / 4 处右键菜单及全量双语 `i18n`。
+4. **Phase D — 全套 UI、设置页签、菜单托盘、右键与 i18n**：按 [traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/pages/traffic-capture.md) 实现工作台、虚拟列表、断点编辑器、`SettingsModal` 4 页签改造、`menu.rs` / `tray.rs` / `StatusBar` / 4 处右键菜单及全量双语 `i18n`。
 5. **Phase E — 流转闭环、体积性能核验与 T2 审修验收**：打通 API 调试器编辑重放与 Diff、存为请求/Mock、无工作区引导、二进制/包体核验、Playwright 审计及 3～5 轮内收敛的对抗审阅。
 
 ### 9.2 待锁版确认项（Open Questions）

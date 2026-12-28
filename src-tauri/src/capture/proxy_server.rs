@@ -375,11 +375,11 @@ fn error_hint_for_code(code: &str, upstream_proxy: Option<&str>) -> Option<Strin
         "capture.upstream_proxy_failed" => {
             let proxy_label = upstream_proxy.unwrap_or("(configured upstream proxy)");
             Some(format!(
-                "上游代理 {proxy_label} 不可达。请在 SimMock 抓包工作台顶部点击「一键切为直连」，或在「设置 → 抓包 → 上游代理链模式」切换为「直连目标」/点击「探测当前系统代理」。（Upstream proxy unreachable: switch to Direct or re-detect OS proxy in SimMock Capture Settings.）"
+                "上游代理 {proxy_label} 不可达。请在 MengDeck 抓包工作台顶部点击「一键切为直连」，或在「设置 → 抓包 → 上游代理链模式」切换为「直连目标」/点击「探测当前系统代理」。（Upstream proxy unreachable: switch to Direct or re-detect OS proxy in MengDeck Capture Settings.）"
             ))
         }
         "capture.loop_detected" => Some(
-            "检测到代理自循环请求，请检查上游代理是否误指向 SimMock 抓包自身端口。（Proxy self-loop detected: ensure upstream proxy does not point to SimMock's own capture port.）".to_string(),
+            "检测到代理自循环请求，请检查上游代理是否误指向 MengDeck 抓包自身端口。（Proxy self-loop detected: ensure upstream proxy does not point to MengDeck's own capture port.）".to_string(),
         ),
         _ => None,
     }
@@ -394,23 +394,23 @@ fn build_diagnostic_html(
 ) -> String {
     let (title_zh, subtitle_en, cause_items, step_items) = match code {
         "capture.upstream_proxy_failed" => (
-            "SimMock 抓包代理无法连接上游代理",
+            "MengDeck 抓包代理无法连接上游代理",
             "Upstream Proxy Unreachable",
             vec![
-                "原系统代理软件（如 Clash / Surge / 公司代理）已关闭或更换了端口，SimMock 仍保留着旧的上游代理地址。",
-                "在「手动指定代理」中填写了未启动的端口，或误填成了 SimMock 本地 Mock 端口。",
+                "原系统代理软件（如 Clash / Surge / 公司代理）已关闭或更换了端口，MengDeck 仍保留着旧的上游代理地址。",
+                "在「手动指定代理」中填写了未启动的端口，或误填成了 MengDeck 本地 Mock 端口。",
             ],
             vec![
-                "切回 SimMock 抓包工作台，在顶部红色告警条中点击「一键切为直连」。",
+                "切回 MengDeck 抓包工作台，在顶部红色告警条中点击「一键切为直连」。",
                 "或打开「设置 → 抓包 → 代理监听与上游代理链」，将模式切换为「直连目标」，或点击「探测当前系统代理」清除残留地址。",
                 "若确实需要串联二级代理，请先启动对应代理软件并确认监听端口一致，再刷新当前页面。",
             ],
         ),
         "capture.loop_detected" => (
-            "SimMock 抓包代理检测到请求自循环",
+            "MengDeck 抓包代理检测到请求自循环",
             "Proxy Self-Loop Detected",
             vec![
-                "上游代理地址指向了 SimMock 抓包自身监听端口，导致请求反复回到自身。",
+                "上游代理地址指向了 MengDeck 抓包自身监听端口，导致请求反复回到自身。",
                 "客户端或转发规则携带了 X-SimMock-Capture-Hop 标记并再次进入抓包代理。",
             ],
             vec![
@@ -419,7 +419,7 @@ fn build_diagnostic_html(
             ],
         ),
         _ => (
-            "SimMock 抓包代理无法连接目标站点",
+            "MengDeck 抓包代理无法连接目标站点",
             "Target Host Connection Failed",
             vec![
                 "目标服务器当前不可达、端口未监听、DNS 解析失败或连接超时。",
@@ -427,7 +427,7 @@ fn build_diagnostic_html(
             ],
             vec![
                 "确认目标站点 URL 正确且目标服务正常运行。",
-                "若需要通过公司代理或科学上网工具访问外网，请在 SimMock「设置 → 抓包」中配置正确的上游代理后重试。",
+                "若需要通过公司代理或科学上网工具访问外网，请在 MengDeck「设置 → 抓包」中配置正确的上游代理后重试。",
             ],
         ),
     };
@@ -467,7 +467,7 @@ fn build_diagnostic_html(
         .collect::<String>();
 
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title_zh} — SimMock</title><style>\
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title_zh} — MengDeck</title><style>\
 :root{{color-scheme:light dark;--bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--text:#0f172a;--muted:#475569;--danger:#dc2626;--danger-bg:#fef2f2;--danger-bd:#fecaca;--accent:#2563eb;--code-bg:#f1f5f9}}\
 @media(prefers-color-scheme:dark){{:root{{--bg:#0b1120;--card:#111827;--border:#1f2937;--text:#f1f5f9;--muted:#94a3b8;--danger:#f87171;--danger-bg:#2a1215;--danger-bd:#7f1d1d;--accent:#60a5fa;--code-bg:#1e293b}}}}\
 *{{box-sizing:border-box}}body{{margin:0;padding:32px 16px;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif;background:var(--bg);color:var(--text);line-height:1.6}}\
@@ -479,7 +479,7 @@ h1{{margin:0;font-size:20px;font-weight:700}}.sub{{margin:4px 0 0;font-size:13px
 .mono{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}}.accent{{color:var(--danger);font-weight:600}}\
 h2{{margin:16px 0 8px;font-size:14px;font-weight:700}}ul,ol{{margin:0;padding-left:20px;font-size:13.5px}}li{{margin:6px 0}}\
 .foot{{padding:12px 24px;background:var(--code-bg);border-top:1px solid var(--border);font-size:12px;color:var(--muted)}}\
-</style></head><body><main class=\"card\"><header class=\"head\"><span class=\"badge\">{status_esc} · {code_esc}</span><h1>{title_zh}</h1><p class=\"sub\">{subtitle_en} ({code_esc})</p></header><section class=\"body\"><table>{target_row}{upstream_row}<tr><th>错误详情</th><td class=\"mono\">{msg_esc}</td></tr></table><h2>常见原因</h2><ul>{causes_html}</ul><h2>如何解决</h2><ol>{steps_html}</ol></section><footer class=\"foot\">此页面由 SimMock 本地抓包代理生成，并非目标网站本身返回的错误。</footer></main></body></html>"
+</style></head><body><main class=\"card\"><header class=\"head\"><span class=\"badge\">{status_esc} · {code_esc}</span><h1>{title_zh}</h1><p class=\"sub\">{subtitle_en} ({code_esc})</p></header><section class=\"body\"><table>{target_row}{upstream_row}<tr><th>错误详情</th><td class=\"mono\">{msg_esc}</td></tr></table><h2>常见原因</h2><ul>{causes_html}</ul><h2>如何解决</h2><ol>{steps_html}</ol></section><footer class=\"foot\">此页面由 MengDeck 本地抓包代理生成，并非目标网站本身返回的错误。</footer></main></body></html>"
     )
 }
 
@@ -623,7 +623,7 @@ fn try_serve_mobile_cert_endpoint(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SimMock Root CA Setup</title>
+<title>MengDeck Root CA Setup</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 520px; margin: 40px auto; padding: 0 20px; color: #1f2937; background: #f8fafc; }
   .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px; }
@@ -634,7 +634,7 @@ fn try_serve_mobile_cert_endpoint(
 </head>
 <body>
   <div class="card">
-    <h1>SimMock Root CA</h1>
+    <h1>MengDeck Root CA</h1>
     <p>Download and install the public root certificate below to decrypt HTTPS traffic on your mobile device (private key never leaves the desktop).</p>
     <a class="btn" href="/ca.crt">Download simmock-root-ca.crt</a>
     <ol>
@@ -4396,7 +4396,7 @@ mod tests {
         let mut hijack_resp = String::new();
         hijack_stream.read_to_string(&mut hijack_resp).await.unwrap();
         assert!(
-            !hijack_resp.contains("SimMock Root CA"),
+            !hijack_resp.contains("MengDeck Root CA"),
             "remote host sharing proxy port must not be hijacked by cert endpoint"
         );
         // Drain error entry recorded for step 1b's nonexistent.invalid lookup before testing step 2.
@@ -4602,7 +4602,7 @@ mod tests {
         );
         let html_bytes = html_resp.into_body().collect().await.unwrap().to_bytes();
         let html_str = String::from_utf8(html_bytes.to_vec()).unwrap();
-        assert!(html_str.contains("SimMock 抓包代理无法连接上游代理"));
+        assert!(html_str.contains("MengDeck 抓包代理无法连接上游代理"));
         assert!(html_str.contains("一键切为直连"));
         assert!(html_str.contains("http://127.0.0.1:9001"));
         assert!(!html_str.contains("<script>alert(1)</script>"));

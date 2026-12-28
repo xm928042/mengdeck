@@ -5,7 +5,7 @@
 > **状态**：`已锁版`  
 > **涉及仓库**：`simmock-desktop`  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)  
-> **关联设计规范**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/simmock-desktop/pages/traffic-capture.md)
+> **关联设计规范**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/pages/traffic-capture.md)
 
 ---
 

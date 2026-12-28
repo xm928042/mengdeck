@@ -1,9 +1,9 @@
-# Design System Master: SimMock Desktop
+# Design System Master: MengDeck
 
-> **Source of Truth**: `design-system/simmock-desktop/MASTER.md`  
+> **Source of Truth**: `design-system/mengdeck/MASTER.md`  
 > **Derived From**: `/ui-ux-pro-max`（Minimalism & Swiss Style + Developer Tool / IDE + Developer Mono + Vue 3 / UX / Icons 规则）× `SimMock Server` 现有视觉语言（`DESIGN.md`、`theme.css`、`dark.css`）  
-> **Applies To**: `SimMock-Desktop` 全部视图、弹窗、抽屉、Monaco 编辑器与 Element Plus 组件  
-> **Overrides Pattern**: 若单页面需要局部偏离，仅在 `design-system/simmock-desktop/pages/<page-slug>.md` 声明并注明理由；无页面覆盖文件时一律严格遵守本文件。
+> **Applies To**: `MengDeck` 全部视图、弹窗、抽屉、Monaco 编辑器与 Element Plus 组件  
+> **Overrides Pattern**: 若单页面需要局部偏离，仅在 `design-system/mengdeck/pages/<page-slug>.md` 声明并注明理由；无页面覆盖文件时一律严格遵守本文件。
 
 ---
 
@@ -20,7 +20,7 @@
 
 ### 1.2 与 `SimMock Server` 家族一致性红线
 
-1. **同源视觉基因**：沿用 `SimMock Server` 的冷石墨中性板 + 单一工程蓝强调色（浅色 `#2f6690` / 深色 `#8fb3d9`）+ 1px 发丝线平面优先，开发者在 `SimMock` 桌面端与 `SimMock Server` 团队版之间切换时零割裂感。
+1. **同源视觉基因**：沿用 `SimMock Server` 的冷石墨中性板 + 单一工程蓝强调色（浅色 `#2f6690` / 深色 `#8fb3d9`）+ 1px 发丝线平面优先，开发者在 `MengDeck` 与 `SimMock Server` 团队版之间切换时零割裂感。
 2. **一像素层级规则（One-Pixel Hierarchy Rule）**：页面/区块标题固定 `14px/600`，副标题 `13px/400`，正文 `13px/400`，辅助标签 `12px/500`，分组微标 `11px/600`，代码/等宽 `12.5px/400`。层级依靠字重、颜色与 1px 分隔建立，禁止放大标题至 20px+ 制造营销感。
 3. **单一强调色原则（The One Signal Rule）**：工程蓝仅用于「主操作 / 当前选中 / 聚焦环 / 可跳转链接」；运行状态、HTTP 方法、告警与错误一律使用独立语义色。
 4. **平面优先原则（Flat-By-Default）**：静止工作区面板（顶栏、窄图标栏、目录树、主编辑区、流量抽屉）不加阴影，仅用 `1px solid var(--sm-border)` 分隔；阴影仅用于脱离平面的浮层（弹窗、Popover、下拉菜单、命令面板、Toast）。

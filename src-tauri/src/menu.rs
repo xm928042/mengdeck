@@ -124,12 +124,12 @@ pub struct AppMenuLabels {
 pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
     match locale {
         UiLocale::ZhCn => AppMenuLabels {
-            about: "关于 SimMock",
+            about: "关于 MengDeck",
             settings: "设置…",
-            hide: "隐藏 SimMock",
+            hide: "隐藏 MengDeck",
             hide_others: "隐藏其他",
             show_all: "全部显示",
-            quit: "退出 SimMock",
+            quit: "退出 MengDeck",
             file_menu: "文件",
             new_request: "新建请求",
             open_folder: "打开工作区目录…",
@@ -165,12 +165,12 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             help_menu: "帮助",
         },
         UiLocale::EnUs => AppMenuLabels {
-            about: "About SimMock",
+            about: "About MengDeck",
             settings: "Settings…",
-            hide: "Hide SimMock",
+            hide: "Hide MengDeck",
             hide_others: "Hide Others",
             show_all: "Show All",
-            quit: "Quit SimMock",
+            quit: "Quit MengDeck",
             file_menu: "File",
             new_request: "New Request",
             open_folder: "Open Workspace Folder…",
@@ -225,7 +225,7 @@ pub fn apply_app_menu_with_capture(
 ) -> Result<(), String> {
     let labels = app_menu_labels(locale);
     let about_metadata = AboutMetadataBuilder::new()
-        .name(Some("SimMock"))
+        .name(Some("MengDeck"))
         .version(Some(env!("CARGO_PKG_VERSION")))
         .build();
     let about_item = PredefinedMenuItem::about(app, Some(labels.about), Some(about_metadata))
@@ -365,7 +365,7 @@ pub fn apply_app_menu_with_capture(
             .map_err(|err| format!("menu hide_others build failed: {err}"))?;
         let show_all_item = PredefinedMenuItem::show_all(app, Some(labels.show_all))
             .map_err(|err| format!("menu show_all build failed: {err}"))?;
-        let app_submenu = SubmenuBuilder::new(app, "SimMock")
+        let app_submenu = SubmenuBuilder::new(app, "MengDeck")
             .item(&about_item)
             .separator()
             .item(&settings_item)
@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(zh.window_menu, "窗口");
         assert_eq!(zh.maximize_window, "最大化");
         assert_eq!(zh.help_menu, "帮助");
-        assert_eq!(zh.quit, "退出 SimMock");
+        assert_eq!(zh.quit, "退出 MengDeck");
 
         let en = app_menu_labels(UiLocale::EnUs);
         assert_eq!(en.settings, "Settings…");
@@ -564,6 +564,6 @@ mod tests {
         assert_eq!(en.window_menu, "Window");
         assert_eq!(en.maximize_window, "Maximize");
         assert_eq!(en.help_menu, "Help");
-        assert_eq!(en.quit, "Quit SimMock");
+        assert_eq!(en.quit, "Quit MengDeck");
     }
 }

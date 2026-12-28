@@ -109,9 +109,9 @@ onBeforeUnmount(() => {
 
           <div class="sm-modal-body about-modal-body">
             <div class="about-hero">
-              <img src="/favicon.svg" alt="SimMock" class="about-logo" />
+              <img src="/favicon.svg" alt="MengDeck" class="about-logo" />
               <div class="about-hero-text">
-                <div class="about-name">SimMock Desktop</div>
+                <div class="about-name">MengDeck</div>
                 <p class="about-desc">{{ t('about.description') }}</p>
               </div>
             </div>

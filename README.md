@@ -1,10 +1,10 @@
-# SimMock Desktop
+# MengDeck
 
 [English](README.en.md) | 简体中文
 
-**SimMock Desktop** 是一个开源、跨平台的多协议本地 API 调试、动态 Mock 与性能压测桌面工作台，基于 **Rust + Tauri + `simmock-core` + Vue 3 (TypeScript)** 从零构建。
+**MengDeck** 是一个开源、跨平台的多协议本地 API 调试、动态 Mock 与性能压测桌面工作台，基于 **Rust + Tauri + `simmock-core` + Vue 3 (TypeScript)** 从零构建。
 
-> **定位与协作**：`SimMock Desktop` 既是可完全离线独立运行的 Git 友好桌面工作台，也可作为 **SimMock Server** 的本地伴侣端（Local Companion），支持 Local / Server 双轨环境三路哈希同步。
+> **定位与协作**：`MengDeck` 既是可完全离线独立运行的 Git 友好桌面工作台，也可作为 **SimMock Server** 的本地伴侣端（Local Companion），支持 Local / Server 双轨环境三路哈希同步。
 
 ## 核心架构
 
@@ -16,7 +16,7 @@
   - 应用私有 SQLite（WAL 模式）仅用于高速搜索索引缓存、实时流量与请求日志、Stub 快照历史（最多保留 50 份）及三路同步基线。
 - **独立轻量压测子进程隔离**：
   - 高并发性能压测通过独立 Rust 子进程 `simmock-cli worker --stdio-ipc` 执行，隔离 CPU/内存与连接池资源，确保桌面 UI 与本地 Mock 服务持续流畅；工作区目录与计划模型亦直接兼容 `simmock-cli load --remote-workers` 分布式集群压测与 `simmock-cli worker --grpc-listen` 无头节点。
-- **全新自研 SimMock 五区工作台前端 (`frontend/`)**：
+- **全新自研 MengDeck 五区工作台前端 (`frontend/`)**：
   - 采用 **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor**，100% 原生自研轻量组件，无重型第三方 UI 框架包袱。
   - **多协议调试与动态 Mock 融合工作台 (`Collections` & `History`)**：支持 HTTP / GraphQL / SSE / WebSocket / gRPC 全协议调试、统一 10 模式 Body 下拉（含 `multipart` 文件上传、`urlencoded` 与 `binary`）、自动生成默认请求头（支持显隐/开关/同名覆盖划线提示与 Header 键/值智能联想下拉）、全工作台原生 `${...}` 变量/表达式联想与脱敏悬浮预览（直连 `simmock-core` 74 条内置函数与 Faker 方法真源）、`Auth` 鉴权、`Settings`（超时/重定向/自动解压/自签名 TLS）与在途取消、自动提取 `:id`/`{id}` 路径变量、零 JS 声明式 `Extract` 提取至本地环境/OS 钥匙串、只读 Monaco 响应检视（含图片与严格 `sandbox=""` HTML 预览、二进制下载保存、`Cookies` 标签）、SQLite WAL 客户端调试历史与底部出站调试控制台，以及 Stub 分身规则、`Schema Diff` 与一键 `Templatize`。
   - **双轨环境与三路同步冲突对比 (`Environment Manager` & `Sync & History`)**：区分 `Local`（个人）与 `Server`（团队）环境作用域；支持与 SimMock Server 进行五态三路哈希对比、行级 Diff 裁决（保留本地 / 采用远端）及原子的 `sync_commit_resolution` 基线推进，默认跳过个人 `Local` 环境并强制保护 `managed_by_server` 服务端只读数据源预设。
@@ -70,4 +70,4 @@ cargo clippy --all-targets --locked -- -D warnings
 
 - 英文 README：[README.en.md](README.en.md)
 - 用户手册：[docs/USER_MANUAL.md](docs/USER_MANUAL.md)
-- 设计系统规范：[design-system/simmock-desktop/MASTER.md](design-system/simmock-desktop/MASTER.md)
+- 设计系统规范：[design-system/mengdeck/MASTER.md](design-system/mengdeck/MASTER.md)

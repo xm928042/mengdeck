@@ -69,7 +69,7 @@ pub struct TrayMenuLabels {
 pub const fn tray_menu_labels(locale: UiLocale) -> TrayMenuLabels {
     match locale {
         UiLocale::ZhCn => TrayMenuLabels {
-            show_main: "显示 SimMock",
+            show_main: "显示 MengDeck",
             capture_toggle_proxy: "启动 / 停止抓包代理",
             capture_sys_proxy: "接管系统代理",
             capture_restore_stale: "恢复上次未还原的系统代理",
@@ -79,7 +79,7 @@ pub const fn tray_menu_labels(locale: UiLocale) -> TrayMenuLabels {
             quit_app: "退出",
         },
         UiLocale::EnUs => TrayMenuLabels {
-            show_main: "Show SimMock",
+            show_main: "Show MengDeck",
             capture_toggle_proxy: "Start / Stop Capture Proxy",
             capture_sys_proxy: "System Proxy",
             capture_restore_stale: "Restore Leftover System Proxy",
@@ -124,11 +124,11 @@ fn format_capture_status_line(capture: TrayCaptureSummary, locale: UiLocale) -> 
 pub fn format_tray_tooltip_for_locale(services: &[TrayServiceSummary], locale: UiLocale) -> String {
     let running_count = services.iter().filter(|svc| svc.running).count();
     if running_count == 0 {
-        "SimMock".to_string()
+        "MengDeck".to_string()
     } else {
         match locale {
-            UiLocale::ZhCn => format!("SimMock — {running_count} 个 Mock 服务运行中"),
-            UiLocale::EnUs => format!("SimMock — {running_count} mock service(s) running"),
+            UiLocale::ZhCn => format!("MengDeck — {running_count} 个 Mock 服务运行中"),
+            UiLocale::EnUs => format!("MengDeck — {running_count} mock service(s) running"),
         }
     }
 }
@@ -222,7 +222,7 @@ impl TrayState {
             minimize_to_tray: Arc::new(AtomicBool::new(true)),
             services: Arc::new(Mutex::new(Vec::new())),
             capture: Arc::new(Mutex::new(TrayCaptureSummary::default())),
-            last_tooltip: Arc::new(Mutex::new("SimMock".to_string())),
+            last_tooltip: Arc::new(Mutex::new("MengDeck".to_string())),
             locale: Arc::new(Mutex::new(UiLocale::ZhCn)),
         }
     }
@@ -353,7 +353,7 @@ impl TrayState {
         let menu = build_tray_menu(app, self.current_locale(), self.capture_snapshot())?;
 
         let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
-            .tooltip("SimMock")
+            .tooltip("MengDeck")
             .menu(&menu)
             .on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn sync_from_mock_statuses_updates_services_and_tooltip() {
         let tray = TrayState::new();
-        assert_eq!(format_tray_tooltip(&tray.services_snapshot()), "SimMock");
+        assert_eq!(format_tray_tooltip(&tray.services_snapshot()), "MengDeck");
 
         let statuses = vec![
             MockServerStatus {
@@ -472,22 +472,22 @@ mod tests {
         assert_eq!(snap[0].request_count, 12);
         assert_eq!(
             format_tray_tooltip(&snap),
-            "SimMock — 1 mock service(s) running"
+            "MengDeck — 1 mock service(s) running"
         );
 
         tray.sync_from_mock_statuses(None, &[]);
         assert!(tray.services_snapshot().is_empty());
-        assert_eq!(format_tray_tooltip(&tray.services_snapshot()), "SimMock");
+        assert_eq!(format_tray_tooltip(&tray.services_snapshot()), "MengDeck");
     }
 
     #[test]
     fn tray_labels_and_tooltips_respect_locale() {
         let zh = tray_menu_labels(UiLocale::ZhCn);
-        assert_eq!(zh.show_main, "显示 SimMock");
+        assert_eq!(zh.show_main, "显示 MengDeck");
         assert_eq!(zh.quit_app, "退出");
 
         let en = tray_menu_labels(UiLocale::EnUs);
-        assert_eq!(en.show_main, "Show SimMock");
+        assert_eq!(en.show_main, "Show MengDeck");
         assert_eq!(en.quit_app, "Quit");
 
         let services = vec![TrayServiceSummary {
@@ -499,11 +499,11 @@ mod tests {
         }];
         assert_eq!(
             format_tray_tooltip_for_locale(&services, UiLocale::ZhCn),
-            "SimMock — 1 个 Mock 服务运行中"
+            "MengDeck — 1 个 Mock 服务运行中"
         );
         assert_eq!(
             format_tray_tooltip_for_locale(&services, UiLocale::EnUs),
-            "SimMock — 1 mock service(s) running"
+            "MengDeck — 1 mock service(s) running"
         );
 
         let tray = TrayState::new();

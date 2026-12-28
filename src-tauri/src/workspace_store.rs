@@ -865,10 +865,10 @@ pub fn resolve_open_workspace_data_root(
             Err(DesktopHostError::new(
                 "desktop.workspace_selection_ambiguous",
                 format!(
-                    "目录 `{display}` 下存在多个 SimMock 工作区：{names}，请直接选择具体子工作区目录打开"
+                    "目录 `{display}` 下存在多个 MengDeck 工作区：{names}，请直接选择具体子工作区目录打开"
                 ),
                 format!(
-                    "Directory `{}` contains multiple SimMock workspaces: {}; please select a specific workspace folder to open",
+                    "Directory `{}` contains multiple MengDeck workspaces: {}; please select a specific workspace folder to open",
                     sanitize_ascii(&display),
                     sanitize_ascii(&names)
                 ),

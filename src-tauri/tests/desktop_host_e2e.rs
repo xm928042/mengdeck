@@ -690,7 +690,7 @@ async fn e2e_single_port_five_protocols_and_self_loop_guard() {
     assert_eq!(tray_svcs[0].port, port);
     assert_eq!(
         format_tray_tooltip(&tray_svcs),
-        "SimMock — 1 mock service(s) running"
+        "MengDeck — 1 mock service(s) running"
     );
 
     load_worker.shutdown_all().await;

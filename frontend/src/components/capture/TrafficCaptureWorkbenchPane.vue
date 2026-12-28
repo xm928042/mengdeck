@@ -475,7 +475,7 @@ function appIconComponent(category: CaptureAppIconCategory) {
 function rowAppLabel(row: CaptureEntrySummary): string {
   const kind = resolveEntryAppKind(row)
   if (kind === 'unknown') return t('capture.app.unknown')
-  if (kind === 'replay') return 'SimMock'
+  if (kind === 'replay') return 'MengDeck'
   return resolveEntryAppLabel(row, t('capture.app.unknown'))
 }
 

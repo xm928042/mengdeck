@@ -1,10 +1,10 @@
-# SimMock Desktop
+# MengDeck
 
 English | [简体中文](README.md)
 
-**SimMock Desktop** is an open-source, cross-platform multi-protocol local API debugger, programmable mock server, and load testing studio built from scratch on **Rust + Tauri + `simmock-core` + Vue 3 (TypeScript)**.
+**MengDeck** is an open-source, cross-platform multi-protocol local API debugger, programmable mock server, and load testing studio built from scratch on **Rust + Tauri + `simmock-core` + Vue 3 (TypeScript)**.
 
-> **Positioning & Companion Mode**: `SimMock Desktop` runs completely offline as a standalone Git-friendly workstation and also operates as a **Local Companion** for **SimMock Server**, supporting three-way hash sync across dual-track `Local` and `Server` environments.
+> **Positioning & Companion Mode**: `MengDeck` runs completely offline as a standalone Git-friendly workstation and also operates as a **Local Companion** for **SimMock Server**, supporting three-way hash sync across dual-track `Local` and `Server` environments.
 
 ## Core Architecture
 
@@ -16,7 +16,7 @@ English | [简体中文](README.md)
   - App-private SQLite (`WAL` mode) stores search indexes, live traffic & persistent call logs, stub revision snapshots (up to 50 retained), and three-way sync baselines.
 - **Isolated Load-Test Worker Subprocess**:
   - High-concurrency load execution runs in an isolated `simmock-cli worker --stdio-ipc` child process so CPU, memory, and connection pools never starve the UI or local mock listener. Projects and load plans are also directly runnable across multi-node clusters via `simmock-cli load --remote-workers` and `simmock-cli worker --grpc-listen`.
-- **Native Five-Zone SimMock Workbench (`frontend/`)**:
+- **Native Five-Zone MengDeck Workbench (`frontend/`)**:
   - Built with **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor** and zero heavy third-party UI kit bloat.
   - **Multi-Protocol Collections, History & Mock Workbench**: HTTP / GraphQL / SSE / WebSocket / gRPC request execution with a unified 10-mode Body selector (`none / json / text / xml / html / javascript / raw / multipart / urlencoded / binary`), auto-generated default headers (toggleable visibility, per-row switch, case-insensitive override strikethrough, and native header key/value autocomplete), workbench-wide `${...}` variable/expression autocomplete & masked hover preview (backed by the live 74-entry `simmock-core` built-in function + Faker catalog), `Auth`, `Settings` (timeout, redirects, auto-decompress, gated self-signed TLS), in-flight Cancel, auto-extracted `:id`/`{id}` Path Variables, declarative zero-JS `Extract` rules to local environment/OS keychain, read-only Monaco response viewer (with image & strict `sandbox=""` HTML preview, binary-safe Save to File, `Cookies` tab), SQLite WAL debug history, outbound Debug Console drawer, stub match rules, `Schema Diff`, and one-click `Templatize`.
   - **Dual-Track Environments & Three-Way Sync (`Environment Manager` & `Sync & History`)**: Separates `Local` (personal) and `Server` (team) environment scopes with five-state hash comparison, line-level conflict resolution, atomic `sync_commit_resolution` baseline advancement, and read-only server preset protection (`managed_by_server`).
@@ -70,4 +70,4 @@ cargo clippy --all-targets --locked -- -D warnings
 
 - Simplified Chinese README: [README.md](README.md)
 - User Manual: [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
-- Design System Specification: [design-system/simmock-desktop/MASTER.md](design-system/simmock-desktop/MASTER.md)
+- Design System Specification: [design-system/mengdeck/MASTER.md](design-system/mengdeck/MASTER.md)

@@ -1615,7 +1615,7 @@ export function createBrowserDemoTransport(): HostTransport {
     spki_sha256_base64: 'ZGVtb1Nwa2lTaGEyNTZGaW5nZXJwcmludERlbW9LZXk=',
     not_before_utc: new Date(Date.now() - 86400_000).toISOString(),
     not_after_utc: new Date(Date.now() + 365 * 3 * 86400_000).toISOString(),
-    cert_path: '~/.local/share/dev.simmock.desktop/capture/ca/root-ca.crt',
+    cert_path: '~/.local/share/dev.mengdeck.desktop/capture/ca/root-ca.crt',
     exported: false,
     trust_state: 'untrusted',
   }
@@ -1848,8 +1848,8 @@ export function createBrowserDemoTransport(): HostTransport {
             .join(', ')
           throw hostError(
             'desktop.workspace_selection_ambiguous',
-            `目录 \`${normalizedRoot}\` 下存在多个 SimMock 工作区：${names}，请直接选择具体子工作区目录打开`,
-            `Directory \`${normalizedRoot}\` contains multiple SimMock workspaces: ${names}; please select a specific workspace folder to open`,
+            `目录 \`${normalizedRoot}\` 下存在多个 MengDeck 工作区：${names}，请直接选择具体子工作区目录打开`,
+            `Directory \`${normalizedRoot}\` contains multiple MengDeck workspaces: ${names}; please select a specific workspace folder to open`,
           )
         }
         throw hostError(
@@ -3872,7 +3872,7 @@ export function createBrowserDemoTransport(): HostTransport {
           {
             log: {
               version: '1.2',
-              creator: { name: 'SimMock Desktop', version: '1.0.0' },
+              creator: { name: 'MengDeck', version: '1.0.0' },
               entries: [],
             },
           },

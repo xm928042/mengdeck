@@ -1911,10 +1911,10 @@ impl CaptureManager {
         #[cfg(target_os = "windows")]
         {
             let cmd_line = format!(
-                "set HTTP_PROXY={proxy_url}&& set HTTPS_PROXY={proxy_url}&& set ALL_PROXY={proxy_url}&& set NO_PROXY={no_proxy}&& echo SimMock Capture Proxy Terminal -^> {proxy_url}"
+                "set HTTP_PROXY={proxy_url}&& set HTTPS_PROXY={proxy_url}&& set ALL_PROXY={proxy_url}&& set NO_PROXY={no_proxy}&& echo MengDeck Capture Proxy Terminal -^> {proxy_url}"
             );
             crate::process_util::background_std_command("cmd")
-                .args(["/C", "start", "SimMock Proxy Terminal", "cmd", "/K", &cmd_line])
+                .args(["/C", "start", "MengDeck Proxy Terminal", "cmd", "/K", &cmd_line])
                 .spawn()
                 .map_err(|err| {
                     DesktopHostError::new(
@@ -2371,7 +2371,7 @@ export http_proxy={q_proxy}\n\
 export https_proxy={q_proxy}\n\
 export NO_PROXY={q_no_proxy}\n\
 export no_proxy={q_no_proxy}\n\
-printf 'SimMock Capture Proxy Terminal -> %s\\n' {q_proxy}\n\
+printf 'MengDeck Capture Proxy Terminal -> %s\\n' {q_proxy}\n\
 printf 'NO_PROXY=%s\\n' {q_no_proxy}\n\
 exec \"${{SHELL:-/bin/sh}}\" -l\n"
     )

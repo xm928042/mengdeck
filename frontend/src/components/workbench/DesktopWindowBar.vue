@@ -36,7 +36,7 @@ let unlistenResize: (() => void) | null = null
 
 const windowTitle = computed(() => {
   const wsName = workspace.snapshot?.record.name || workspace.snapshot?.record.project_code
-  return wsName ? `SimMock — ${wsName}` : 'SimMock'
+  return wsName ? `MengDeck — ${wsName}` : 'MengDeck'
 })
 
 const menuGroups = computed<DesktopMenuGroup[]>(() =>

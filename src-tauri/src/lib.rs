@@ -766,7 +766,7 @@ pub fn run() {
             });
         }
         Err(err) => {
-            eprintln!("Failed to build SimMock Desktop application: {err}");
+            eprintln!("Failed to build MengDeck application: {err}");
         }
     }
 }

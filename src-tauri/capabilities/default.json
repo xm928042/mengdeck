@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capability for SimMock Desktop main window",
+  "description": "Least-privilege capability for MengDeck main window",
   "windows": ["main"],
   "permissions": [
     "core:default",

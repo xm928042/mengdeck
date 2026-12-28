@@ -22,10 +22,10 @@ use crate::capture::types::ClientAppKind;
 
 /// Canonical key used for unattributed entries (disabled lookup, failed lookup, or legacy rows).
 pub const UNKNOWN_CLIENT_APP_ID: &str = "__unknown__";
-/// Canonical key used for SimMock replay traffic.
+/// Canonical key used for MengDeck replay traffic.
 pub const REPLAY_CLIENT_APP_ID: &str = "simmock:replay";
-/// Display name used for SimMock replay traffic.
-pub const REPLAY_CLIENT_APP_NAME: &str = "SimMock";
+/// Display name used for MengDeck replay traffic.
+pub const REPLAY_CLIENT_APP_NAME: &str = "MengDeck";
 
 const SOCKET_CACHE_TTL: Duration = Duration::from_millis(200);
 const PID_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -347,7 +347,7 @@ fn map_friendly_app_name(raw: &str) -> String {
         "cursor" => Some("Cursor"),
         "postman" => Some("Postman"),
         "insomnia" => Some("Insomnia"),
-        "simmock-desktop" | "simmock" => Some("SimMock"),
+        "mengdeck" | "simmock-desktop" | "simmock" => Some("MengDeck"),
         "curl" => Some("curl"),
         "wget" => Some("wget"),
         "node" | "nodejs" => Some("Node.js"),
