@@ -563,3 +563,62 @@ test('Round 1 Important 4 & Minor 2: push-before-pull 409 populates personalPlan
   assert.equal(sync.personalPlan, null)
   assert.equal(sync.personalSelectedKey, null)
 })
+
+test('Round 2 Important: repeated personal request Save reuses saved id without duplicating entries and preserves updated steps', async () => {
+  setActivePinia(createPinia())
+  const requests = useRequestsStore()
+  const storeById = new Map<string, SavedRequestSpec>()
+  const transport: HostTransport = {
+    async invoke(cmd, args) {
+      if (cmd === HOST_IPC_COMMANDS.personalRequestSave) {
+        const req = args.request as SavedRequestSpec
+        storeById.set(req.id, req)
+        return { requests: Array.from(storeById.values()), directories: [] }
+      }
+      return null
+    },
+    async listen() {
+      return () => {}
+    },
+  }
+  requests.setClient(new HostClient(transport))
+
+  // Simulate ApiWorkbenchPane tab-scoped ID binding across repeated Save / Cmd+S calls
+  const tabId = 'tab-quick-1'
+  const personalIdMap: Record<string, string> = {}
+
+  const firstBase = requests.createDefaultSavedRequest('http', '')
+  firstBase.id = personalIdMap[tabId] ?? firstBase.id
+  firstBase.pre_steps = [
+    { id: 'pre-1', kind: 'set_var', var_name: 'tok', value: 'v1', target_set_slug: 'global', assertions: [] },
+  ]
+  const firstSaved = await requests.savePersonalRequest(firstBase)
+  assert.ok(firstSaved)
+  personalIdMap[tabId] = firstSaved.id
+  assert.equal(requests.personalRequests.length, 1)
+
+  const secondBase = requests.createDefaultSavedRequest('http', '')
+  secondBase.id = personalIdMap[tabId] ?? secondBase.id
+  secondBase.url = 'http://127.0.0.1:9000/api/updated'
+  secondBase.pre_steps = [
+    { id: 'pre-1', kind: 'set_var', var_name: 'tok', value: 'v2', target_set_slug: 'checkout_ctx', assertions: [] },
+  ]
+  secondBase.post_steps = [
+    { id: 'post-1', kind: 'delay', delay_ms: 25, assertions: [] },
+  ]
+  const secondSaved = await requests.savePersonalRequest(secondBase)
+  assert.ok(secondSaved)
+  assert.equal(secondSaved.id, firstSaved.id)
+  assert.equal(requests.personalRequests.length, 1)
+  assert.equal(requests.personalRequests[0]?.url, 'http://127.0.0.1:9000/api/updated')
+  assert.equal(requests.personalRequests[0]?.pre_steps?.[0]?.target_set_slug, 'checkout_ctx')
+  assert.equal(requests.personalRequests[0]?.pre_steps?.[0]?.value, 'v2')
+  assert.equal(requests.personalRequests[0]?.post_steps?.[0]?.delay_ms, 25)
+
+  const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
+  assert.ok(apiSrc.includes('const personalRequestIdByTab = reactive<Record<string, string>>({})'))
+  assert.ok(apiSrc.includes('base.id = personalRequestIdByTab[tab.id] ?? tab.requestId ?? base.id'))
+  assert.ok(apiSrc.includes('personalRequestIdByTab[tab.id] = savedPersonal.id'))
+  assert.ok(apiSrc.includes('delete personalRequestIdByTab[oldQuickId]'))
+  assert.ok(apiSrc.includes('delete personalRequestIdByTab[tabId]'))
+})
