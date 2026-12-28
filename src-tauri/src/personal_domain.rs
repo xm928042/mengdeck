@@ -647,6 +647,81 @@ pub async fn run_personal_bank_operation(
     for (k, v) in extra_vars {
         vars_obj.insert(k, v);
     }
+
+    // Resolve Data Bank set secrets strictly into the ephemeral in-memory `template_ctx`
+    // (never mutating `working_sets`, disk `.set.json`, or SQLite) and register them for
+    // error scrubbing. `simmock-core`'s `build_effective_bank_context` skips `var.is_secret`
+    // entries on `var_sets`, while keeping `is_secret: true` on `working_sets` preserves both
+    // `collect_http_secrets` and `persist_runtime_captured_mutations` safety guards.
+    let set_slugs: HashSet<String> = working_sets.iter().map(|s| s.slug.clone()).collect();
+    for set in &working_sets {
+        for bank_var in &set.variables {
+            if !bank_var.is_secret {
+                continue;
+            }
+            let key = bank_var.key.trim();
+            let symbol = if bank_var.name.trim().is_empty() {
+                key
+            } else {
+                bank_var.name.trim()
+            };
+            if key.is_empty() && symbol.is_empty() {
+                continue;
+            }
+            let mut candidates = Vec::with_capacity(4);
+            if !key.is_empty() {
+                candidates.push(format!("bank-set/{}/{key}", set.slug));
+            }
+            if !symbol.is_empty() && symbol != key {
+                candidates.push(format!("bank-set/{}/{symbol}", set.slug));
+            }
+            if !key.is_empty() {
+                candidates.push(format!("bank/{}/{key}", set.slug));
+                candidates.push(format!("bank/{key}"));
+            }
+            for candidate in candidates {
+                if let Some(val) = vault
+                    .get_secret(&candidate)
+                    .await
+                    .map_err(DesktopHostError::from)?
+                {
+                    if val.is_empty() {
+                        continue;
+                    }
+                    secrets.push(val.clone());
+                    let entry = vars_obj
+                        .entry(set.slug.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Value::Object(set_map) = entry {
+                        if !symbol.is_empty() {
+                            set_map
+                                .entry(symbol.to_string())
+                                .or_insert_with(|| Value::String(val.clone()));
+                        }
+                        if !key.is_empty() && key != symbol {
+                            set_map
+                                .entry(key.to_string())
+                                .or_insert_with(|| Value::String(val.clone()));
+                        }
+                    }
+                    if set.slug == "global" {
+                        if !symbol.is_empty() && !set_slugs.contains(symbol) {
+                            vars_obj
+                                .entry(symbol.to_string())
+                                .or_insert_with(|| Value::String(val.clone()));
+                        }
+                        if !key.is_empty() && key != symbol && !set_slugs.contains(key) {
+                            vars_obj
+                                .entry(key.to_string())
+                                .or_insert_with(|| Value::String(val.clone()));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     let template_ctx = json!({
         "vars": Value::Object(vars_obj),
         "env": Value::Object(runtime_env.clone()),
@@ -678,6 +753,9 @@ pub async fn run_personal_bank_operation(
             if !secret.is_empty() {
                 host_err.message_zh = host_err.message_zh.replace(secret, "[REDACTED]");
                 host_err.message_en = host_err.message_en.replace(secret, "[REDACTED]");
+                if let Some(ref mut details) = host_err.details {
+                    *details = details.replace(secret, "[REDACTED]");
+                }
             }
         }
         host_err

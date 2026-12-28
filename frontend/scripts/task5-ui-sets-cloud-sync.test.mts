@@ -636,3 +636,74 @@ test('Round 3 Important: useTabsStore persists saved personal request id across 
   assert.ok(apiSrc.includes('tabs.setPersonalRequestId(tab.id, savedPersonal.id)'))
   assert.ok(apiSrc.includes('tabs.clearPersonalRequestId(oldQuickId)'))
 })
+
+test('Final review fix: useTabsStore persists quick assertions/steps across remount, clears on close, blocks closed-tab writes, and handleSave guards re-entry', () => {
+  setActivePinia(createPinia())
+  const tabs = useTabsStore()
+
+  const quickTab = tabs.openQuickRequestTab('http')
+  const sampleAssertion = {
+    type: 'status',
+    operator: 'equals',
+    expected: 200,
+  } as const
+  const samplePreStep = {
+    id: 'pre-remount-1',
+    kind: 'set_var' as const,
+    var_name: 'token',
+    value: 'abc',
+    target_set_slug: 'global',
+    assertions: [],
+  }
+  const samplePostStep = {
+    id: 'post-remount-1',
+    kind: 'delay' as const,
+    delay_ms: 40,
+    assertions: [],
+  }
+
+  tabs.setQuickAssertions(quickTab.id, [sampleAssertion])
+  tabs.setQuickPreSteps(quickTab.id, [samplePreStep])
+  tabs.setQuickPostSteps(quickTab.id, [samplePostStep])
+
+  // Simulated unmount/remount reads back identical state from Pinia store
+  assert.deepEqual(tabs.getQuickAssertions(quickTab.id), [sampleAssertion])
+  assert.deepEqual(tabs.getQuickPreSteps(quickTab.id), [samplePreStep])
+  assert.deepEqual(tabs.getQuickPostSteps(quickTab.id), [samplePostStep])
+
+  // Explicit clearQuickTabExtras (used during convertQuickToSavedRequest) wipes all three maps
+  tabs.clearQuickTabExtras(quickTab.id)
+  assert.deepEqual(tabs.getQuickAssertions(quickTab.id), [])
+  assert.deepEqual(tabs.getQuickPreSteps(quickTab.id), [])
+  assert.deepEqual(tabs.getQuickPostSteps(quickTab.id), [])
+
+  // Re-populate, close tab, verify cleanup AND blocked post-await writes
+  tabs.setQuickAssertions(quickTab.id, [sampleAssertion])
+  tabs.setQuickPreSteps(quickTab.id, [samplePreStep])
+  tabs.setQuickPostSteps(quickTab.id, [samplePostStep])
+  tabs.closeTab(quickTab.id)
+
+  assert.deepEqual(tabs.getQuickAssertions(quickTab.id), [])
+  assert.deepEqual(tabs.getQuickPreSteps(quickTab.id), [])
+  assert.deepEqual(tabs.getQuickPostSteps(quickTab.id), [])
+
+  tabs.setQuickAssertions(quickTab.id, [sampleAssertion])
+  tabs.setQuickPreSteps(quickTab.id, [samplePreStep])
+  tabs.setQuickPostSteps(quickTab.id, [samplePostStep])
+  assert.deepEqual(tabs.getQuickAssertions(quickTab.id), [])
+  assert.deepEqual(tabs.getQuickPreSteps(quickTab.id), [])
+  assert.deepEqual(tabs.getQuickPostSteps(quickTab.id), [])
+
+  const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
+  assert.equal(apiSrc.includes('quickAssertionsByTab'), false)
+  assert.equal(apiSrc.includes('quickPreStepsByTab'), false)
+  assert.equal(apiSrc.includes('quickPostStepsByTab'), false)
+  assert.ok(apiSrc.includes('tabs.getQuickAssertions(tab.id)'))
+  assert.ok(apiSrc.includes('tabs.getQuickPreSteps(tab.id)'))
+  assert.ok(apiSrc.includes('tabs.getQuickPostSteps(tab.id)'))
+  assert.ok(apiSrc.includes('tabs.clearQuickTabExtras(oldQuickId)'))
+  assert.ok(apiSrc.includes('get: (tabId) => tabs.getQuickAssertions(tabId)'))
+  assert.ok(apiSrc.includes('tabs.setQuickAssertions(tabId, next)'))
+  assert.ok(apiSrc.includes('if (requests.saving || requests.personalSaving) return'))
+  assert.ok(apiSrc.includes(': requests.saving || requests.personalSaving'))
+})

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Info,
@@ -101,7 +101,7 @@ function buildCurrentTabSnapshot(tabId: string): TabEditSnapshot | null {
   const assertions =
     tab.kind === 'saved_request' && tab.requestId
       ? (requests.activeRequests.find((r) => r.id === tab.requestId)?.assertions ?? [])
-      : (quickAssertionsByTab[tab.id] ?? [])
+      : tabs.getQuickAssertions(tab.id)
   return {
     fields: extractEditableDebugFields(state),
     assertions: cloneValue(assertions),
@@ -148,11 +148,6 @@ const extractVarNames = computed<string[]>(() => {
   return names
 })
 
-// Local assertions & pre/post steps stores for ephemeral quick / personal request tabs
-const quickAssertionsByTab = reactive<Record<string, AssertionSpec[]>>({})
-const quickPreStepsByTab = reactive<Record<string, ScenarioStepSpec[]>>({})
-const quickPostStepsByTab = reactive<Record<string, ScenarioStepSpec[]>>({})
-
 const PROTOCOLS: Array<{ value: ProtocolKind; labelKey: string }> = [
   { value: 'http', labelKey: 'api.protocolHttp' },
   { value: 'graphql', labelKey: 'api.protocolGraphql' },
@@ -179,7 +174,6 @@ const methodOptions = computed<SmSelectOption[]>(() => {
 })
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
-let offTabsClosed: (() => void) | null = null
 
 function showToast(
   tone: 'success' | 'danger',
@@ -265,21 +259,21 @@ const activeAssertions = computed<AssertionSpec[]>(() => {
   if (boundRequest.value) return boundRequest.value.assertions
   const tab = activeTab.value
   if (!tab) return []
-  return quickAssertionsByTab[tab.id] ?? []
+  return tabs.getQuickAssertions(tab.id)
 })
 
 const activePreSteps = computed<ScenarioStepSpec[]>(() => {
   if (boundRequest.value) return boundRequest.value.pre_steps ?? []
   const tab = activeTab.value
   if (!tab) return []
-  return quickPreStepsByTab[tab.id] ?? []
+  return tabs.getQuickPreSteps(tab.id)
 })
 
 const activePostSteps = computed<ScenarioStepSpec[]>(() => {
   if (boundRequest.value) return boundRequest.value.post_steps ?? []
   const tab = activeTab.value
   if (!tab) return []
-  return quickPostStepsByTab[tab.id] ?? []
+  return tabs.getQuickPostSteps(tab.id)
 })
 
 const stepsCount = computed<number>(
@@ -648,7 +642,7 @@ function handleUpdateAssertions(next: AssertionSpec[]): void {
   if (tab.kind === 'saved_request' && boundRequest.value) {
     syncDebugToBoundRequest(next)
   } else {
-    quickAssertionsByTab[tab.id] = next
+    tabs.setQuickAssertions(tab.id, next)
     tabs.markTabDirty(tab.id, true)
   }
   recordCurrentTabEdit('undo.editAssertions', { coalesceKey: 'assertions' })
@@ -660,7 +654,7 @@ function handleUpdatePreSteps(next: ScenarioStepSpec[]): void {
   if (tab.kind === 'saved_request' && boundRequest.value) {
     syncDebugToBoundRequest(undefined, next, undefined)
   } else {
-    quickPreStepsByTab[tab.id] = cloneValue(next)
+    tabs.setQuickPreSteps(tab.id, cloneValue(next))
     tabs.markTabDirty(tab.id, true)
   }
 }
@@ -671,7 +665,7 @@ function handleUpdatePostSteps(next: ScenarioStepSpec[]): void {
   if (tab.kind === 'saved_request' && boundRequest.value) {
     syncDebugToBoundRequest(undefined, undefined, next)
   } else {
-    quickPostStepsByTab[tab.id] = cloneValue(next)
+    tabs.setQuickPostSteps(tab.id, cloneValue(next))
     tabs.markTabDirty(tab.id, true)
   }
 }
@@ -718,10 +712,10 @@ function convertQuickToSavedRequest(): boolean {
   const savedSpec = buildSavedRequestFromDebugState(
     base,
     state,
-    cloneValue(quickAssertionsByTab[tab.id] ?? []),
+    cloneValue(tabs.getQuickAssertions(tab.id)),
   )
-  savedSpec.pre_steps = cloneValue(quickPreStepsByTab[tab.id] ?? [])
-  savedSpec.post_steps = cloneValue(quickPostStepsByTab[tab.id] ?? [])
+  savedSpec.pre_steps = cloneValue(tabs.getQuickPreSteps(tab.id))
+  savedSpec.post_steps = cloneValue(tabs.getQuickPostSteps(tab.id))
   if (tab.customTitle && tab.title.trim()) {
     savedSpec.name = tab.title.trim()
   } else if (!savedSpec.name.trim() || savedSpec.name.startsWith('New ')) {
@@ -737,14 +731,13 @@ function convertQuickToSavedRequest(): boolean {
   tabs.markTabDirty(newTab.id, true)
   tabs.closeTab(oldQuickId)
   debug.disposeTabState(oldQuickId)
-  delete quickAssertionsByTab[oldQuickId]
-  delete quickPreStepsByTab[oldQuickId]
-  delete quickPostStepsByTab[oldQuickId]
+  tabs.clearQuickTabExtras(oldQuickId)
   tabs.clearPersonalRequestId(oldQuickId)
   return true
 }
 
 async function handleSave(): Promise<void> {
+  if (requests.saving || requests.personalSaving) return
   const tab = activeTab.value
   const state = debugState.value
   if (!tab || !state) return
@@ -755,10 +748,10 @@ async function handleSave(): Promise<void> {
     const personalSpec = buildSavedRequestFromDebugState(
       base,
       state,
-      cloneValue(quickAssertionsByTab[tab.id] ?? []),
+      cloneValue(tabs.getQuickAssertions(tab.id)),
     )
-    personalSpec.pre_steps = cloneValue(quickPreStepsByTab[tab.id] ?? [])
-    personalSpec.post_steps = cloneValue(quickPostStepsByTab[tab.id] ?? [])
+    personalSpec.pre_steps = cloneValue(tabs.getQuickPreSteps(tab.id))
+    personalSpec.post_steps = cloneValue(tabs.getQuickPostSteps(tab.id))
     if (tab.customTitle && tab.title.trim()) {
       personalSpec.name = tab.title.trim()
     } else if (!personalSpec.name.trim() || personalSpec.name.startsWith('New ')) {
@@ -851,17 +844,10 @@ function handleKeyDown(event: KeyboardEvent): void {
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown)
   undoHistory.setQuickAssertionsHooks({
-    get: (tabId) => quickAssertionsByTab[tabId] ?? [],
+    get: (tabId) => tabs.getQuickAssertions(tabId),
     set: (tabId, next) => {
-      quickAssertionsByTab[tabId] = next
+      tabs.setQuickAssertions(tabId, next)
     },
-  })
-  offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
-    for (const tabId of closedTabIds) {
-      delete quickAssertionsByTab[tabId]
-      delete quickPreStepsByTab[tabId]
-      delete quickPostStepsByTab[tabId]
-    }
   })
 })
 
@@ -870,8 +856,6 @@ onBeforeUnmount(() => {
   clearSplitAnimTimer()
   undoHistory.setQuickAssertionsHooks(null)
   workbench.setSaveToMockModalOpen(false)
-  offTabsClosed?.()
-  offTabsClosed = null
   window.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('mousemove', onSplitMouseMove)
   document.removeEventListener('mouseup', onSplitMouseUp)
@@ -1097,7 +1081,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             {{
               activeTab.kind === 'quick_request'
                 ? t('api.saveAsRequest')
-                : requests.saving
+                : requests.saving || requests.personalSaving
                   ? t('api.saving')
                   : t('api.save')
             }}

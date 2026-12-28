@@ -1,6 +1,12 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { ApiSpec, ProtocolKind, SavedRequestSpec } from '../types/host.ts'
+import type {
+  ApiSpec,
+  AssertionSpec,
+  ProtocolKind,
+  SavedRequestSpec,
+  ScenarioStepSpec,
+} from '../types/host.ts'
 import { computeApiKey, defaultMethodForProtocol, protocolDisplayBadge } from '../utils/apiDraft.ts'
 
 export type WorkbenchTabKind = 'saved_request' | 'quick_request' | 'api'
@@ -44,6 +50,9 @@ export const useTabsStore = defineStore('tabs', () => {
   const tabs = ref<WorkbenchTab[]>([])
   const activeTabId = ref<string | null>(null)
   const personalRequestIdsByTab = ref<Record<string, string>>({})
+  const quickAssertionsByTab = ref<Record<string, AssertionSpec[]>>({})
+  const quickPreStepsByTab = ref<Record<string, ScenarioStepSpec[]>>({})
+  const quickPostStepsByTab = ref<Record<string, ScenarioStepSpec[]>>({})
   const closedListeners = new Set<TabsClosedListener>()
 
   const activeTab = computed<WorkbenchTab | null>(
@@ -72,6 +81,61 @@ export const useTabsStore = defineStore('tabs', () => {
     personalRequestIdsByTab.value = next
   }
 
+  function getQuickAssertions(tabId: string): AssertionSpec[] {
+    return quickAssertionsByTab.value[tabId] ?? []
+  }
+
+  function setQuickAssertions(tabId: string, next: AssertionSpec[]): void {
+    // Guard against post-await writes if the tab was closed while async work was in flight.
+    if (!tabs.value.some((t) => t.id === tabId)) return
+    quickAssertionsByTab.value = {
+      ...quickAssertionsByTab.value,
+      [tabId]: next,
+    }
+  }
+
+  function getQuickPreSteps(tabId: string): ScenarioStepSpec[] {
+    return quickPreStepsByTab.value[tabId] ?? []
+  }
+
+  function setQuickPreSteps(tabId: string, next: ScenarioStepSpec[]): void {
+    if (!tabs.value.some((t) => t.id === tabId)) return
+    quickPreStepsByTab.value = {
+      ...quickPreStepsByTab.value,
+      [tabId]: next,
+    }
+  }
+
+  function getQuickPostSteps(tabId: string): ScenarioStepSpec[] {
+    return quickPostStepsByTab.value[tabId] ?? []
+  }
+
+  function setQuickPostSteps(tabId: string, next: ScenarioStepSpec[]): void {
+    if (!tabs.value.some((t) => t.id === tabId)) return
+    quickPostStepsByTab.value = {
+      ...quickPostStepsByTab.value,
+      [tabId]: next,
+    }
+  }
+
+  function clearQuickTabExtras(tabId: string): void {
+    if (tabId in quickAssertionsByTab.value) {
+      const next = { ...quickAssertionsByTab.value }
+      delete next[tabId]
+      quickAssertionsByTab.value = next
+    }
+    if (tabId in quickPreStepsByTab.value) {
+      const next = { ...quickPreStepsByTab.value }
+      delete next[tabId]
+      quickPreStepsByTab.value = next
+    }
+    if (tabId in quickPostStepsByTab.value) {
+      const next = { ...quickPostStepsByTab.value }
+      delete next[tabId]
+      quickPostStepsByTab.value = next
+    }
+  }
+
   function onTabsClosed(listener: TabsClosedListener): () => void {
     closedListeners.add(listener)
     return () => {
@@ -87,6 +151,27 @@ export const useTabsStore = defineStore('tabs', () => {
         delete next[id]
       }
       personalRequestIdsByTab.value = next
+    }
+    if (closedTabIds.some((id) => id in quickAssertionsByTab.value)) {
+      const next = { ...quickAssertionsByTab.value }
+      for (const id of closedTabIds) {
+        delete next[id]
+      }
+      quickAssertionsByTab.value = next
+    }
+    if (closedTabIds.some((id) => id in quickPreStepsByTab.value)) {
+      const next = { ...quickPreStepsByTab.value }
+      for (const id of closedTabIds) {
+        delete next[id]
+      }
+      quickPreStepsByTab.value = next
+    }
+    if (closedTabIds.some((id) => id in quickPostStepsByTab.value)) {
+      const next = { ...quickPostStepsByTab.value }
+      for (const id of closedTabIds) {
+        delete next[id]
+      }
+      quickPostStepsByTab.value = next
     }
     const snapshotIds = [...closedTabIds]
     for (const listener of Array.from(closedListeners)) {
@@ -502,6 +587,13 @@ export const useTabsStore = defineStore('tabs', () => {
     getPersonalRequestId,
     setPersonalRequestId,
     clearPersonalRequestId,
+    getQuickAssertions,
+    setQuickAssertions,
+    getQuickPreSteps,
+    setQuickPreSteps,
+    getQuickPostSteps,
+    setQuickPostSteps,
+    clearQuickTabExtras,
     setActiveTab,
     closeTab,
     closeOtherTabs,

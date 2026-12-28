@@ -1001,58 +1001,98 @@ async fn collect_worker_secret_injection(
             if !bank_var.is_secret {
                 continue;
             }
-            let symbol = bank_var_symbol(bank_var);
-            secret_var_names.insert(bank_var.key.clone());
-            secret_var_names.insert(symbol.to_string());
+            let key = bank_var.key.trim();
+            let symbol = bank_var_symbol(bank_var).trim();
+            if !key.is_empty() {
+                secret_var_names.insert(key.to_string());
+            }
+            if !symbol.is_empty() {
+                secret_var_names.insert(symbol.to_string());
+            }
 
-            let candidates = [
-                format!("bank-set/global/{symbol}"),
-                format!("bank/{}", bank_var.key),
-                format!("bank/{symbol}"),
-                format!("{}/{}", project.project.code, bank_var.key),
-            ];
+            let mut candidates = Vec::with_capacity(5);
+            if !key.is_empty() {
+                candidates.push(format!("bank-set/global/{key}"));
+            }
+            if !symbol.is_empty() && symbol != key {
+                candidates.push(format!("bank-set/global/{symbol}"));
+            }
+            if !key.is_empty() {
+                candidates.push(format!("bank/{key}"));
+            }
+            if !symbol.is_empty() && symbol != key {
+                candidates.push(format!("bank/{symbol}"));
+            }
+            if !key.is_empty() {
+                candidates.push(format!("{}/{key}", project.project.code));
+            }
             if let Some(val) = resolve_first_secret(vault, &candidates).await? {
                 if !val.is_empty() {
                     secret_values.push(val.clone());
-                    let primary_ref = format!("bank/{}", bank_var.key);
-                    insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
-                    if symbol != bank_var.key {
+                    if !key.is_empty() {
+                        let primary_ref = format!("bank/{key}");
+                        insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
+                        let scoped_key_ref = format!("bank-set/global/{key}");
+                        for env_key in worker_secret_env_keys(&scoped_key_ref) {
+                            env_vars.entry(env_key).or_insert_with(|| val.clone());
+                        }
+                    }
+                    if !symbol.is_empty() && symbol != key {
                         let fallback_ref = format!("bank/{symbol}");
                         insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
-                    }
-                    let scoped_ref = format!("bank-set/global/{symbol}");
-                    for key in worker_secret_env_keys(&scoped_ref) {
-                        env_vars.entry(key).or_insert_with(|| val.clone());
+                        let scoped_sym_ref = format!("bank-set/global/{symbol}");
+                        for env_key in worker_secret_env_keys(&scoped_sym_ref) {
+                            env_vars.entry(env_key).or_insert_with(|| val.clone());
+                        }
                     }
                 }
             }
         }
     }
 
-    // 1b. Non-global Data Bank sets (`bank-set/<set_slug>/<symbol>`): scoped key is inserted
+    // 1b. Non-global Data Bank sets (`bank-set/<set_slug>/<key|symbol>`): scoped key is inserted
     //     unconditionally while tail keys use `or_insert_with` so `global` is never shadowed.
     for bank_set in project.bank.sets.iter().filter(|s| s.slug != "global") {
         for bank_var in &bank_set.variables {
             if !bank_var.is_secret {
                 continue;
             }
-            let symbol = bank_var_symbol(bank_var);
-            secret_var_names.insert(bank_var.key.clone());
-            secret_var_names.insert(symbol.to_string());
+            let key = bank_var.key.trim();
+            let symbol = bank_var_symbol(bank_var).trim();
+            if !key.is_empty() {
+                secret_var_names.insert(key.to_string());
+            }
+            if !symbol.is_empty() {
+                secret_var_names.insert(symbol.to_string());
+            }
 
-            let candidates = [
-                format!("bank-set/{}/{symbol}", bank_set.slug),
-                format!("bank/{}/{}", bank_set.slug, bank_var.key),
-            ];
+            let mut candidates = Vec::with_capacity(3);
+            if !key.is_empty() {
+                candidates.push(format!("bank-set/{}/{key}", bank_set.slug));
+            }
+            if !symbol.is_empty() && symbol != key {
+                candidates.push(format!("bank-set/{}/{symbol}", bank_set.slug));
+            }
+            if !key.is_empty() {
+                candidates.push(format!("bank/{}/{key}", bank_set.slug));
+            }
             if let Some(val) = resolve_first_secret(vault, &candidates).await? {
                 if !val.is_empty() {
                     secret_values.push(val.clone());
-                    let scoped_ref = format!("bank-set/{}/{symbol}", bank_set.slug);
-                    let scoped_keys = worker_secret_env_keys(&scoped_ref);
-                    if let Some(first) = scoped_keys.first() {
-                        env_vars.insert(first.clone(), val.clone());
-                        for tail_key in scoped_keys.iter().skip(1) {
-                            env_vars.entry(tail_key.clone()).or_insert_with(|| val.clone());
+                    for var_ref in [key, symbol] {
+                        if var_ref.is_empty() {
+                            continue;
+                        }
+                        let scoped_ref = format!("bank-set/{}/{var_ref}", bank_set.slug);
+                        let scoped_keys = worker_secret_env_keys(&scoped_ref);
+                        if let Some(first) = scoped_keys.first() {
+                            env_vars.insert(first.clone(), val.clone());
+                            for tail_key in scoped_keys.iter().skip(1) {
+                                env_vars.entry(tail_key.clone()).or_insert_with(|| val.clone());
+                            }
+                        }
+                        if var_ref == symbol && symbol == key {
+                            break;
                         }
                     }
                 }
@@ -1136,7 +1176,9 @@ async fn resolve_first_secret(
             .await
             .map_err(DesktopHostError::from)?
         {
-            return Ok(Some(val));
+            if !val.is_empty() {
+                return Ok(Some(val));
+            }
         }
     }
     Ok(None)
@@ -4418,6 +4460,105 @@ mod tests {
                 .get("SIMMOCK_SECRET_SHARED_TOKEN")
                 .map(String::as_str),
             Some("env-override-val")
+        );
+    }
+
+    #[tokio::test]
+    async fn bank_secret_resolves_by_key_when_name_differs_from_key() {
+        use simmock_protocol::{BankVariableSetSpec, BankVariableSpec};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
+        vault
+            .set_secret("bank-set/orders", "api_token", "orders-by-key-val")
+            .expect("set orders secret by key");
+        vault
+            .set_secret("bank-set/global", "api_token", "global-by-key-val")
+            .expect("set global secret by key");
+
+        let mut project = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            2,
+            1,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        // Non-global set listed BEFORE `global`, and `name` differs from `key`.
+        project.bank.sets = vec![
+            BankVariableSetSpec {
+                slug: "orders".to_string(),
+                name: "Orders".to_string(),
+                description: String::new(),
+                is_builtin: false,
+                variables: vec![BankVariableSpec {
+                    key: "api_token".to_string(),
+                    name: "apiToken".to_string(),
+                    value: None,
+                    is_secret: true,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            },
+            BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![BankVariableSpec {
+                    key: "api_token".to_string(),
+                    name: "apiToken".to_string(),
+                    value: None,
+                    is_secret: true,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            },
+        ];
+
+        let injection = collect_worker_secret_injection(
+            &vault,
+            &project,
+            &project.scenarios[0],
+            Some("local-mock"),
+        )
+        .await
+        .expect("collect secrets");
+
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_API_TOKEN")
+                .map(String::as_str),
+            Some("global-by-key-val")
+        );
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_APITOKEN")
+                .map(String::as_str),
+            Some("global-by-key-val")
+        );
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_BANK_SET_GLOBAL_API_TOKEN")
+                .map(String::as_str),
+            Some("global-by-key-val")
+        );
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_BANK_SET_ORDERS_API_TOKEN")
+                .map(String::as_str),
+            Some("orders-by-key-val")
+        );
+        assert_eq!(
+            injection
+                .env_vars
+                .get("SIMMOCK_SECRET_BANK_SET_ORDERS_APITOKEN")
+                .map(String::as_str),
+            Some("orders-by-key-val")
         );
     }
 

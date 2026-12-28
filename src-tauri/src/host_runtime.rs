@@ -4404,12 +4404,12 @@ impl DesktopHostRuntime {
             // Attempt binding the new gateway BEFORE overwriting `unified_gateway_port`.
             // `gateway_start` binds the new port before tearing down the existing gateway on a
             // different port, so TOCTOU conflicts keep the old gateway serving uninterrupted.
-            let status = self.gateway_start(Some(port)).await?;
+            let _status = self.gateway_start(Some(port)).await?;
             self.inner
                 .db
                 .set_app_setting(SETTING_UNIFIED_GATEWAY_PORT, &port.to_string())
                 .await?;
-            return Ok(status);
+            return self.gateway_status().await;
         }
 
         self.inner
@@ -5778,8 +5778,9 @@ impl DesktopHostRuntime {
             for set in &bank_sets {
                 let mut set_map = serde_json::Map::new();
                 for bank_var in &set.variables {
+                    let key = bank_var.key.trim();
                     let symbol = if bank_var.name.trim().is_empty() {
-                        bank_var.key.trim()
+                        key
                     } else {
                         bank_var.name.trim()
                     };
@@ -5787,13 +5788,23 @@ impl DesktopHostRuntime {
                         continue;
                     }
                     if bank_var.is_secret {
-                        let candidates = [
-                            format!("bank-set/{}/{symbol}", set.slug),
-                            format!("bank/{}/{}", set.slug, bank_var.key),
-                            format!("bank/{}", bank_var.key),
-                            format!("bank/{symbol}"),
-                            format!("{}/{}", project.project.code, bank_var.key),
-                        ];
+                        let mut candidates = Vec::with_capacity(6);
+                        if !key.is_empty() {
+                            candidates.push(format!("bank-set/{}/{key}", set.slug));
+                        }
+                        if symbol != key {
+                            candidates.push(format!("bank-set/{}/{symbol}", set.slug));
+                        }
+                        if !key.is_empty() {
+                            candidates.push(format!("bank/{}/{key}", set.slug));
+                            candidates.push(format!("bank/{key}"));
+                        }
+                        if symbol != key {
+                            candidates.push(format!("bank/{symbol}"));
+                        }
+                        if !key.is_empty() {
+                            candidates.push(format!("{}/{key}", project.project.code));
+                        }
                         for candidate in candidates {
                             if let Some(val) = self
                                 .inner
@@ -5802,9 +5813,10 @@ impl DesktopHostRuntime {
                                 .await
                                 .map_err(DesktopHostError::from)?
                             {
-                                if !val.is_empty() {
-                                    secrets.push(val.clone());
+                                if val.is_empty() {
+                                    continue;
                                 }
+                                secrets.push(val.clone());
                                 let jv = Value::String(val);
                                 set_map.insert(symbol.to_string(), jv.clone());
                                 if set.slug == "global" && !set_slugs.contains(symbol) {
@@ -12237,6 +12249,257 @@ service Greeter {
             !storage_root.join("projects/legacy_bad").exists(),
             "failed legacy import must remove copied project directory"
         );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn personal_bank_operation_resolves_and_scrubs_bank_set_key_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+        let secret_val = "sk-personal-bank-set-key-secret-7788";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let echo_port = listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() >= 8192 {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw);
+                    let mut auth = String::new();
+                    let mut by_key = String::new();
+                    for line in req_text.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            match k.trim().to_ascii_lowercase().as_str() {
+                                "authorization" => auth = v.trim().to_string(),
+                                "x-key-token" => by_key = v.trim().to_string(),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let body = json!({ "auth": auth, "by_key": by_key }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let closed_port = pick_free_local_port();
+        let set_spec = simmock_protocol::BankVariableSetSpec {
+            slug: "auth_ctx".to_string(),
+            name: "Auth Context".to_string(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![simmock_protocol::BankVariableSpec {
+                key: "api_token".to_string(),
+                name: "apiToken".to_string(),
+                value: None,
+                is_secret: true,
+                source: "manual".to_string(),
+            }],
+            operations: vec![
+                BankOperationSpec {
+                    key: "echo_secret".to_string(),
+                    name: "Echo Secret".to_string(),
+                    op_type: BankOperationType::HttpCall,
+                    datasource_key: String::new(),
+                    sql_text: None,
+                    redis_command: None,
+                    redis_args: None,
+                    http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                        method: "GET".to_string(),
+                        url: format!("http://127.0.0.1:{echo_port}/echo"),
+                        headers: BTreeMap::from([
+                            (
+                                "Authorization".to_string(),
+                                "Bearer ${vars.auth_ctx.apiToken}".to_string(),
+                            ),
+                            (
+                                "X-Key-Token".to_string(),
+                                "${vars.auth_ctx.api_token}".to_string(),
+                            ),
+                        ]),
+                        body: None,
+                        timeout_ms: Some(3_000),
+                        follow_redirects: false,
+                    }),
+                    timeout_ms: 3_000,
+                    max_rows: None,
+                    is_write: false,
+                    capture_rules: Vec::new(),
+                },
+                BankOperationSpec {
+                    key: "fail_with_secret".to_string(),
+                    name: "Fail With Secret".to_string(),
+                    op_type: BankOperationType::HttpCall,
+                    datasource_key: String::new(),
+                    sql_text: None,
+                    redis_command: None,
+                    redis_args: None,
+                    http_config: Some(simmock_protocol::BankHttpConfigSpec {
+                        method: "GET".to_string(),
+                        url: format!(
+                            "http://127.0.0.1:{closed_port}/fail?tok=${{vars.auth_ctx.api_token}}"
+                        ),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        timeout_ms: Some(1_500),
+                        follow_redirects: false,
+                    }),
+                    timeout_ms: 2_000,
+                    max_rows: None,
+                    is_write: false,
+                    capture_rules: Vec::new(),
+                },
+            ],
+        };
+        runtime
+            .personal_bank_set_save(set_spec)
+            .await
+            .expect("save personal set");
+        runtime
+            .vault()
+            .set_secret("bank-set/auth_ctx", "api_token", secret_val)
+            .expect("store bank-set secret under var.key");
+
+        let ok_res = personal_domain::run_personal_bank_operation(
+            &storage_root,
+            runtime.db(),
+            runtime.vault(),
+            Arc::new(simmock_template::DesktopLocalPolicy::default()),
+            None,
+            "auth_ctx",
+            "echo_secret",
+            None,
+            BTreeMap::new(),
+        )
+        .await
+        .expect("personal bank op resolves bank-set/<slug>/<var.key>");
+        let body = &ok_res.http.as_ref().expect("http result").body;
+        assert_eq!(
+            body.get("auth").and_then(Value::as_str),
+            Some("Bearer sk-personal-bank-set-key-secret-7788")
+        );
+        assert_eq!(body.get("by_key").and_then(Value::as_str), Some(secret_val));
+
+        let err = personal_domain::run_personal_bank_operation(
+            &storage_root,
+            runtime.db(),
+            runtime.vault(),
+            Arc::new(simmock_template::DesktopLocalPolicy::default()),
+            None,
+            "auth_ctx",
+            "fail_with_secret",
+            None,
+            BTreeMap::new(),
+        )
+        .await
+        .expect_err("closed port call must fail");
+        assert!(!err.message_zh.contains(secret_val), "message_zh leaked secret");
+        assert!(!err.message_en.contains(secret_val), "message_en leaked secret");
+        if let Some(ref details) = err.details {
+            assert!(!details.contains(secret_val), "details leaked secret");
+        }
+
+        let set_file = fs::read_to_string(storage_root.join("bank/sets/auth_ctx.set.json"))
+            .expect("read auth_ctx.set.json");
+        assert!(!set_file.contains(secret_val), "disk .set.json leaked secret");
+        for row in runtime.db().list_app_settings().await.unwrap() {
+            assert!(!row.value_json.contains(secret_val), "SQLite leaked secret");
+        }
+
+        echo_task.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_debug_vars_finds_bank_set_secret_by_var_key_when_name_differs() {
+        let (dir, runtime, _storage_root) = setup_runtime_with_storage().await;
+        let proj_root = dir.path().join("proj-secret-key");
+        let mut project = workspace_store::create_default_project("proj_keysec", "KeySec", 9000);
+        project.bank.sets.push(simmock_protocol::BankVariableSetSpec {
+            slug: "billing".to_string(),
+            name: "Billing".to_string(),
+            description: String::new(),
+            is_builtin: false,
+            variables: vec![simmock_protocol::BankVariableSpec {
+                key: "stripe_key".to_string(),
+                name: "stripeKey".to_string(),
+                value: None,
+                is_secret: true,
+                source: "manual".to_string(),
+            }],
+            operations: Vec::new(),
+        });
+        workspace_store::save_workspace(&proj_root, &project, None).expect("save project");
+        let ws = runtime
+            .open_workspace(&proj_root)
+            .await
+            .expect("open workspace");
+        runtime
+            .vault()
+            .set_secret("bank-set/billing", "stripe_key", "sk_live_key_match_123")
+            .expect("store secret by var.key");
+
+        let resolved = runtime
+            .resolve_debug_vars(Some(&ws.record.id), None, &BTreeMap::new())
+            .await
+            .expect("resolve debug vars");
+        assert_eq!(
+            resolved.vars.get("billing").and_then(|m| m.get("stripeKey")),
+            Some(&json!("sk_live_key_match_123"))
+        );
+        assert!(
+            resolved.secrets.contains(&"sk_live_key_match_123".to_string()),
+            "resolved secret must be tracked for redaction"
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_set_port_returns_updated_port_immediately_while_running() {
+        let (_dir, runtime, _storage_root) = setup_runtime_with_storage().await;
+        let port_a = pick_free_local_port();
+        let port_b = pick_free_local_port();
+
+        let started = runtime
+            .gateway_start(Some(port_a))
+            .await
+            .expect("start gateway on port_a");
+        assert!(started.running);
+        assert_eq!(started.bound_port, Some(port_a));
+
+        let updated = runtime
+            .gateway_set_port(port_b)
+            .await
+            .expect("rebind running gateway to port_b");
+        assert!(updated.running);
+        assert_eq!(updated.port, port_b);
+        assert_eq!(updated.bound_port, Some(port_b));
 
         runtime.shutdown_all().await;
     }

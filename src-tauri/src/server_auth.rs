@@ -917,6 +917,14 @@ impl ServerAuthManager {
         }
         let envelope = loaded.project;
         validate_project_secrets(&envelope).map_err(DesktopHostError::from)?;
+        let base_hashes: BTreeMap<String, String> =
+            serde_json::from_str(&record.last_sync_hashes_json).map_err(|err| {
+                DesktopHostError::new(
+                    "desktop.sync_corrupt_baseline",
+                    format!("同步基线哈希损坏，无法安全推送：{err}"),
+                    format!("Corrupt sync baseline hashes; refusing to push: {err}"),
+                )
+            })?;
 
         let (target_ref, remote_project_id, is_initial_publish, mut working_record) =
             if record.remote_server_url.is_none() {
@@ -981,8 +989,6 @@ impl ServerAuthManager {
                 (target, record.remote_project_id.clone(), false, record)
             };
 
-        let base_hashes: BTreeMap<String, String> =
-            serde_json::from_str(&working_record.last_sync_hashes_json).unwrap_or_default();
         let mut push_body = json!({
             "project": envelope,
             "base_hashes": base_hashes,
@@ -4446,6 +4452,101 @@ mod tests {
                 None,
             ]
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_project_publish_rejects_corrupt_sync_baseline_without_pushing() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let create_hits = Arc::new(AtomicUsize::new(0));
+        let push_hits = Arc::new(AtomicUsize::new(0));
+
+        let create_clone = Arc::clone(&create_hits);
+        let push_clone = Arc::clone(&push_hits);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, _body| {
+            let creates = Arc::clone(&create_clone);
+            let pushes = Arc::clone(&push_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-corrupt", "username": "publisher" } }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/projects" {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::CREATED,
+                        json!({ "project": { "id": "proj-should-not-create", "code": "corrupt-proj" } }),
+                    );
+                }
+                if uri.ends_with("/sync/push") {
+                    pushes.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::OK, json!({ "ok": true }));
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        mgr.login_token(
+            &db,
+            &vault,
+            TokenLoginRequest {
+                server_url: server_url.clone(),
+                token: "smu_corrupt_baseline_token".to_string(),
+                profile_name: Some("Corrupt Baseline Server".to_string()),
+                project_code: None,
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .expect("login");
+
+        let local_dir = storage_root.join("projects/corrupt-proj");
+        workspace_store::save_workspace_with_options(
+            &local_dir,
+            &sample_project_envelope("corrupt-proj", "Corrupt Proj"),
+            None,
+            true,
+            None,
+        )
+        .expect("save corrupt-proj");
+        workspace_store::ensure_global_bank_set_file(&local_dir, None).expect("global set");
+        let local_rec = db
+            .upsert_mock_project(&MockProjectRecord {
+                id: "local-corrupt-proj".to_string(),
+                project_code: "corrupt-proj".to_string(),
+                name: "Corrupt Proj".to_string(),
+                relative_path: "projects/corrupt-proj".to_string(),
+                enabled: true,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                remote_server_url: Some(server_url),
+                remote_project_id: Some("remote-corrupt-uuid".to_string()),
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("insert corrupt-proj");
+
+        // Bypass write-time normalization to simulate a corrupted persisted SQLite baseline.
+        sqlx::query("UPDATE mock_projects SET last_sync_hashes_json = ? WHERE id = ?")
+            .bind("{corrupt-json")
+            .bind(&local_rec.id)
+            .execute(db.pool())
+            .await
+            .expect("corrupt baseline row");
+
+        let err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect_err("corrupt baseline must fail closed");
+        assert_eq!(err.code, "desktop.sync_corrupt_baseline");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 0);
 
         server_task.abort();
     }
