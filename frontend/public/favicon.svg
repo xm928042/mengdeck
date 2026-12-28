@@ -1,31 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="MengDeck">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="MengDeck">
   <defs>
-    <linearGradient id="bg-black" x1="48" y1="0" x2="48" y2="96" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bg-black" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#111214" />
       <stop offset="100%" stop-color="#000000" />
     </linearGradient>
-    <radialGradient id="top-sheen" cx="48" cy="2" r="64" gradientUnits="userSpaceOnUse">
+    <radialGradient id="top-sheen" cx="512" cy="12" r="696" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.07" />
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="rim" x1="48" y1="0" x2="48" y2="96" gradientUnits="userSpaceOnUse">
+    <linearGradient id="rim" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
       <stop offset="45%" stop-color="#ffffff" stop-opacity="0.08" />
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03" />
     </linearGradient>
     <clipPath id="sq-clip">
-      <rect width="96" height="96" rx="22" />
+      <path d="M 512 0 C 594.774 0, 679.027 -1.918, 761.604 2.851 C 828.84 6.735, 907.807 16.363, 957.722 66.278 C 1007.637 116.193, 1017.265 195.16, 1021.149 262.396 C 1025.918 344.973, 1024 429.226, 1024 512 C 1024 594.774, 1025.918 679.027, 1021.149 761.604 C 1017.265 828.84, 1007.637 907.807, 957.722 957.722 C 907.807 1007.637, 828.84 1017.265, 761.604 1021.149 C 679.027 1025.918, 594.774 1024, 512 1024 C 429.226 1024, 344.973 1025.918, 262.396 1021.149 C 195.16 1017.265, 116.193 1007.637, 66.278 957.722 C 16.363 907.807, 6.735 828.84, 2.851 761.604 C -1.918 679.027, 0 594.774, 0 512 C 0 429.226, -1.918 344.973, 2.851 262.396 C 6.735 195.16, 16.363 116.193, 66.278 66.278 C 116.193 16.363, 195.16 6.735, 262.396 2.851 C 344.973 -1.918, 429.226 0, 512 0 Z" />
     </clipPath>
   </defs>
 
-  <rect width="96" height="96" rx="22" fill="url(#bg-black)" />
+  <!-- Full-bleed zero-margin continuous-curvature n=5 squircle (touches 0..1024 on all 4 edges) -->
+  <path d="M 512 0 C 594.774 0, 679.027 -1.918, 761.604 2.851 C 828.84 6.735, 907.807 16.363, 957.722 66.278 C 1007.637 116.193, 1017.265 195.16, 1021.149 262.396 C 1025.918 344.973, 1024 429.226, 1024 512 C 1024 594.774, 1025.918 679.027, 1021.149 761.604 C 1017.265 828.84, 1007.637 907.807, 957.722 957.722 C 907.807 1007.637, 828.84 1017.265, 761.604 1021.149 C 679.027 1025.918, 594.774 1024, 512 1024 C 429.226 1024, 344.973 1025.918, 262.396 1021.149 C 195.16 1017.265, 116.193 1007.637, 66.278 957.722 C 16.363 907.807, 6.735 828.84, 2.851 761.604 C -1.918 679.027, 0 594.774, 0 512 C 0 429.226, -1.918 344.973, 2.851 262.396 C 6.735 195.16, 16.363 116.193, 66.278 66.278 C 116.193 16.363, 195.16 6.735, 262.396 2.851 C 344.973 -1.918, 429.226 0, 512 0 Z" fill="url(#bg-black)" />
   <g clip-path="url(#sq-clip)">
-    <rect width="96" height="96" fill="url(#top-sheen)" />
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#top-sheen)" />
   </g>
-  <rect x="0.75" y="0.75" width="94.5" height="94.5" rx="21.25" fill="none" stroke="url(#rim)" stroke-width="1.5" />
+  <path d="M 512 6 C 593.804 6, 677.07 4.104, 758.679 8.818 C 825.127 12.656, 903.169 22.172, 952.499 71.501 C 1001.828 120.831, 1011.344 198.873, 1015.182 265.321 C 1019.896 346.93, 1018 430.196, 1018 512 C 1018 593.804, 1019.896 677.07, 1015.182 758.679 C 1011.344 825.127, 1001.828 903.169, 952.499 952.499 C 903.169 1001.828, 825.127 1011.344, 758.679 1015.182 C 677.07 1019.896, 593.804 1018, 512 1018 C 430.196 1018, 346.93 1019.896, 265.321 1015.182 C 198.873 1011.344, 120.831 1001.828, 71.501 952.499 C 22.172 903.169, 12.656 825.127, 8.818 758.679 C 4.104 677.07, 6 593.804, 6 512 C 6 430.196, 4.104 346.93, 8.818 265.321 C 12.656 198.873, 22.172 120.831, 71.501 71.501 C 120.831 22.172, 198.873 12.656, 265.321 8.818 C 346.93 4.104, 430.196 6, 512 6 Z" fill="none" stroke="url(#rim)" stroke-width="12" />
 
-  <!-- Full-bleed V6-A twin battened-sail vessel + twin flowing waves mapped cleanly into 96x96 -->
-  <g fill="#ffffff" transform="translate(48 48) scale(0.116) translate(-515 -516)">
+  <!-- Proportionally scaled V6-A twin battened-sail vessel + twin flowing waves -->
+  <g id="mengdeck-mark" fill="#ffffff" transform="translate(512 512) scale(1.242718) translate(-509 -508)">
     <path d="M 424 222 C 470 256, 510 300, 538 346 C 472 336, 404 334, 336 340 C 362 292, 392 250, 424 222 Z" />
     <path d="M 322 372 C 398 362, 474 366, 542 384 C 546 418, 542 452, 530 484 C 452 470, 372 470, 294 484 C 300 444, 309 406, 322 372 Z" />
     <path d="M 286 516 C 368 500, 448 500, 520 516 C 510 546, 498 574, 484 598 C 414 588, 344 592, 274 606 C 276 574, 280 544, 286 516 Z" />
