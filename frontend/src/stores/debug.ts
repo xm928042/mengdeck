@@ -5,6 +5,7 @@ import type {
   ApiSpec,
   AssertionSpec,
   CaptureEntryDetail,
+  CapturedVarMutation,
   DebugGraphQlResult,
   DebugGrpcResult,
   DebugHistoryRecord,
@@ -22,6 +23,7 @@ import type {
   RequestExtractRuleSpec,
   RequestSettingsSpec,
   SavedRequestSpec,
+  ScenarioStepSpec,
   SchemaDiffResult,
   SseReceivedEvent,
   SseStreamResult,
@@ -693,12 +695,19 @@ export const useDebugStore = defineStore('debug', () => {
     workspaceId: string | null,
     envSlug: string | null,
     assertions?: AssertionSpec[],
-  ): Promise<void> {
+    options?: {
+      domain?: 'personal' | 'project' | null
+      preSteps?: ScenarioStepSpec[]
+      postSteps?: ScenarioStepSpec[]
+      targetSetSlugDefault?: string | null
+    },
+  ): Promise<CapturedVarMutation[]> {
     const state = ensureTabState(tabId)
     const reqId = bumpRequestSeq(tabId)
     state.running = true
     state.responseExpanded = true
     state.lastError = null
+    let persistedMutations: CapturedVarMutation[] = []
 
     try {
       const headers = rowsToRecord(state.headers)
@@ -715,10 +724,13 @@ export const useDebugStore = defineStore('debug', () => {
             state.bodyMode !== 'multipart' &&
             state.bodyMode !== 'binary'
           const body = isTextBody ? state.bodyText : null
+          const resolvedDomain =
+            options?.domain ?? (workspaceId ? 'project' : 'personal')
           const result = await client.debugExecuteHttp({
             request_id: requestId,
             workspace_id: workspaceId,
             env_slug: envSlug,
+            domain: resolvedDomain,
             method: state.method.toUpperCase() || 'GET',
             url: effectiveUrl,
             headers,
@@ -740,10 +752,23 @@ export const useDebugStore = defineStore('debug', () => {
             auto_decompress: state.settings.auto_decompress,
             assertions: assertions ?? [],
             extract_rules: cloneValue(state.extractRules),
+            ...(options?.preSteps && options.preSteps.length > 0
+              ? { pre_steps: cloneValue(options.preSteps) }
+              : {}),
+            ...(options?.postSteps && options.postSteps.length > 0
+              ? { post_steps: cloneValue(options.postSteps) }
+              : {}),
+            ...(options?.targetSetSlugDefault
+              ? { target_set_slug_default: options.targetSetSlugDefault }
+              : {}),
             record_history: true,
           })
-          if (!isCurrentRequest(tabId, state, reqId)) return
+          if (!isCurrentRequest(tabId, state, reqId)) return []
           state.httpResult = markRaw(result)
+          if (result.pre_steps_failed && result.error) {
+            state.lastError = result.error
+          }
+          persistedMutations = result.persisted_mutations ?? []
           state.activeResponseTab = 'body'
           pushConsoleEntry({
             id: requestId,
@@ -780,7 +805,7 @@ export const useDebugStore = defineStore('debug', () => {
             variables,
             headers,
           })
-          if (!isCurrentRequest(tabId, state, reqId)) return
+          if (!isCurrentRequest(tabId, state, reqId)) return []
           state.graphqlResult = markRaw(result)
           state.activeResponseTab = 'body'
           break
@@ -829,7 +854,7 @@ export const useDebugStore = defineStore('debug', () => {
               }
             },
           )
-          if (!isCurrentRequest(tabId, state, reqId)) return
+          if (!isCurrentRequest(tabId, state, reqId)) return []
           state.sseResult = markRaw(result)
           if (state.sseEvents.length === 0 && result.events.length > 0) {
             for (const ev of result.events) {
@@ -895,7 +920,7 @@ export const useDebugStore = defineStore('debug', () => {
               }
             },
           )
-          if (!isCurrentRequest(tabId, state, reqId)) return
+          if (!isCurrentRequest(tabId, state, reqId)) return []
           state.wsResult = markRaw(result)
           if (state.wsFrames.length === 0 && result.received_frames.length > 0) {
             for (const frame of result.received_frames) {
@@ -940,7 +965,7 @@ export const useDebugStore = defineStore('debug', () => {
             },
             workspaceId,
           )
-          if (!isCurrentRequest(tabId, state, reqId)) return
+          if (!isCurrentRequest(tabId, state, reqId)) return []
           state.grpcResult = markRaw(result)
           state.activeResponseTab = 'body'
           break
@@ -977,6 +1002,7 @@ export const useDebugStore = defineStore('debug', () => {
         state.activeRequestId = null
       }
     }
+    return persistedMutations
   }
 
   async function introspectGraphQl(

@@ -59,9 +59,21 @@ function findMatchingApiIndex(apis: ApiSpec[], entityKey: string): number {
   )
 }
 
+function extractDatasourceKey(entityKey: string, kind?: string): string | null {
+  if (entityKey.startsWith('bank_ds:')) {
+    return entityKey.slice('bank_ds:'.length)
+  }
+  if (kind === 'bank_datasource') {
+    const colonIdx = entityKey.indexOf(':')
+    return colonIdx >= 0 ? entityKey.slice(colonIdx + 1) : entityKey
+  }
+  return null
+}
+
 export function extractSyncEntity(
   project: SimMockProjectEnvelope | null | undefined,
   entityKey: string,
+  kind?: string,
 ): unknown {
   if (!project) return undefined
 
@@ -75,9 +87,9 @@ export function extractSyncEntity(
     return project.environments.find((env) => env.slug === slug)
   }
 
-  if (entityKey.startsWith('bank_datasource:')) {
-    const key = entityKey.slice('bank_datasource:'.length)
-    return project.bank.datasources.find((ds) => ds.key === key)
+  const dsKey = extractDatasourceKey(entityKey, kind)
+  if (dsKey !== null) {
+    return project.bank.datasources.find((ds) => ds.key === dsKey)
   }
 
   if (entityKey.startsWith('bank_set:')) {
@@ -122,15 +134,16 @@ export function extractSyncEntity(
 export function extractPersonalSyncEntity(
   space: PersonalSpaceEnvelope | null | undefined,
   entityKey: string,
+  kind?: string,
 ): unknown {
   if (!space) return undefined
   if (entityKey.startsWith('env:')) {
     const slug = entityKey.slice('env:'.length)
     return space.environments.find((env) => env.slug === slug)
   }
-  if (entityKey.startsWith('bank_datasource:')) {
-    const key = entityKey.slice('bank_datasource:'.length)
-    return space.bank.datasources.find((ds) => ds.key === key)
+  const dsKey = extractDatasourceKey(entityKey, kind)
+  if (dsKey !== null) {
+    return space.bank.datasources.find((ds) => ds.key === dsKey)
   }
   if (entityKey.startsWith('bank_set:')) {
     const slug = entityKey.slice('bank_set:'.length)
@@ -323,6 +336,7 @@ function applyRemoteEntityToMerged(
   merged: SimMockProjectEnvelope,
   remoteProject: SimMockProjectEnvelope,
   entityKey: string,
+  kind?: string,
 ): void {
   if (entityKey.startsWith('dir:')) {
     const targetDir = entityKey.slice('dir:'.length)
@@ -354,10 +368,10 @@ function applyRemoteEntityToMerged(
     return
   }
 
-  if (entityKey.startsWith('bank_datasource:')) {
-    const key = entityKey.slice('bank_datasource:'.length)
-    const remoteDs = remoteProject.bank.datasources.find((ds) => ds.key === key)
-    const localIdx = merged.bank.datasources.findIndex((ds) => ds.key === key)
+  const dsKey = extractDatasourceKey(entityKey, kind)
+  if (dsKey !== null) {
+    const remoteDs = remoteProject.bank.datasources.find((ds) => ds.key === dsKey)
+    const localIdx = merged.bank.datasources.findIndex((ds) => ds.key === dsKey)
     if (remoteDs) {
       const cloned = cloneValue(remoteDs)
       if (localIdx >= 0) merged.bank.datasources.splice(localIdx, 1, cloned)
@@ -477,14 +491,14 @@ export function applySyncMerge(
 
   for (const item of plan.items) {
     if (item.status === 'remote_modified') {
-      applyRemoteEntityToMerged(mergedProject, remoteProject, item.entity_key)
+      applyRemoteEntityToMerged(mergedProject, remoteProject, item.entity_key, item.kind)
       acknowledgedKeys.push(item.entity_key)
     } else if (item.status === 'converged') {
       acknowledgedKeys.push(item.entity_key)
     } else if (item.status === 'conflict') {
       const choice = resolutions[item.entity_key]
       if (choice === 'accept_remote') {
-        applyRemoteEntityToMerged(mergedProject, remoteProject, item.entity_key)
+        applyRemoteEntityToMerged(mergedProject, remoteProject, item.entity_key, item.kind)
         acknowledgedKeys.push(item.entity_key)
       } else if (choice === 'keep_local') {
         acknowledgedKeys.push(item.entity_key)

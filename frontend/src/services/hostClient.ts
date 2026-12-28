@@ -26,7 +26,10 @@ import {
   EVENT_CAPTURE_STATUS_CHANGED,
   EVENT_MENU_ACTION,
   EVENT_MOCK_TRAFFIC,
+  EVENT_STORAGE_ROOT_CHANGED,
   EVENT_WORKSPACE_CHANGED,
+  type AuthSecretStoreAndBindRequest,
+  type AuthSecretStoreAndBindResponse,
   type CaInfo,
   type CaTrustState,
   type BreakpointScope,
@@ -57,6 +60,7 @@ import {
   type CloudProjectListResponse,
   type CsvAssetPreview,
   type DataSourceHealthReport,
+  type DataSourceSpec,
   type DebugGraphQlRequest,
   type DebugGraphQlResult,
   type DebugGrpcCommandRequest,
@@ -79,6 +83,7 @@ import {
   type ExtractedVarOutcome,
   type FileFilterArg,
   type ImportOptions,
+  type KeyringStatus,
   type LoadReportComparison,
   type LoadReportSummaryRow,
   type LoadStartReceipt,
@@ -87,11 +92,14 @@ import {
   type MetricDelta,
   type MockProjectCreateParams,
   type MockProjectSummary,
+  type MockProjectSyncStatus,
   type MockServerStatus,
   type PasswordLoginRequest,
   type PersonalBankSetsSnapshot,
+  type PersonalDatasourcesSnapshot,
   type PersonalEnvsSnapshot,
   type PersonalRequestsSnapshot,
+  type PersonalSyncApplyPullResponse,
   type PersonalSyncPlanResponse,
   type PersonalSyncPushOutcome,
   type PersonalSyncPushRequest,
@@ -110,6 +118,7 @@ import {
   type SchemaDiffRequest,
   type SchemaDiffResult,
   type SearchIndexEntry,
+  type SecretSlotDescriptor,
   type ServerProfileSummary,
   type SseReceivedEvent,
   type SseStreamResult,
@@ -125,6 +134,7 @@ import {
   type TrayServiceSummary,
   type UnifiedGatewayStatus,
   type UnlistenFn,
+  type VaultMigrationReport,
   type WorkspaceFolderInspection,
   type WorkspaceRecord,
   type WorkspaceReloadNotification,
@@ -207,11 +217,17 @@ export const HOST_IPC_COMMANDS = {
   syncPull: 'sync_pull',
   syncPush: 'sync_push',
   syncCommitResolution: 'sync_commit_resolution',
-  // Credentials (4 canonical)
+  // Credentials (7 canonical + keyring diagnostics & auth bind)
   secretSet: 'secret_set',
   secretDelete: 'secret_delete',
+  secretSetSlot: 'secret_set_slot',
+  secretHasSlot: 'secret_has_slot',
+  secretDeleteSlot: 'secret_delete_slot',
   secretListKeys: 'secret_list_keys',
   secretHas: 'secret_has',
+  keyringGetStatus: 'keyring_get_status',
+  keyringMigrateFallbackToOs: 'keyring_migrate_fallback_to_os',
+  authSecretStoreAndBind: 'auth_secret_store_and_bind',
   // Platform, Window, Dialog & Tray (10)
   getPlatformInfo: 'get_platform_info',
   setWindowThemeBg: 'set_window_theme_bg',
@@ -271,6 +287,7 @@ export const HOST_IPC_COMMANDS = {
   // Storage Root, Unified Multi-Project Gateway & Personal Domain (21)
   storageGetStatus: 'storage_get_status',
   storageChangeRoot: 'storage_change_root',
+  storageResetToDefault: 'storage_reset_to_default',
   gatewayStart: 'gateway_start',
   gatewayStop: 'gateway_stop',
   gatewayStatus: 'gateway_status',
@@ -280,6 +297,9 @@ export const HOST_IPC_COMMANDS = {
   mockProjectToggleGateway: 'mock_project_toggle_gateway',
   mockProjectSetStandalone: 'mock_project_set_standalone',
   mockProjectImportLegacy: 'mock_project_import_legacy',
+  mockProjectDelete: 'mock_project_delete',
+  suggestAvailablePort: 'suggest_available_port',
+  mockProjectSyncStatuses: 'mock_project_sync_statuses',
   personalEnvList: 'personal_env_list',
   personalEnvSave: 'personal_env_save',
   personalEnvDelete: 'personal_env_delete',
@@ -287,9 +307,18 @@ export const HOST_IPC_COMMANDS = {
   personalBankSetSave: 'personal_bank_set_save',
   personalBankSetDelete: 'personal_bank_set_delete',
   personalBankOpRun: 'personal_bank_op_run',
+  personalBankDatasourceList: 'personal_bank_datasource_list',
+  personalBankDatasourceSave: 'personal_bank_datasource_save',
+  personalBankDatasourceDelete: 'personal_bank_datasource_delete',
+  personalBankDatasourceTest: 'personal_bank_datasource_test',
   personalRequestList: 'personal_request_list',
   personalRequestSave: 'personal_request_save',
   personalRequestDelete: 'personal_request_delete',
+  personalRequestSaveDirectories: 'personal_request_save_directories',
+  personalRequestSaveBatch: 'personal_request_save_batch',
+  personalRequestDirectoryCreate: 'personal_request_directory_create',
+  personalRequestDirectoryRename: 'personal_request_directory_rename',
+  personalRequestDirectoryDelete: 'personal_request_directory_delete',
   // Team Server Profiles, PKCE Auth, Cloud Projects & Personal Sync (13)
   serverProfileList: 'server_profile_list',
   serverProfileActivate: 'server_profile_activate',
@@ -302,6 +331,7 @@ export const HOST_IPC_COMMANDS = {
   cloudProjectList: 'cloud_project_list',
   cloudProjectPull: 'cloud_project_pull',
   localProjectPublish: 'local_project_publish',
+  personalSyncApplyPull: 'personal_sync_apply_pull',
   personalSyncPullPlan: 'personal_sync_pull_plan',
   personalSyncCommitPush: 'personal_sync_commit_push',
 } as const
@@ -1436,6 +1466,7 @@ export function createBrowserDemoTransport(): HostTransport {
     ],
   ])
   const demoPersonalRequests = new Map<string, SavedRequestSpec>()
+  const demoPersonalDatasources = new Map<string, DataSourceSpec>()
   const demoPersonalDirectories: string[] = []
   const demoServerProfiles = new Map<string, ServerProfileSummary>()
   const demoPkceSessions = new Map<string, PkceSessionStatus>()
@@ -3455,12 +3486,132 @@ export function createBrowserDemoTransport(): HostTransport {
         return Boolean(secretsVault.get(scope)?.has(key))
       }
 
+      case HOST_IPC_COMMANDS.secretSetSlot: {
+        const slot = args.slot as SecretSlotDescriptor | undefined
+        const value = String(args.value ?? '')
+        if (!slot || slot.kind === 'server_profile') {
+          throw hostError('desktop.forbidden_secret_scope', '禁止通过 secret_set_slot 写入 server_profile 槽位', 'Writing to server_profile slot is forbidden')
+        }
+        const scope =
+          slot.kind === 'env'
+            ? `${slot.domain}/env/${slot.project_code ? `${slot.project_code}/` : ''}${slot.env_slug}`
+            : slot.kind === 'bank_set'
+              ? `${slot.domain}/bank-set/${slot.project_code ? `${slot.project_code}/` : ''}${slot.set_slug}`
+              : `${slot.domain}/ds/${slot.project_code ? `${slot.project_code}/` : ''}${slot.datasource_key}`
+        const key = slot.kind === 'datasource' ? 'password' : slot.var_key
+        let bucket = secretsVault.get(scope)
+        if (!bucket) {
+          bucket = new Map<string, string>()
+          secretsVault.set(scope, bucket)
+        }
+        bucket.set(key, value)
+        return false
+      }
+
+      case HOST_IPC_COMMANDS.secretHasSlot: {
+        const slot = args.slot as SecretSlotDescriptor | undefined
+        if (!slot) return false
+        const scope =
+          slot.kind === 'server_profile'
+            ? `server-profile/${slot.profile_id}`
+            : slot.kind === 'env'
+              ? `${slot.domain}/env/${slot.project_code ? `${slot.project_code}/` : ''}${slot.env_slug}`
+              : slot.kind === 'bank_set'
+                ? `${slot.domain}/bank-set/${slot.project_code ? `${slot.project_code}/` : ''}${slot.set_slug}`
+                : `${slot.domain}/ds/${slot.project_code ? `${slot.project_code}/` : ''}${slot.datasource_key}`
+        const key = slot.kind === 'datasource' ? 'password' : slot.kind === 'server_profile' ? 'token' : slot.var_key
+        return Boolean(secretsVault.get(scope)?.has(key))
+      }
+
+      case HOST_IPC_COMMANDS.secretDeleteSlot: {
+        const slot = args.slot as SecretSlotDescriptor | undefined
+        if (!slot || slot.kind === 'server_profile') {
+          throw hostError('desktop.forbidden_secret_scope', '禁止通过 secret_delete_slot 删除 server_profile 槽位', 'Deleting server_profile slot is forbidden')
+        }
+        const scope =
+          slot.kind === 'env'
+            ? `${slot.domain}/env/${slot.project_code ? `${slot.project_code}/` : ''}${slot.env_slug}`
+            : slot.kind === 'bank_set'
+              ? `${slot.domain}/bank-set/${slot.project_code ? `${slot.project_code}/` : ''}${slot.set_slug}`
+              : `${slot.domain}/ds/${slot.project_code ? `${slot.project_code}/` : ''}${slot.datasource_key}`
+        const key = slot.kind === 'datasource' ? 'password' : slot.var_key
+        secretsVault.get(scope)?.delete(key)
+        return undefined
+      }
+
       case HOST_IPC_COMMANDS.getPlatformInfo: {
         const info: PlatformInfo = {
           os: detectPlatformOs(),
           keyring_fallback_active: true,
+          keyring_backend: 'encrypted_file_fallback',
+          keychain_locked: false,
         }
         return info
+      }
+
+      case HOST_IPC_COMMANDS.keyringGetStatus: {
+        let count = 0
+        for (const bucket of secretsVault.values()) {
+          count += bucket.size
+        }
+        return {
+          backend: 'encrypted_file_fallback',
+          fallback_active: true,
+          keychain_locked: false,
+          fallback_secret_count: count,
+          last_os_error: null,
+        } satisfies KeyringStatus
+      }
+
+      case HOST_IPC_COMMANDS.keyringMigrateFallbackToOs: {
+        return {
+          migrated_count: 0,
+          remaining_fallback_count: 0,
+          warnings: ['Browser preview mode does not provide an OS keychain.'],
+        } satisfies VaultMigrationReport
+      }
+
+      case HOST_IPC_COMMANDS.authSecretStoreAndBind: {
+        const input = args.input as AuthSecretStoreAndBindRequest
+        const sanitizedKey = String(input?.preferred_key ?? 'AUTH_SECRET')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'AUTH_SECRET'
+        const domain = input?.domain === 'project' ? 'project' : 'personal'
+        const envSlug = input?.env_slug?.trim() || (domain === 'personal' ? 'local-default' : 'local-mock')
+        const scope = `${domain}/env/${envSlug}`
+        let bucket = secretsVault.get(scope)
+        if (!bucket) {
+          bucket = new Map<string, string>()
+          secretsVault.set(scope, bucket)
+        }
+        bucket.set(sanitizedKey, String(input?.secret_value ?? ''))
+        if (domain === 'personal') {
+          const existingEnv = demoPersonalEnvs.get(envSlug) ?? {
+            slug: envSlug,
+            name: envSlug,
+            scope: 'local' as const,
+            is_default: true,
+            variables: [],
+          }
+          if (!existingEnv.variables.some((v) => v.key === sanitizedKey)) {
+            existingEnv.variables.push({
+              key: sanitizedKey,
+              default_value: null,
+              is_secret: true,
+              description: input?.description ?? '',
+            })
+          }
+          demoPersonalEnvs.set(envSlug, existingEnv)
+        }
+        return {
+          var_key: sanitizedKey,
+          expression: `\${env.${sanitizedKey}}`,
+          domain,
+          env_slug: envSlug,
+          secret_ref: `keychain://simmock/${scope}/${sanitizedKey}`,
+        } satisfies AuthSecretStoreAndBindResponse
       }
 
       case HOST_IPC_COMMANDS.setWindowThemeBg:
@@ -4104,7 +4255,20 @@ export function createBrowserDemoTransport(): HostTransport {
           initialized: true,
           used_fallback: false,
           notice: null,
+          skipped_symlinks: [],
         }
+        emitDemo(EVENT_STORAGE_ROOT_CHANGED, cloneDeep(demoStorageStatus))
+        return cloneDeep(demoStorageStatus)
+      }
+      case HOST_IPC_COMMANDS.storageResetToDefault: {
+        demoStorageStatus = {
+          root: '/Users/demo/Documents/MengDeck',
+          initialized: true,
+          used_fallback: false,
+          notice: null,
+          skipped_symlinks: [],
+        }
+        emitDemo(EVENT_STORAGE_ROOT_CHANGED, cloneDeep(demoStorageStatus))
         return cloneDeep(demoStorageStatus)
       }
       case HOST_IPC_COMMANDS.gatewayStart: {
@@ -4346,9 +4510,124 @@ export function createBrowserDemoTransport(): HostTransport {
           parse_errors: [],
         } satisfies PersonalRequestsSnapshot
       }
+      case HOST_IPC_COMMANDS.mockProjectDelete: {
+        const id = String(args.projectRecordId ?? '').trim()
+        return demoMockProjects.delete(id)
+      }
+      case HOST_IPC_COMMANDS.suggestAvailablePort: {
+        const preferred = typeof args.preferred === 'number' && args.preferred > 0 ? Math.round(args.preferred) : 9000
+        return preferred === 9000 ? 9001 : preferred + 1
+      }
+      case HOST_IPC_COMMANDS.mockProjectSyncStatuses: {
+        return Array.from(demoMockProjects.values()).map((item) => ({
+          id: item.record.id,
+          project_code: item.record.project_code,
+          local_route_slug: item.record.local_route_slug || item.record.project_code,
+          remote_server_url: item.record.remote_server_url,
+          remote_project_id: item.record.remote_project_id,
+          has_baseline: item.record.last_sync_hashes_json !== '{}',
+          synced_entity_count: 0,
+          is_dirty: false,
+          dirty_count: 0,
+        })) satisfies MockProjectSyncStatus[]
+      }
+      case HOST_IPC_COMMANDS.personalBankDatasourceList: {
+        return {
+          datasources: Array.from(demoPersonalDatasources.values()).map((ds) => cloneDeep(ds)),
+          parse_errors: [],
+        } satisfies PersonalDatasourcesSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalBankDatasourceSave: {
+        const ds = cloneDeep(args.datasource as DataSourceSpec)
+        if (!ds?.key?.trim()) {
+          throw hostError('desktop.invalid_input', '数据源键名不能为空', 'Datasource key must not be empty')
+        }
+        demoPersonalDatasources.set(ds.key, ds)
+        return cloneDeep(ds)
+      }
+      case HOST_IPC_COMMANDS.personalBankDatasourceDelete: {
+        const key = String(args.key ?? '').trim()
+        return demoPersonalDatasources.delete(key)
+      }
+      case HOST_IPC_COMMANDS.personalBankDatasourceTest: {
+        const key = String(args.key ?? '').trim()
+        const ds = demoPersonalDatasources.get(key)
+        return {
+          datasource_key: key,
+          db_type: ds?.db_type ?? 'sqlite',
+          ok: Boolean(ds),
+          latency_ms: 2,
+        } satisfies DataSourceHealthReport
+      }
       case HOST_IPC_COMMANDS.personalRequestDelete: {
         const id = String(args.id ?? '').trim()
         return demoPersonalRequests.delete(id)
+      }
+      case HOST_IPC_COMMANDS.personalRequestSaveDirectories: {
+        const dirs = Array.isArray(args.directories) ? (args.directories as string[]) : []
+        demoPersonalDirectories.splice(0, demoPersonalDirectories.length, ...dirs)
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+          parse_errors: [],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestSaveBatch: {
+        const reqs = Array.isArray(args.requests) ? (args.requests as SavedRequestSpec[]) : []
+        const dirs = Array.isArray(args.directories) ? (args.directories as string[]) : []
+        for (const r of reqs) {
+          if (r?.id?.trim()) demoPersonalRequests.set(r.id, cloneDeep(r))
+        }
+        demoPersonalDirectories.splice(0, demoPersonalDirectories.length, ...dirs)
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+          parse_errors: [],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestDirectoryCreate: {
+        const dirPath = String(args.path ?? '').trim().replace(/^\/+|\/+$/g, '')
+        if (dirPath && !demoPersonalDirectories.includes(dirPath)) {
+          demoPersonalDirectories.push(dirPath)
+        }
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+          parse_errors: [],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestDirectoryRename: {
+        const oldPath = String(args.oldPath ?? '').trim().replace(/^\/+|\/+$/g, '')
+        const newPath = String(args.newPath ?? '').trim().replace(/^\/+|\/+$/g, '')
+        const rewrite = (p: string) => (p === oldPath ? newPath : p.startsWith(`${oldPath}/`) ? `${newPath}${p.slice(oldPath.length)}` : p)
+        const nextDirs = Array.from(new Set(demoPersonalDirectories.map(rewrite)))
+        demoPersonalDirectories.splice(0, demoPersonalDirectories.length, ...nextDirs)
+        for (const req of demoPersonalRequests.values()) {
+          req.directory_path = rewrite(req.directory_path)
+        }
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+          parse_errors: [],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestDirectoryDelete: {
+        const target = String(args.path ?? '').trim().replace(/^\/+|\/+$/g, '')
+        const deleteRequests = Boolean(args.deleteRequests)
+        const keepDirs = demoPersonalDirectories.filter((d) => d !== target && !d.startsWith(`${target}/`))
+        demoPersonalDirectories.splice(0, demoPersonalDirectories.length, ...keepDirs)
+        const parent = target.includes('/') ? target.slice(0, target.lastIndexOf('/')) : ''
+        for (const [id, req] of Array.from(demoPersonalRequests.entries())) {
+          if (req.directory_path === target || req.directory_path.startsWith(`${target}/`)) {
+            if (deleteRequests) demoPersonalRequests.delete(id)
+            else req.directory_path = parent
+          }
+        }
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+          parse_errors: [],
+        } satisfies PersonalRequestsSnapshot
       }
       case HOST_IPC_COMMANDS.serverProfileList: {
         return Array.from(demoServerProfiles.values()).map((p) => cloneDeep(p))
@@ -4521,6 +4800,24 @@ export function createBrowserDemoTransport(): HostTransport {
           remote_base_hashes: {},
           remote_revision: 'demo-rev-0',
         } satisfies PersonalSyncPlanResponse
+      }
+      case HOST_IPC_COMMANDS.personalSyncApplyPull: {
+        const active = Array.from(demoServerProfiles.values()).find((p) => p.is_active)
+        if (!active) {
+          throw hostError('desktop.unauthorized', '请先登录服务端账号', 'Please sign in to a server account first')
+        }
+        return {
+          profile_id: active.id,
+          server_url: active.server_url,
+          applied: true,
+          conflicts: [],
+          actions: {},
+          applied_upserts: [],
+          applied_deletes: [],
+          base_hashes: {},
+          revision: 'demo-rev-0',
+          space: null,
+        } satisfies PersonalSyncApplyPullResponse
       }
       case HOST_IPC_COMMANDS.personalSyncCommitPush: {
         const active = Array.from(demoServerProfiles.values()).find((p) => p.is_active)
@@ -4888,10 +5185,12 @@ export class HostClient {
     workspaceId: string | null,
     envSlug: string | null,
     items: ExtractedVarApplyItem[],
+    domain?: 'personal' | 'project' | null,
   ): Promise<ExtractedVarOutcome[]> {
     return this.invoke<ExtractedVarOutcome[]>(HOST_IPC_COMMANDS.debugApplyExtractedVars, {
       workspaceId,
       envSlug,
+      ...(domain ? { domain } : {}),
       items,
     })
   }
@@ -5119,12 +5418,40 @@ export class HostClient {
     return this.invoke<void>(HOST_IPC_COMMANDS.secretDelete, { scope, key })
   }
 
+  secretSetSlot(slot: SecretSlotDescriptor, value: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.secretSetSlot, { slot, value })
+  }
+
+  secretHasSlot(slot: SecretSlotDescriptor): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.secretHasSlot, { slot })
+  }
+
+  secretDeleteSlot(slot: SecretSlotDescriptor): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.secretDeleteSlot, { slot })
+  }
+
   secretListKeys(scope: string): Promise<string[]> {
     return this.invoke<string[]>(HOST_IPC_COMMANDS.secretListKeys, { scope })
   }
 
   secretHas(scope: string, key: string): Promise<boolean> {
     return this.invoke<boolean>(HOST_IPC_COMMANDS.secretHas, { scope, key })
+  }
+
+  keyringGetStatus(): Promise<KeyringStatus> {
+    return this.invoke<KeyringStatus>(HOST_IPC_COMMANDS.keyringGetStatus)
+  }
+
+  keyringMigrateFallbackToOs(): Promise<VaultMigrationReport> {
+    return this.invoke<VaultMigrationReport>(HOST_IPC_COMMANDS.keyringMigrateFallbackToOs)
+  }
+
+  authSecretStoreAndBind(
+    input: AuthSecretStoreAndBindRequest,
+  ): Promise<AuthSecretStoreAndBindResponse> {
+    return this.invoke<AuthSecretStoreAndBindResponse>(HOST_IPC_COMMANDS.authSecretStoreAndBind, {
+      input,
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -5207,6 +5534,16 @@ export class HostClient {
       return () => {}
     }
     return transport.listen<MenuActionEvent>(EVENT_MENU_ACTION, handler)
+  }
+
+  async onStorageRootChanged(
+    handler: (status: StorageStatus) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<StorageStatus>(EVENT_STORAGE_ROOT_CHANGED, handler)
   }
 
   // ---------------------------------------------------------------------------
@@ -5473,6 +5810,10 @@ export class HostClient {
     })
   }
 
+  storageResetToDefault(): Promise<StorageStatus> {
+    return this.invoke<StorageStatus>(HOST_IPC_COMMANDS.storageResetToDefault)
+  }
+
   gatewayStart(portOverride?: number | null): Promise<UnifiedGatewayStatus> {
     return this.invoke<UnifiedGatewayStatus>(HOST_IPC_COMMANDS.gatewayStart, {
       portOverride: portOverride ?? null,
@@ -5531,12 +5872,37 @@ export class HostClient {
     })
   }
 
+  mockProjectDelete(projectRecordId: string, deleteFiles: boolean): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.mockProjectDelete, {
+      projectRecordId,
+      deleteFiles,
+    })
+  }
+
+  suggestAvailablePort(preferred?: number | null): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.suggestAvailablePort, {
+      preferred: preferred ?? null,
+    })
+  }
+
+  mockProjectSyncStatuses(): Promise<MockProjectSyncStatus[]> {
+    return this.invoke<MockProjectSyncStatus[]>(HOST_IPC_COMMANDS.mockProjectSyncStatuses)
+  }
+
   personalEnvList(): Promise<PersonalEnvsSnapshot> {
     return this.invoke<PersonalEnvsSnapshot>(HOST_IPC_COMMANDS.personalEnvList)
   }
 
-  personalEnvSave(env: EnvironmentSpec): Promise<EnvironmentSpec> {
-    return this.invoke<EnvironmentSpec>(HOST_IPC_COMMANDS.personalEnvSave, { env })
+  personalEnvSave(
+    env: EnvironmentSpec,
+    previousSlug?: string | null,
+    renamedKeys?: Record<string, string> | null,
+  ): Promise<EnvironmentSpec> {
+    return this.invoke<EnvironmentSpec>(HOST_IPC_COMMANDS.personalEnvSave, {
+      env,
+      ...(previousSlug ? { previousSlug } : {}),
+      ...(renamedKeys && Object.keys(renamedKeys).length > 0 ? { renamedKeys } : {}),
+    })
   }
 
   personalEnvDelete(slug: string): Promise<boolean> {
@@ -5547,12 +5913,44 @@ export class HostClient {
     return this.invoke<PersonalBankSetsSnapshot>(HOST_IPC_COMMANDS.personalBankSetList)
   }
 
-  personalBankSetSave(set: BankVariableSetSpec): Promise<BankVariableSetSpec> {
-    return this.invoke<BankVariableSetSpec>(HOST_IPC_COMMANDS.personalBankSetSave, { set })
+  personalBankSetSave(
+    set: BankVariableSetSpec,
+    previousSlug?: string | null,
+    renamedKeys?: Record<string, string> | null,
+  ): Promise<BankVariableSetSpec> {
+    return this.invoke<BankVariableSetSpec>(HOST_IPC_COMMANDS.personalBankSetSave, {
+      set,
+      ...(previousSlug ? { previousSlug } : {}),
+      ...(renamedKeys && Object.keys(renamedKeys).length > 0 ? { renamedKeys } : {}),
+    })
   }
 
   personalBankSetDelete(slug: string): Promise<boolean> {
     return this.invoke<boolean>(HOST_IPC_COMMANDS.personalBankSetDelete, { slug })
+  }
+
+  personalBankDatasourceList(): Promise<PersonalDatasourcesSnapshot> {
+    return this.invoke<PersonalDatasourcesSnapshot>(HOST_IPC_COMMANDS.personalBankDatasourceList)
+  }
+
+  personalBankDatasourceSave(
+    datasource: DataSourceSpec,
+    password?: string | null,
+  ): Promise<DataSourceSpec> {
+    return this.invoke<DataSourceSpec>(HOST_IPC_COMMANDS.personalBankDatasourceSave, {
+      datasource,
+      password: password ?? null,
+    })
+  }
+
+  personalBankDatasourceDelete(key: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.personalBankDatasourceDelete, { key })
+  }
+
+  personalBankDatasourceTest(key: string): Promise<DataSourceHealthReport> {
+    return this.invoke<DataSourceHealthReport>(HOST_IPC_COMMANDS.personalBankDatasourceTest, {
+      key,
+    })
   }
 
   personalBankOpRun(
@@ -5581,6 +5979,48 @@ export class HostClient {
 
   personalRequestDelete(id: string): Promise<boolean> {
     return this.invoke<boolean>(HOST_IPC_COMMANDS.personalRequestDelete, { id })
+  }
+
+  personalRequestSaveDirectories(directories: string[]): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestSaveDirectories, {
+      directories,
+    })
+  }
+
+  personalRequestSaveBatch(
+    requests: SavedRequestSpec[],
+    directories: string[],
+  ): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestSaveBatch, {
+      requests,
+      directories,
+    })
+  }
+
+  personalRequestDirectoryCreate(path: string): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestDirectoryCreate, {
+      path,
+    })
+  }
+
+  personalRequestDirectoryRename(
+    oldPath: string,
+    newPath: string,
+  ): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestDirectoryRename, {
+      oldPath,
+      newPath,
+    })
+  }
+
+  personalRequestDirectoryDelete(
+    path: string,
+    deleteRequests?: boolean,
+  ): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestDirectoryDelete, {
+      path,
+      deleteRequests: Boolean(deleteRequests),
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -5641,6 +6081,10 @@ export class HostClient {
     return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.localProjectPublish, {
       projectId,
     })
+  }
+
+  personalSyncApplyPull(): Promise<PersonalSyncApplyPullResponse> {
+    return this.invoke<PersonalSyncApplyPullResponse>(HOST_IPC_COMMANDS.personalSyncApplyPull)
   }
 
   personalSyncPullPlan(): Promise<PersonalSyncPlanResponse> {

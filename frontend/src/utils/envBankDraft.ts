@@ -13,7 +13,14 @@ import type {
 const ENV_SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/
 const ENTITY_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
 const BANK_SET_SLUG_RE = /^[a-z_][a-z0-9_]*$/
+const BANK_VAR_SYMBOL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+/** Validates a Data Bank variable symbol usable in `${vars.<set>.<symbol>}`. */
+export function isValidBankVarSymbol(symbol: string): boolean {
+  const trimmed = symbol.trim()
+  return trimmed.length > 0 && trimmed.length <= 128 && BANK_VAR_SYMBOL_RE.test(trimmed)
+}
 
 /** Reserved variable set slugs mirroring `BANK_SET_RESERVED_SLUGS` in `simmock-protocol`. */
 export const BANK_SET_RESERVED_SLUGS: readonly string[] = [
@@ -124,6 +131,50 @@ export function envSecretScope(slug: string): string {
   return `env/${slug}`
 }
 
+export function buildEnvSecretSlot(params: {
+  domain: 'personal' | 'project'
+  projectCode?: string | null
+  envSlug: string
+  varKey: string
+}): import('../types/host.ts').SecretSlotDescriptor {
+  return {
+    kind: 'env',
+    domain: params.domain,
+    ...(params.domain === 'project' ? { project_code: params.projectCode ?? null } : {}),
+    env_slug: params.envSlug.trim(),
+    var_key: params.varKey.trim(),
+  }
+}
+
+export function buildBankSetSecretSlot(params: {
+  domain: 'personal' | 'project'
+  projectCode?: string | null
+  setSlug: string
+  varKey: string
+}): import('../types/host.ts').SecretSlotDescriptor {
+  return {
+    kind: 'bank_set',
+    domain: params.domain,
+    ...(params.domain === 'project' ? { project_code: params.projectCode ?? null } : {}),
+    set_slug: params.setSlug.trim() || 'global',
+    var_key: params.varKey.trim(),
+  }
+}
+
+export function buildDatasourceSecretSlot(params: {
+  domain: 'personal' | 'project'
+  projectCode?: string | null
+  datasourceKey: string
+}): import('../types/host.ts').SecretSlotDescriptor {
+  return {
+    kind: 'datasource',
+    domain: params.domain,
+    ...(params.domain === 'project' ? { project_code: params.projectCode ?? null } : {}),
+    datasource_key: params.datasourceKey.trim(),
+  }
+}
+
+/** @deprecated Legacy flat `bank` slot — use `buildBankSetSecretSlot` + `secret_set_slot`. */
 export function bankVarSecretScope(): string {
   return 'bank'
 }
@@ -134,9 +185,19 @@ export function bankSetSecretScope(setSlug: string): string {
   return `bank-set/${clean}`
 }
 
-export function defaultDatasourceSecretRef(dsKey: string): string {
+export function defaultDatasourceSecretRef(
+  dsKey: string,
+  domain: 'personal' | 'project' = 'project',
+  projectCode?: string | null,
+): string {
   const cleanKey = dsKey.trim() || 'default'
-  return `keychain://simmock/bank/${cleanKey}/password`
+  if (domain === 'personal') {
+    return `keychain://simmock/personal/ds/${cleanKey}/password`
+  }
+  const cleanCode = projectCode?.trim()
+  return cleanCode
+    ? `keychain://simmock/project/${cleanCode}/ds/${cleanKey}/password`
+    : `keychain://simmock/bank/${cleanKey}/password`
 }
 
 export function defaultSyncTokenSecretRef(projectCode?: string | null): string {

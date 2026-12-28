@@ -105,6 +105,7 @@ export const EVENT_MENU_ACTION = 'desktop:menu-action' as const
 export const EVENT_CAPTURE_ENTRY_BATCH = 'capture://entry-batch' as const
 export const EVENT_CAPTURE_STATUS_CHANGED = 'capture://status-changed' as const
 export const EVENT_CAPTURE_INTERCEPT_PENDING = 'capture://intercept-pending' as const
+export const EVENT_STORAGE_ROOT_CHANGED = 'storage:root-changed' as const
 
 export interface MenuActionEvent {
   action: string
@@ -385,6 +386,9 @@ export interface WorkspaceSnapshot {
   mock_status: MockServerStatus | null
   requests: SavedRequestSpec[]
   request_directories: string[]
+  standalone_port?: number | null
+  standalone_keep_prefix?: boolean
+  hot_reloaded?: boolean
 }
 
 export interface MockServerStatus {
@@ -512,6 +516,7 @@ export interface ExtractedVarApplyItem {
   variable_name: string
   value: string
   save_as_secret: boolean
+  persist_to_env_file?: boolean
 }
 
 export interface DebugHistoryRecord {
@@ -559,8 +564,18 @@ export interface DebugHttpRequest {
   auto_decompress?: boolean
   assertions?: AssertionSpec[]
   extract_rules?: RequestExtractRuleSpec[]
+  pre_steps?: ScenarioStepSpec[]
+  post_steps?: ScenarioStepSpec[]
+  domain?: 'personal' | 'project' | null
+  target_set_slug_default?: string | null
   record_history?: boolean
   extra_vars?: Record<string, JsonValue>
+}
+
+export interface CapturedVarMutation {
+  target_set_slug: string
+  key: string
+  value: JsonValue
 }
 
 export interface DebugHttpResult {
@@ -581,6 +596,11 @@ export interface DebugHttpResult {
   assertions_passed: boolean
   resolved_request?: ResolvedHttpRequestSnapshot
   extracted_vars?: ExtractedVarOutcome[]
+  pre_steps_failed?: boolean
+  pre_step_outcomes?: StepExecutionOutcome[]
+  post_step_outcomes?: StepExecutionOutcome[]
+  persisted_mutations?: CapturedVarMutation[]
+  error?: DesktopHostError | null
 }
 
 export interface DebugGraphQlRequest {
@@ -1013,6 +1033,65 @@ export type PlatformOs = 'macos' | 'windows' | 'linux'
 export interface PlatformInfo {
   os: PlatformOs
   keyring_fallback_active: boolean
+  keyring_backend?: string
+  keychain_locked?: boolean
+}
+
+export type SecretSlotDescriptor =
+  | {
+      kind: 'env'
+      domain: 'personal' | 'project'
+      project_code?: string | null
+      env_slug: string
+      var_key: string
+    }
+  | {
+      kind: 'bank_set'
+      domain: 'personal' | 'project'
+      project_code?: string | null
+      set_slug: string
+      var_key: string
+    }
+  | {
+      kind: 'datasource'
+      domain: 'personal' | 'project'
+      project_code?: string | null
+      datasource_key: string
+    }
+  | {
+      kind: 'server_profile'
+      profile_id: string
+    }
+
+export interface KeyringStatus {
+  backend: string
+  fallback_active: boolean
+  keychain_locked: boolean
+  fallback_secret_count: number
+  last_os_error: string | null
+}
+
+export interface VaultMigrationReport {
+  migrated_count: number
+  remaining_fallback_count: number
+  warnings: string[]
+}
+
+export interface AuthSecretStoreAndBindRequest {
+  domain: 'personal' | 'project'
+  workspace_id?: string | null
+  env_slug?: string | null
+  preferred_key: string
+  secret_value: string
+  description?: string | null
+}
+
+export interface AuthSecretStoreAndBindResponse {
+  var_key: string
+  expression: string
+  domain: string
+  env_slug: string
+  secret_ref: string
 }
 
 export interface FileFilterArg {
@@ -1366,6 +1445,7 @@ export interface StorageStatus {
   initialized: boolean
   used_fallback: boolean
   notice?: DesktopHostError | null
+  skipped_symlinks?: string[]
 }
 
 export interface UnifiedGatewayStatus {
@@ -1381,13 +1461,23 @@ export interface MockProjectRecord {
   project_code: string
   name: string
   relative_path: string
+  storage_root?: string
+  local_route_slug?: string
   enabled: boolean
   standalone_port: number | null
   standalone_keep_prefix: boolean
+  sort_order?: number
   remote_server_url: string | null
   remote_project_id: string | null
   last_sync_hashes_json: string
   updated_at: string
+}
+
+export interface LegacyBankMigrationReport {
+  migrated_vars?: number
+  migrated_operations?: number
+  rewritten_refs?: number
+  [key: string]: unknown
 }
 
 export interface MockProjectSummary {
@@ -1396,6 +1486,25 @@ export interface MockProjectSummary {
   gateway_port: number | null
   standalone_bound_port: number | null
   last_error?: DesktopHostError | null
+  migration_report?: LegacyBankMigrationReport | null
+  skipped_symlinks?: string[]
+}
+
+export interface MockProjectSyncStatus {
+  id: string
+  project_code: string
+  local_route_slug: string
+  remote_server_url: string | null
+  remote_project_id: string | null
+  has_baseline: boolean
+  synced_entity_count: number
+  is_dirty: boolean
+  dirty_count: number
+}
+
+export interface PersonalDatasourcesSnapshot {
+  datasources: import('./contracts.ts').DataSourceSpec[]
+  parse_errors: DesktopHostError[]
 }
 
 export interface MockProjectCreateParams {
@@ -1542,6 +1651,21 @@ export interface PersonalSyncPlanResponse {
   base_hashes: Record<string, string>
   remote_base_hashes: Record<string, string>
   remote_revision: string
+}
+
+export type PersonalMergeAction = 'take_remote' | 'take_local' | 'skip' | 'needs_resolution'
+
+export interface PersonalSyncApplyPullResponse {
+  profile_id: string
+  server_url: string
+  applied: boolean
+  conflicts: string[]
+  actions: Record<string, PersonalMergeAction>
+  applied_upserts: string[]
+  applied_deletes: string[]
+  base_hashes: Record<string, string>
+  revision?: string | null
+  space?: PersonalSpaceEnvelope | null
 }
 
 export interface PersonalSyncPushRequest {

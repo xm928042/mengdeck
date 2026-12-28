@@ -62,7 +62,10 @@ function buildEnvVarsFromSpec(
       isSecret: Boolean(variable.is_secret),
     })
   }
-  const cachedEnvSecrets = secretKeyCache[`env/${activeEnv.slug}`] ?? []
+  const cachedEnvSecrets = [
+    ...(secretKeyCache[`env/${activeEnv.slug}`] ?? []),
+    ...(secretKeyCache[`personal/env/${activeEnv.slug}`] ?? []),
+  ]
   for (const secretKey of cachedEnvSecrets) {
     const key = secretKey.trim()
     if (!key) continue
@@ -79,7 +82,7 @@ function buildEnvVarsFromSpec(
 
 function toSuggestSetEntry(
   set: BankVariableSetSpec,
-  cachedBankSecrets: string[],
+  secretKeyCache: Record<string, string[]>,
 ): VarSuggestSetEntry {
   const varMap = new Map<string, VarSuggestBankEntry>()
   for (const bankVar of set.variables ?? []) {
@@ -93,18 +96,21 @@ function toSuggestSetEntry(
       isSecret: Boolean(bankVar.is_secret),
     })
   }
-  if (set.slug === 'global') {
-    for (const secretKey of cachedBankSecrets) {
-      const name = secretKey.trim()
-      if (!name) continue
-      varMap.set(name, {
-        name,
-        description: varMap.get(name)?.description ?? null,
-        source: varMap.get(name)?.source ?? null,
-        valuePreview: null,
-        isSecret: true,
-      })
-    }
+  const canonicalSecrets = [
+    ...(secretKeyCache[`personal/bank-set/${set.slug}`] ?? []),
+    ...(secretKeyCache[`bank-set/${set.slug}`] ?? []),
+    ...(set.slug === 'global' ? (secretKeyCache.bank ?? []) : []),
+  ]
+  for (const secretKey of canonicalSecrets) {
+    const name = secretKey.trim()
+    if (!name) continue
+    varMap.set(name, {
+      name,
+      description: varMap.get(name)?.description ?? null,
+      source: varMap.get(name)?.source ?? null,
+      valuePreview: null,
+      isSecret: true,
+    })
   }
   return {
     slug: set.slug,
@@ -139,7 +145,7 @@ export function collectWorkspaceVarCatalog(
     const envVars = buildEnvVarsFromSpec(activeEnv ?? null, secretKeyCache)
     const setMap = new Map<string, VarSuggestSetEntry>()
     for (const pSet of personalSets) {
-      setMap.set(pSet.slug, toSuggestSetEntry(pSet, cachedBankSecrets))
+      setMap.set(pSet.slug, toSuggestSetEntry(pSet, secretKeyCache))
     }
     for (const extra of extraSets) {
       if (!setMap.has(extra.slug)) {
@@ -166,7 +172,7 @@ export function collectWorkspaceVarCatalog(
   for (const bankSet of projectSets) {
     const slug = bankSet.slug.trim()
     if (!slug) continue
-    setMap.set(slug, toSuggestSetEntry(bankSet, cachedBankSecrets))
+    setMap.set(slug, toSuggestSetEntry(bankSet, secretKeyCache))
   }
   if (!setMap.has('global')) {
     const globalEntries: VarSuggestBankEntry[] = cachedBankSecrets

@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   DesktopHostError,
+  PersonalSyncApplyPullResponse,
   PersonalSyncPlanResponse,
   PersonalSyncPushOutcome,
   PersonalSyncPushRequest,
@@ -61,6 +62,8 @@ export const useSyncStore = defineStore('sync', () => {
   const centerTab = ref<'personal' | 'projects'>('personal')
   const personalPlan = shallowRef<PersonalSyncPlanResponse | null>(null)
   const personalPulling = ref<boolean>(false)
+  const personalPullApplying = ref<boolean>(false)
+  const personalPullApplyResult = shallowRef<PersonalSyncApplyPullResponse | null>(null)
   const personalPushing = ref<boolean>(false)
   const personalOutcome = shallowRef<PersonalSyncPushOutcome | null>(null)
   const personalError = ref<DesktopHostError | null>(null)
@@ -68,6 +71,7 @@ export const useSyncStore = defineStore('sync', () => {
   const personalResolutions = ref<Record<string, 'local' | 'remote'>>({})
   const personalSelectedKey = ref<string | null>(null)
   const pendingDeleteConfirmation = ref<PendingDeleteConfirmation | null>(null)
+  const plaintextSecretError = ref<DesktopHostError | null>(null)
 
   const conflictKeys = computed<string[]>(() =>
     (syncPlan.value?.items ?? [])
@@ -120,6 +124,51 @@ export const useSyncStore = defineStore('sync', () => {
   function clearError(): void {
     lastError.value = null
     personalError.value = null
+    plaintextSecretError.value = null
+  }
+
+  function resetForStorageRootChange(): void {
+    workspaceGeneration += 1
+    pullSeq += 1
+    commitSeq += 1
+    pushSeq += 1
+    configByWorkspace.clear()
+    boundWorkspaceId.value = null
+    remoteProject.value = null
+    syncPlan.value = null
+    planSnapshotRevision.value = null
+    resolutions.value = {}
+    selectedEntityKey.value = null
+    lastOutcome.value = null
+    lastError.value = null
+    personalPlan.value = null
+    personalPullApplyResult.value = null
+    personalOutcome.value = null
+    personalError.value = null
+    personalResolutions.value = {}
+    personalSelectedKey.value = null
+    pendingDeleteConfirmation.value = null
+    plaintextSecretError.value = null
+  }
+
+  async function applyPersonalSyncPull(): Promise<PersonalSyncApplyPullResponse | null> {
+    personalPullApplying.value = true
+    personalError.value = null
+    personalPullApplyResult.value = null
+    try {
+      const res = await client.personalSyncApplyPull()
+      personalPullApplyResult.value = res
+      return res
+    } catch (err: unknown) {
+      const parsed = parseHostError(err)
+      personalError.value = parsed
+      if (parsed.code === 'protocol.secret_plaintext_forbidden') {
+        plaintextSecretError.value = parsed
+      }
+      return null
+    } finally {
+      personalPullApplying.value = false
+    }
   }
 
   function setCenterTab(tab: 'personal' | 'projects'): void {
@@ -271,7 +320,11 @@ export const useSyncStore = defineStore('sync', () => {
       }
       return outcome
     } catch (err: unknown) {
-      personalError.value = parseHostError(err)
+      const parsed = parseHostError(err)
+      personalError.value = parsed
+      if (parsed.code === 'protocol.secret_plaintext_forbidden') {
+        plaintextSecretError.value = parsed
+      }
       return null
     } finally {
       personalPushing.value = false
@@ -708,6 +761,8 @@ export const useSyncStore = defineStore('sync', () => {
     centerTab,
     personalPlan,
     personalPulling,
+    personalPullApplying,
+    personalPullApplyResult,
     personalPushing,
     personalOutcome,
     personalError,
@@ -715,6 +770,7 @@ export const useSyncStore = defineStore('sync', () => {
     personalResolutions,
     personalSelectedKey,
     pendingDeleteConfirmation,
+    plaintextSecretError,
     conflictKeys,
     unresolvedConflictKeys,
     isBusy,
@@ -723,10 +779,12 @@ export const useSyncStore = defineStore('sync', () => {
     canPush,
     setClient,
     clearError,
+    resetForStorageRootChange,
     setCenterTab,
     setPersonalResolution,
     clearPersonalResolutions,
     pullPersonalSyncPlan,
+    applyPersonalSyncPull,
     commitPersonalSyncPush,
     confirmPendingDeletes,
     cancelPendingDeletes,

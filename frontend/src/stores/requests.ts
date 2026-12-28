@@ -968,6 +968,151 @@ export const useRequestsStore = defineStore('requests', () => {
     }
   }
 
+  function applyPersonalSnapshot(snap: {
+    requests?: SavedRequestSpec[]
+    directories?: string[]
+    parse_errors?: WorkspaceParseError[]
+  }): void {
+    personalRequests.value = cloneValue(snap.requests ?? [])
+    personalDirectories.value = [...(snap.directories ?? [])]
+    personalRequestParseErrors.value = [...(snap.parse_errors ?? [])]
+  }
+
+  async function savePersonalDirectories(directories: string[]): Promise<boolean> {
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestSaveDirectories(directories)
+      applyPersonalSnapshot(snap)
+      return true
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
+  }
+
+  async function savePersonalBatch(
+    nextRequests: SavedRequestSpec[],
+    nextDirectories: string[],
+  ): Promise<boolean> {
+    personalSaving.value = true
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestSaveBatch(
+        cloneValue(nextRequests),
+        [...nextDirectories],
+      )
+      applyPersonalSnapshot(snap)
+      return true
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    } finally {
+      personalSaving.value = false
+    }
+  }
+
+  async function createPersonalDirectory(dirPath: string): Promise<boolean> {
+    const normalized = normalizeDirectoryPath(dirPath)
+    if (!normalized) return false
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestDirectoryCreate(normalized)
+      applyPersonalSnapshot(snap)
+      return true
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
+  }
+
+  async function renamePersonalDirectory(oldPath: string, newPath: string): Promise<boolean> {
+    const oldNorm = normalizeDirectoryPath(oldPath)
+    const newNorm = normalizeDirectoryPath(newPath)
+    if (!oldNorm || !newNorm || oldNorm === newNorm) return false
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestDirectoryRename(oldNorm, newNorm)
+      applyPersonalSnapshot(snap)
+      return true
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
+  }
+
+  async function deletePersonalDirectory(
+    dirPath: string,
+    deleteRequests = false,
+  ): Promise<boolean> {
+    const normalized = normalizeDirectoryPath(dirPath)
+    if (!normalized) return false
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestDirectoryDelete(normalized, deleteRequests)
+      applyPersonalSnapshot(snap)
+      return true
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
+  }
+
+  async function renamePersonalRequest(
+    requestId: string,
+    nextName: string,
+  ): Promise<SavedRequestSpec | null> {
+    const trimmed = nextName.trim()
+    if (!trimmed) return null
+    const existing = personalRequests.value.find((item) => item.id === requestId)
+    if (!existing || existing.name === trimmed) return null
+    return savePersonalRequest({ ...cloneValue(existing), name: trimmed })
+  }
+
+  async function duplicatePersonalRequest(id: string): Promise<SavedRequestSpec | null> {
+    const source = personalRequests.value.find((item) => item.id === id)
+    if (!source) return null
+    const copy = cloneValue(source)
+    copy.id = generateRequestId()
+    copy.name = source.name.trim() ? `${source.name.trim()} (Copy)` : 'Request (Copy)'
+    copy.sort_order = source.sort_order + 1
+    return savePersonalRequest(copy)
+  }
+
+  async function movePersonalRequest(
+    requestId: string,
+    targetDirPath: string,
+    anchor?: RequestMoveAnchor,
+  ): Promise<boolean> {
+    const out = computeRequestMove(
+      personalRequests.value,
+      personalDirectories.value,
+      requestId,
+      targetDirPath,
+      anchor,
+    )
+    if (!out.changed) return false
+    return savePersonalBatch(out.requests, out.directories)
+  }
+
+  async function movePersonalDirectory(
+    sourceDirPath: string,
+    targetParentDirPath: string,
+    anchor?: DirectoryMoveAnchor,
+  ): Promise<MoveDirectoryResult> {
+    const out = computeDirectoryMove(
+      personalDirectories.value,
+      personalRequests.value,
+      sourceDirPath,
+      targetParentDirPath,
+      anchor,
+    )
+    if (!out.result.ok || out.result.reason === 'noop') {
+      return out.result
+    }
+    const ok = await savePersonalBatch(out.requests, out.directories)
+    return ok ? out.result : { ok: false, reason: 'invalid' }
+  }
+
   return {
     draftRequests,
     draftDirectories,
@@ -1010,5 +1155,14 @@ export const useRequestsStore = defineStore('requests', () => {
     refreshPersonalRequests,
     savePersonalRequest,
     deletePersonalRequest,
+    savePersonalDirectories,
+    savePersonalBatch,
+    createPersonalDirectory,
+    renamePersonalDirectory,
+    deletePersonalDirectory,
+    renamePersonalRequest,
+    duplicatePersonalRequest,
+    movePersonalRequest,
+    movePersonalDirectory,
   }
 })

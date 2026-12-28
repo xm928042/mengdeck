@@ -2,6 +2,7 @@ import type { CloudProjectItem, DesktopHostError, MockProjectSummary } from '../
 import { normalizePathForCompare } from './workspacePath.ts'
 
 export type MockHubSyncStatus = 'local_only' | 'synced' | 'cloud_only'
+export type MockHubSourceFilter = 'all' | MockHubSyncStatus
 
 export interface MockHubEntry {
   key: string
@@ -15,7 +16,33 @@ export interface MockHubEntry {
   standaloneKeepPrefix: boolean
 }
 
-export const MOCK_PROJECT_CODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/
+/** Canonical project code pattern matching `simmock-protocol::validate_project_code`. */
+export const MOCK_PROJECT_CODE_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/
+
+/** System-reserved project codes mirroring `simmock-protocol::RESERVED_PROJECT_CODES`. */
+export const RESERVED_MOCK_PROJECT_CODES: readonly string[] = [
+  'api',
+  'mock',
+  'health',
+  'admin',
+  'auth',
+  'assets',
+  'static',
+  'login',
+  'desktop-auth',
+  'personal',
+  'settings',
+  'system',
+  'users',
+  'projects',
+  'audit-logs',
+  'sync',
+  'ws',
+  'sse',
+  'grpc',
+  'graphql',
+  'metrics',
+]
 
 export function normalizeServerOrigin(rawUrl: string | null | undefined): string {
   return (rawUrl ?? '').trim().replace(/\/+$/, '').toLowerCase()
@@ -23,7 +50,35 @@ export function normalizeServerOrigin(rawUrl: string | null | undefined): string
 
 export function validateMockProjectCode(rawCode: string): boolean {
   const trimmed = rawCode.trim()
-  return trimmed.length > 0 && MOCK_PROJECT_CODE_RE.test(trimmed)
+  if (!trimmed || trimmed.includes('..') || /[?#%.]/.test(trimmed)) {
+    return false
+  }
+  if (!MOCK_PROJECT_CODE_RE.test(trimmed)) {
+    return false
+  }
+  return !RESERVED_MOCK_PROJECT_CODES.includes(trimmed)
+}
+
+/** Builds a local unified-gateway URL using `local_route_slug` when present. */
+export function buildLocalMockUrl(
+  port: number,
+  localRouteSlugOrCode: string,
+  subPath = '',
+): string {
+  const slug = localRouteSlugOrCode.trim().replace(/^\/+|\/+$/g, '')
+  const base = `http://127.0.0.1:${port}/mock/${slug}`
+  const cleanSub = subPath.trim()
+  if (!cleanSub || cleanSub === '/') return base
+  return `${base}${cleanSub.startsWith('/') ? cleanSub : `/${cleanSub}`}`
+}
+
+/** Filters Mock Hub entries by source category (`all`, `local_only`, `synced`, `cloud_only`). */
+export function filterMockHubEntries(
+  entries: readonly MockHubEntry[],
+  filter: MockHubSourceFilter,
+): MockHubEntry[] {
+  if (filter === 'all') return [...entries]
+  return entries.filter((entry) => entry.syncStatus === filter)
 }
 
 export function validateOptionalStandalonePort(raw: string | number | null | undefined): {
