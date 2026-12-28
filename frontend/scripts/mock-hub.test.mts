@@ -13,8 +13,10 @@ import { useStorageStore } from '../src/stores/storage.ts'
 import { useWorkspaceStore } from '../src/stores/workspace.ts'
 import type { CloudProjectItem, MockProjectSummary } from '../src/types/host.ts'
 import {
+  buildLocalMockUrl,
   buildMockHubEntries,
   classifyLocalProjectSyncStatus,
+  filterMockHubEntries,
   joinStoragePath,
   resolveEditingProjectIdForWorkspace,
   resolveGatewayProjectErrors,
@@ -209,17 +211,36 @@ test('storage and mockProjects stores orchestrate gateway, standalone ports, imp
   assert.equal(stopped?.running, false)
 })
 
-test('Mock Hub UI wiring and bilingual dual-match standalone hints stay accurate', () => {
-  const appSource = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/App.vue'), 'utf8')
-  const paneSource = fs.readFileSync(
-    path.join(FRONTEND_ROOT, 'src/components/mock/MockServiceWorkbenchPane.vue'),
-    'utf8',
-  )
-  assert.equal(appSource.includes('CreateWorkspaceModal'), false)
-  assert.ok(appSource.includes('<CreateMockProjectModal />'))
-  assert.ok(appSource.includes('await storage.initialize()'))
-  assert.ok(paneSource.includes('<MockProjectListView'))
-  assert.ok(paneSource.includes('data-testid="mock-back-to-hub-btn"'))
+test('Mock Hub source filtering, sync statuses, deleteProject, local_route_slug URL, and bilingual standalone hints', async () => {
+  setActivePinia(createPinia())
+  const client = new HostClient(createBrowserDemoTransport())
+  const storage = useStorageStore()
+  const mockProjects = useMockProjectsStore()
+  storage.setClient(client)
+  mockProjects.setClient(client)
+
+  await storage.initialize()
+  await mockProjects.refreshProjects()
+  const baseCount = mockProjects.projects.length
+  const created = await mockProjects.createProject({
+    code: 'orders-hub-filter',
+    name: 'Orders Filter Service',
+  })
+  assert.ok(created)
+  await mockProjects.refreshSyncStatuses()
+  assert.equal(mockProjects.syncStatusById[created.record.id]?.project_code, 'orders-hub-filter')
+
+  assert.equal(buildLocalMockUrl(9000, 'orders-dup-2', 'api/ping'), 'http://127.0.0.1:9000/mock/orders-dup-2/api/ping')
+  mockProjects.sourceFilter = 'local_only'
+  assert.equal(mockProjects.filteredHubEntries.some((e) => e.code === 'orders-hub-filter'), true)
+  mockProjects.sourceFilter = 'cloud_only'
+  assert.equal(mockProjects.filteredHubEntries.some((e) => e.code === 'orders-hub-filter'), false)
+  mockProjects.sourceFilter = 'all'
+  assert.equal(filterMockHubEntries(mockProjects.hubEntries, 'all').length, mockProjects.hubEntries.length)
+
+  const deleted = await mockProjects.deleteProject(created.record.id, false)
+  assert.equal(deleted, true)
+  assert.equal(mockProjects.projects.length, baseCount)
 
   assert.match(zhCN.mockHub.standaloneDualMatchHint, /\/api\/ping/)
   assert.match(zhCN.mockHub.standaloneDualMatchHint, /\/mock\/\{code\}\/api\/ping/)
@@ -313,24 +334,18 @@ test('syncEditingProjectWithWorkspace clears stale editingProjectId on external 
   mockProjects.syncEditingProjectWithWorkspace(null)
   assert.equal(mockProjects.editingProjectId, null)
 
-  const appSource = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/App.vue'), 'utf8')
-  const paneSource = fs.readFileSync(
-    path.join(FRONTEND_ROOT, 'src/components/mock/MockServiceWorkbenchPane.vue'),
-    'utf8',
-  )
-  const hubSource = fs.readFileSync(
-    path.join(FRONTEND_ROOT, 'src/components/mock/MockProjectListView.vue'),
-    'utf8',
-  )
-  const topbarSource = fs.readFileSync(
-    path.join(FRONTEND_ROOT, 'src/components/workbench/TopWorkbenchBar.vue'),
-    'utf8',
-  )
-  assert.ok(appSource.includes('mockProjects.syncEditingProjectWithWorkspace('))
-  assert.ok(paneSource.includes('workspace.hasUnsavedChanges'))
-  assert.ok(paneSource.includes('workbench.requestConfirm('))
-  assert.ok(paneSource.includes('tabs.closeWorkspaceTabs(prevWorkspaceId)'))
-  assert.ok(hubSource.includes('input.checked = project.record.enabled'))
-  assert.ok(hubSource.includes('handleToggleGateway(entry.local, $event)'))
-  assert.ok(topbarSource.includes('resolveGatewayProjectErrors('))
+  // Gateway toggle failure preserves prior enabled state in store
+  const failClient = new HostClient({
+    async invoke(cmd) {
+      if (cmd === 'mock_project_toggle_gateway') {
+        throw { code: 'desktop.port_in_use', message_zh: '端口冲突', message_en: 'Port in use' }
+      }
+      return null
+    },
+  })
+  mockProjects.setClient(failClient)
+  const failedToggle = await mockProjects.toggleGateway(created.record.id, false)
+  assert.equal(failedToggle, null)
+  assert.equal(mockProjects.lastError?.code, 'desktop.port_in_use')
+  assert.equal(mockProjects.projects.find((p) => p.record.id === created.record.id)?.record.enabled, true)
 })

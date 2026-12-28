@@ -118,11 +118,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 153 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 173 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 153)
+  assert.equal(commands.length, 173)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -132,8 +132,15 @@ test('all 153 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs
 })
 
 const PLAN3_HOST_COMMANDS = new Set<string>([
+  'secret_set_slot',
+  'secret_has_slot',
+  'secret_delete_slot',
+  'keyring_get_status',
+  'keyring_migrate_fallback_to_os',
+  'auth_secret_store_and_bind',
   'storage_get_status',
   'storage_change_root',
+  'storage_reset_to_default',
   'gateway_start',
   'gateway_stop',
   'gateway_status',
@@ -143,6 +150,9 @@ const PLAN3_HOST_COMMANDS = new Set<string>([
   'mock_project_toggle_gateway',
   'mock_project_set_standalone',
   'mock_project_import_legacy',
+  'mock_project_delete',
+  'suggest_available_port',
+  'mock_project_sync_statuses',
   'personal_env_list',
   'personal_env_save',
   'personal_env_delete',
@@ -150,9 +160,18 @@ const PLAN3_HOST_COMMANDS = new Set<string>([
   'personal_bank_set_save',
   'personal_bank_set_delete',
   'personal_bank_op_run',
+  'personal_bank_datasource_list',
+  'personal_bank_datasource_save',
+  'personal_bank_datasource_delete',
+  'personal_bank_datasource_test',
   'personal_request_list',
   'personal_request_save',
   'personal_request_delete',
+  'personal_request_save_directories',
+  'personal_request_save_batch',
+  'personal_request_directory_create',
+  'personal_request_directory_rename',
+  'personal_request_directory_delete',
   'server_profile_list',
   'server_profile_activate',
   'server_profile_logout',
@@ -164,6 +183,7 @@ const PLAN3_HOST_COMMANDS = new Set<string>([
   'cloud_project_list',
   'cloud_project_pull',
   'local_project_publish',
+  'personal_sync_apply_pull',
   'personal_sync_pull_plan',
   'personal_sync_commit_push',
 ])
@@ -1217,7 +1237,45 @@ test('HostClient maps all 34 storage, gateway, mock hub, personal domain, auth, 
   await client.cloudProjectPull('orders')
   await client.localProjectPublish('proj-1')
   await client.personalSyncPullPlan()
+  await client.personalSyncApplyPull()
   await client.personalSyncCommitPush({ conflict_strategy: 'prefer_local' })
+  await client.secretSetSlot(
+    { kind: 'env', domain: 'personal', env_slug: 'local', var_key: 'API_KEY' },
+    'secret-val',
+  )
+  await client.secretHasSlot({ kind: 'env', domain: 'personal', env_slug: 'local', var_key: 'API_KEY' })
+  await client.secretDeleteSlot({ kind: 'env', domain: 'personal', env_slug: 'local', var_key: 'API_KEY' })
+  await client.keyringGetStatus()
+  await client.keyringMigrateFallbackToOs()
+  await client.authSecretStoreAndBind({
+    domain: 'personal',
+    preferred_key: 'AUTH_TOKEN',
+    secret_value: 'tok-123',
+  })
+  await client.storageResetToDefault()
+  await client.mockProjectDelete('proj-1', false)
+  await client.suggestAvailablePort(9000)
+  await client.mockProjectSyncStatuses()
+  await client.personalBankDatasourceList()
+  await client.personalBankDatasourceSave({
+    key: 'pg_local',
+    name: 'Local PG',
+    scope: 'local',
+    managed_by_server: false,
+    db_type: 'postgres',
+    host: '127.0.0.1',
+    port: 5432,
+    database_name: 'simmock',
+    username: 'postgres',
+    is_enabled: true,
+  })
+  await client.personalBankDatasourceDelete('pg_local')
+  await client.personalBankDatasourceTest('pg_local')
+  await client.personalRequestSaveDirectories(['orders'])
+  await client.personalRequestSaveBatch([sampleReq], ['orders'])
+  await client.personalRequestDirectoryCreate('orders/sub')
+  await client.personalRequestDirectoryRename('orders/sub', 'orders/v2')
+  await client.personalRequestDirectoryDelete('orders/v2', true)
 
   const byCmd = (cmd: string) => recorded.find((item) => item.cmd === cmd)?.args
   const calledNewCmds = new Set(recorded.map((item) => item.cmd))
@@ -1225,6 +1283,10 @@ test('HostClient maps all 34 storage, gateway, mock hub, personal domain, auth, 
   for (const expectedCmd of PLAN3_HOST_COMMANDS) {
     assert.ok(calledNewCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
   }
+  assert.deepEqual(byCmd('mock_project_delete'), { projectRecordId: 'proj-1', deleteFiles: false })
+  assert.deepEqual(byCmd('suggest_available_port'), { preferred: 9000 })
+  assert.deepEqual(byCmd('personal_request_directory_rename'), { oldPath: 'orders/sub', newPath: 'orders/v2' })
+  assert.deepEqual(byCmd('personal_request_directory_delete'), { path: 'orders/v2', deleteRequests: true })
   assert.deepEqual(byCmd('storage_change_root'), { targetPath: '/data/MengDeck', migrate: true })
   assert.deepEqual(byCmd('gateway_start'), { portOverride: 9100 })
   assert.deepEqual(byCmd('gateway_set_port'), { port: 9200 })
