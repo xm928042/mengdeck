@@ -7,6 +7,7 @@ import type {
   ServerProfileSummary,
   StorageStatus,
   UnifiedGatewayStatus,
+  WorkspaceParseError,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
 
@@ -26,6 +27,7 @@ export const useStorageStore = defineStore('storage', () => {
   const profilesLoading = ref(false)
 
   const personalEnvs = ref<EnvironmentSpec[]>([])
+  const personalEnvParseErrors = ref<WorkspaceParseError[]>([])
   const activePersonalEnvSlug = ref<string | null>(null)
 
   const root = computed(() => status.value?.root ?? '')
@@ -150,8 +152,10 @@ export const useStorageStore = defineStore('storage', () => {
 
   async function refreshPersonalEnvs(): Promise<EnvironmentSpec[]> {
     try {
-      const list = await client.personalEnvList()
+      const snap = await client.personalEnvList()
+      const list = snap.environments ?? []
       personalEnvs.value = list
+      personalEnvParseErrors.value = snap.parse_errors ?? []
       if (
         activePersonalEnvSlug.value &&
         !list.some((env) => env.slug === activePersonalEnvSlug.value)
@@ -188,6 +192,7 @@ export const useStorageStore = defineStore('storage', () => {
     serverProfiles,
     profilesLoading,
     personalEnvs,
+    personalEnvParseErrors,
     activePersonalEnvSlug,
     root,
     initialized,

@@ -14,6 +14,7 @@ import {
   User,
   X,
 } from 'lucide-vue-next'
+import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
@@ -437,6 +438,13 @@ function handleOpenAccountOrSync(): void {
               <span class="popover-item-title">{{ t('workbench.noEnvSelected') }}</span>
               <Check v-if="activeEnvSlug === null" :size="14" class="check-icon" />
             </div>
+
+            <PersonalParseErrorsBanner
+              v-if="!workspace.activeWorkspaceId"
+              :errors="storage.personalEnvParseErrors"
+              :locale="workbench.locale"
+              compact
+            />
 
             <template v-if="localEnvs.length > 0">
               <div class="popover-section-label">{{ t('workbench.syncLocalEnvs') }}</div>

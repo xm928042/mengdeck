@@ -208,6 +208,8 @@ pub struct PersonalSyncPushRequest {
     pub conflict_strategy: Option<String>,
     pub resolutions: Option<BTreeMap<String, String>>,
     pub expected_revision: Option<String>,
+    pub confirm_deletes: bool,
+    pub confirm_replace: bool,
 }
 
 /// Result returned by `personal_sync_commit_push`.
@@ -217,6 +219,12 @@ pub struct PersonalSyncPushOutcome {
     pub conflict: bool,
     pub conflict_count: usize,
     pub pull_count: usize,
+    #[serde(default)]
+    pub confirm_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_delete_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<SyncPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,6 +824,7 @@ impl ServerAuthManager {
                 standalone_port,
                 standalone_keep_prefix,
                 None,
+                false,
             )?;
             workspace_store::ensure_global_bank_set_file(&save_root, None)?;
             Ok::<_, DesktopHostError>(())
@@ -926,8 +935,21 @@ impl ServerAuthManager {
                 )
             })?;
 
+        let has_remote_binding = record.remote_server_url.is_some()
+            || record
+                .remote_project_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_remote_binding && base_hashes.is_empty() {
+            return Err(DesktopHostError::new(
+                "desktop.sync_baseline_missing",
+                "该项目已关联远端项目但本地缺少同步基线哈希，已拒绝自动强推（force_local）。请先从服务端拉取基线或显式确认替换。",
+                "This project is already linked to a remote project but local sync baseline hashes are empty; refusing to auto force-push (`force_local`). Pull the baseline from the server first or explicitly confirm replacement.",
+            ));
+        }
+
         let (target_ref, remote_project_id, is_initial_publish, mut working_record) =
-            if record.remote_server_url.is_none() {
+            if !has_remote_binding {
                 let create_url = build_api_url(&active_url, &["api", "projects"])?;
                 let create_body = json!({
                     "code": envelope.project.code,
@@ -994,14 +1016,12 @@ impl ServerAuthManager {
             "base_hashes": base_hashes,
             "include_local_envs": true,
         });
-        if is_initial_publish || base_hashes.is_empty() {
+        if is_initial_publish {
             if let Some(obj) = push_body.as_object_mut() {
-                // `simmock-server` accepts only `"fail" | "local" | "force_local"`.
-                // Sending `"force_local"` whenever `base_hashes` is empty handles both the first
-                // publish and any retry after a failed initial `POST /sync/push`, overriding the
-                // auto-seeded empty `global` bank set created by `POST /api/projects`. Real server
-                // projects always return non-empty `base_hashes` (at least `bank_set:global`) after
-                // any completed pull/push, so subsequent syncs preserve conflict detection.
+                // Only send `"force_local"` on a confirmed brand-new remote project created in
+                // this call (where `remote_project_id` was empty beforehand), so it overrides the
+                // empty `global` bank set auto-seeded by `POST /api/projects`. Linked projects
+                // with empty `base_hashes` are rejected above before any HTTP push is issued.
                 obj.insert("conflict_strategy".to_string(), json!("force_local"));
             }
         }
@@ -1174,6 +1194,12 @@ impl ServerAuthManager {
         if let Some(rev) = expected_rev {
             body.insert("expected_revision".to_string(), json!(rev));
         }
+        if req.confirm_deletes {
+            body.insert("confirm_deletes".to_string(), json!(true));
+        }
+        if req.confirm_replace {
+            body.insert("confirm_replace".to_string(), json!(true));
+        }
 
         let endpoint = build_api_url(&active_url, &["api", "personal", "sync", "push"])?;
         let (status, payload) = self
@@ -1210,10 +1236,40 @@ impl ServerAuthManager {
                     conflict: true,
                     conflict_count,
                     pull_count,
+                    confirm_required: false,
+                    confirm_code: None,
+                    pending_delete_keys: Vec::new(),
                     plan,
                     space: None,
                     base_hashes,
                     revision: None,
+                    error: Some(err_obj),
+                });
+            }
+            if matches!(
+                err_obj.code.as_str(),
+                "server.sync_confirm_deletes_required" | "server.sync_confirm_replace_required"
+            ) {
+                let pending_delete_keys = extract_pending_delete_keys(&payload);
+                let plan = payload
+                    .get("plan")
+                    .and_then(|v| serde_json::from_value::<SyncPlan>(v.clone()).ok());
+                let revision = payload
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                return Ok(PersonalSyncPushOutcome {
+                    synced: false,
+                    conflict: false,
+                    conflict_count: 0,
+                    pull_count: 0,
+                    confirm_required: true,
+                    confirm_code: Some(err_obj.code.clone()),
+                    pending_delete_keys,
+                    plan,
+                    space: None,
+                    base_hashes,
+                    revision,
                     error: Some(err_obj),
                 });
             }
@@ -1295,6 +1351,9 @@ impl ServerAuthManager {
             conflict: false,
             conflict_count: 0,
             pull_count: 0,
+            confirm_required: false,
+            confirm_code: None,
+            pending_delete_keys: Vec::new(),
             plan: None,
             space: Some(merged_space),
             base_hashes: new_base_hashes,
@@ -2471,6 +2530,28 @@ fn extract_remote_user_info(user_val: Option<&Value>) -> RemoteUserInfo {
     }
 }
 
+fn extract_pending_delete_keys(payload: &Value) -> Vec<String> {
+    let arr = payload
+        .get("pending_delete_keys")
+        .or_else(|| payload.get("error").and_then(|e| e.get("pending_delete_keys")))
+        .or_else(|| {
+            payload
+                .get("details")
+                .and_then(|d| d.get("pending_delete_keys"))
+        })
+        .and_then(Value::as_array);
+    arr.map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 fn extract_server_error(
     status: reqwest::StatusCode,
     payload: &Value,
@@ -2799,7 +2880,13 @@ fn persist_merged_personal_space(
         merged_reqs.push(req);
     }
     let directories: Vec<String> = dirs_set.into_iter().collect();
-    workspace_store::save_workspace_requests(&canonical_root, &merged_reqs, &directories, None)?;
+    workspace_store::save_workspace_requests(
+        &canonical_root,
+        &merged_reqs,
+        &directories,
+        None,
+        false,
+    )?;
 
     // 2. Environments: preserve exact `scope` (`local` / `server`), remove deleted files.
     let env_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "environments")?;
@@ -3758,11 +3845,13 @@ mod tests {
                 );
             }
             if method == Method::GET && uri == "/api/projects/orders/sync/pull" {
+                let proj = sample_project_envelope("orders", "Orders A");
+                let hashes = compute_project_entity_hashes(&proj, true).expect("hashes");
                 return (
                     StatusCode::OK,
                     json!({
-                        "project": sample_project_envelope("orders", "Orders A"),
-                        "base_hashes": {},
+                        "project": proj,
+                        "base_hashes": hashes,
                         "project_revision": "rev-a"
                     }),
                 );
@@ -3785,11 +3874,13 @@ mod tests {
                     );
                 }
                 if method == Method::GET && uri == "/api/projects/orders/sync/pull" {
+                    let proj = sample_project_envelope("orders", "Orders B");
+                    let hashes = compute_project_entity_hashes(&proj, true).expect("hashes");
                     return (
                         StatusCode::OK,
                         json!({
-                            "project": sample_project_envelope("orders", "Orders B"),
-                            "base_hashes": {},
+                            "project": proj,
+                            "base_hashes": hashes,
                             "project_revision": "rev-b"
                         }),
                     );
@@ -3913,6 +4004,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .expect("save billing");
         let local_rec = db
@@ -4177,7 +4269,7 @@ mod tests {
             },
             ..bad_req
         };
-        workspace_store::save_workspace_requests(&storage_root, &[clean_req], &[], None)
+        workspace_store::save_workspace_requests(&storage_root, &[clean_req], &[], None, false)
             .expect("save clean req");
         crate::personal_domain::save_personal_env(
             &storage_root,
@@ -4232,6 +4324,8 @@ mod tests {
                     conflict_strategy: None,
                     resolutions: Some(resolutions),
                     expected_revision: Some("sha256-rev-1".to_string()),
+                    confirm_deletes: false,
+                    confirm_replace: false,
                 },
             )
             .await
@@ -4409,6 +4503,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .expect("save retry-proj");
         workspace_store::ensure_global_bank_set_file(&local_dir, None).expect("global set");
@@ -4446,38 +4541,44 @@ mod tests {
         assert_eq!(mid_rec.remote_project_id.as_deref(), Some("proj-retry-uuid"));
         assert_eq!(mid_rec.last_sync_hashes_json, "{}");
 
-        // 2. Retry publish: must NOT call POST /api/projects again, must still send `force_local`,
-        //    and persists non-empty `last_sync_hashes_json`.
+        // 2. Retry publish when `remote_project_id` is non-empty and `base_hashes` is empty:
+        //    must NOT recreate project, must NOT auto-send `force_local`, and must fail closed
+        //    with `desktop.sync_baseline_missing`.
+        let retry_err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect_err("linked project with empty base_hashes must refuse auto force_local");
+        assert_eq!(retry_err.code, "desktop.sync_baseline_missing");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Once a non-empty baseline exists, publish proceeds without `force_local` so real
+        //    server conflict detection remains enabled.
+        let initial_hashes = compute_project_entity_hashes(
+            &sample_project_envelope("retry-proj", "Retry Proj"),
+            true,
+        )
+        .expect("hashes");
+        db.upsert_mock_project(&MockProjectRecord {
+            last_sync_hashes_json: serde_json::to_string(&initial_hashes).expect("json"),
+            ..mid_rec
+        })
+        .await
+        .expect("seed baseline");
         let published = mgr
             .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
             .await
-            .expect("retry publish succeeds");
+            .expect("publish with non-empty baseline succeeds");
         assert_eq!(create_hits.load(Ordering::SeqCst), 1);
         assert_eq!(push_hits.load(Ordering::SeqCst), 2);
         let persisted_hashes: BTreeMap<String, String> =
             serde_json::from_str(&published.last_sync_hashes_json).expect("parse hashes");
-        assert!(
-            !persisted_hashes.is_empty(),
-            "last_sync_hashes_json must be non-empty after successful retry publish"
-        );
         assert!(persisted_hashes.contains_key("bank_set:global"));
-
-        // 3. Subsequent publish with non-empty `base_hashes` omits `conflict_strategy` so real
-        //    server conflict detection remains enabled.
-        mgr.local_project_publish(&db, &vault, &storage_root, &local_rec.id)
-            .await
-            .expect("third publish succeeds");
-        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(push_hits.load(Ordering::SeqCst), 3);
 
         let recorded = seen_strategies.lock().expect("lock").clone();
         assert_eq!(
             recorded,
-            vec![
-                Some("force_local".to_string()),
-                Some("force_local".to_string()),
-                None,
-            ]
+            vec![Some("force_local".to_string()), None]
         );
 
         server_task.abort();
@@ -4539,6 +4640,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .expect("save corrupt-proj");
         workspace_store::ensure_global_bank_set_file(&local_dir, None).expect("global set");
@@ -4676,6 +4778,243 @@ mod tests {
             .expect_err("corrupt remote personal base_hashes must fail closed");
             assert_eq!(pull_err.code, "desktop.sync_invalid_payload");
         }
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_project_publish_with_remote_id_and_empty_baseline_refuses_force_local() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let create_hits = Arc::new(AtomicUsize::new(0));
+        let push_hits = Arc::new(AtomicUsize::new(0));
+
+        let create_clone = Arc::clone(&create_hits);
+        let push_clone = Arc::clone(&push_hits);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, _body| {
+            let creates = Arc::clone(&create_clone);
+            let pushes = Arc::clone(&push_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-guard", "username": "guard" } }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/projects" {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::CREATED, json!({ "project": { "id": "unexpected" } }));
+                }
+                if method == Method::POST && uri.ends_with("/sync/push") {
+                    pushes.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::OK, json!({ "ok": true }));
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        mgr.login_token(
+            &db,
+            &vault,
+            TokenLoginRequest {
+                server_url: server_url.clone(),
+                token: "smu_guard_token".to_string(),
+                profile_name: Some("Guard Server".to_string()),
+                project_code: None,
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .expect("login");
+
+        let local_dir = storage_root.join("projects/linked-empty");
+        workspace_store::save_workspace_with_options(
+            &local_dir,
+            &sample_project_envelope("linked-empty", "Linked Empty"),
+            None,
+            true,
+            None,
+            false,
+        )
+        .expect("save linked-empty");
+        let rec = db
+            .upsert_mock_project(&MockProjectRecord {
+                id: "local-linked-empty".to_string(),
+                project_code: "linked-empty".to_string(),
+                name: "Linked Empty".to_string(),
+                relative_path: "projects/linked-empty".to_string(),
+                enabled: true,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                remote_server_url: Some(server_url),
+                remote_project_id: Some("remote-existing-uuid".to_string()),
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("insert linked-empty");
+
+        let err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &rec.id)
+            .await
+            .expect_err("must reject empty baseline for existing remote project");
+        assert_eq!(err.code, "desktop.sync_baseline_missing");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 0);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn personal_sync_commit_push_parses_409_confirm_deletes_and_forwards_flags() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_bodies);
+
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, body| {
+            let bodies = Arc::clone(&seen_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-del", "username": "deleter" } }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/personal/sync/push" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let confirmed_deletes = v
+                        .get("confirm_deletes")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let confirmed_replace = v
+                        .get("confirm_replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let count = {
+                        let mut guard = bodies.lock().expect("lock");
+                        guard.push(v.clone());
+                        guard.len()
+                    };
+                    if count == 1 && !confirmed_deletes {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": {
+                                    "code": "server.sync_confirm_deletes_required",
+                                    "message_zh": "需要确认删除云端实体",
+                                    "message_en": "Confirmation required before deleting remote entities"
+                                },
+                                "pending_delete_keys": ["request:a", "env:old"]
+                            }),
+                        );
+                    }
+                    if count == 2 && confirmed_deletes {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": {
+                                    "code": "server.sync_confirm_replace_required",
+                                    "message_zh": "需要确认替换云端空间",
+                                    "message_en": "Confirmation required before replacing remote space",
+                                    "pending_delete_keys": ["bank_set:legacy"]
+                                }
+                            }),
+                        );
+                    }
+                    assert!(confirmed_replace);
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "space": v["space"],
+                            "base_hashes": { "bank_set:global": "abc" },
+                            "revision": "rev-after-confirm"
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        mgr.login_token(
+            &db,
+            &vault,
+            TokenLoginRequest {
+                server_url,
+                token: "smu_confirm_token".to_string(),
+                profile_name: Some("Confirm Server".to_string()),
+                project_code: None,
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .expect("login");
+
+        let out1 = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: Some("fail".to_string()),
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("409 confirm_deletes returns structured outcome");
+        assert!(!out1.synced);
+        assert!(out1.confirm_required);
+        assert_eq!(
+            out1.confirm_code.as_deref(),
+            Some("server.sync_confirm_deletes_required")
+        );
+        assert_eq!(out1.pending_delete_keys, vec!["request:a", "env:old"]);
+
+        let out2 = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: Some("fail".to_string()),
+                    confirm_deletes: true,
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("409 confirm_replace returns structured outcome");
+        assert!(!out2.synced);
+        assert!(out2.confirm_required);
+        assert_eq!(
+            out2.confirm_code.as_deref(),
+            Some("server.sync_confirm_replace_required")
+        );
+        assert_eq!(out2.pending_delete_keys, vec!["bank_set:legacy"]);
+
+        let out3 = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: Some("fail".to_string()),
+                    confirm_replace: true,
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("confirmed replace succeeds");
+        assert!(out3.synced);
+        assert!(!out3.confirm_required);
+        assert_eq!(out3.revision.as_deref(), Some("rev-after-confirm"));
+
+        let recorded = seen_bodies.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].get("confirm_deletes").is_none());
+        assert_eq!(recorded[1]["confirm_deletes"], json!(true));
+        assert_eq!(recorded[2]["confirm_replace"], json!(true));
 
         server_task.abort();
     }

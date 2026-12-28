@@ -29,7 +29,7 @@ use simmock_template::{DesktopLocalPolicy, OutboundCaller, OutboundPolicy};
 use crate::error::{sanitize_ascii, DesktopHostError};
 use crate::keyring::KeyringVault;
 use crate::runtime_db::RuntimeDb;
-use crate::workspace_store::{self, SavedRequestSpec};
+use crate::workspace_store::{self, SavedRequestSpec, WorkspaceParseError};
 
 /// SQLite `app_settings` key storing non-secret runtime captured overrides for Personal Domain.
 pub const SETTING_RUNTIME_VAR_OVERRIDES_PERSONAL: &str = "runtime_var_overrides:personal";
@@ -51,6 +51,26 @@ pub struct StorageStatus {
     pub notice: Option<DesktopHostError>,
 }
 
+/// Snapshot of Personal Domain environments and isolated parse errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalEnvsSnapshot {
+    /// Loaded valid environments from `<storage_root>/environments/`.
+    pub environments: Vec<EnvironmentSpec>,
+    /// Non-fatal single-file parse or validation diagnostics (files left untouched).
+    #[serde(default)]
+    pub parse_errors: Vec<WorkspaceParseError>,
+}
+
+/// Snapshot of Personal Domain Data Bank variable sets and isolated parse errors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalBankSetsSnapshot {
+    /// Loaded valid variable sets from `<storage_root>/bank/sets/` with runtime overrides overlaid.
+    pub sets: Vec<BankVariableSetSpec>,
+    /// Non-fatal single-file parse or validation diagnostics (files left untouched).
+    #[serde(default)]
+    pub parse_errors: Vec<WorkspaceParseError>,
+}
+
 /// Snapshot of Personal Domain saved requests and collection folders.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersonalRequestsSnapshot {
@@ -58,6 +78,9 @@ pub struct PersonalRequestsSnapshot {
     pub requests: Vec<SavedRequestSpec>,
     /// Loaded logical folder list from `<storage_root>/requests/collection.json`.
     pub directories: Vec<String>,
+    /// Non-fatal single-file parse or validation diagnostics (files left untouched).
+    #[serde(default)]
+    pub parse_errors: Vec<WorkspaceParseError>,
 }
 
 /// Runtime variable overrides map: `set_slug -> { var_key -> value_string }`.
@@ -329,10 +352,15 @@ pub fn compute_personal_space_canonical_hash(
 }
 
 /// Lists all Personal Domain environments from `<storage_root>/environments/*.env.json`.
-pub fn list_personal_envs(storage_root: &Path) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
+pub fn list_personal_envs(storage_root: &Path) -> Result<PersonalEnvsSnapshot, DesktopHostError> {
     let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
     let mut parse_errors = Vec::new();
-    workspace_store::load_split_environments(&canonical_root, &mut parse_errors)
+    let environments =
+        workspace_store::load_split_environments(&canonical_root, &mut parse_errors)?;
+    Ok(PersonalEnvsSnapshot {
+        environments,
+        parse_errors,
+    })
 }
 
 /// Validates and atomically writes a Personal Domain environment file.
@@ -373,7 +401,35 @@ pub fn delete_personal_env(storage_root: &Path, slug: &str) -> Result<bool, Desk
     if !path.exists() {
         return Ok(false);
     }
-    fs::remove_file(&path).map_err(|err| {
+    let meta = fs::symlink_metadata(&path).map_err(|err| {
+        DesktopHostError::io(
+            format!("检查个人环境文件元数据失败 `{rel}`"),
+            format!("Failed to inspect personal environment metadata `{rel}`"),
+            err,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(DesktopHostError::new(
+            "desktop.invalid_workspace_path",
+            format!("拒绝删除非普通文件或符号链接 `{rel}`"),
+            format!("Refusing to delete non-regular file or symlink `{rel}`"),
+        ));
+    }
+    let canonical_target = fs::canonicalize(&path).map_err(|err| {
+        DesktopHostError::io(
+            format!("解析个人环境文件路径失败 `{rel}`"),
+            format!("Failed to canonicalize personal environment path `{rel}`"),
+            err,
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(DesktopHostError::new(
+            "desktop.invalid_workspace_path",
+            format!("拒绝删除存储目录外的路径 `{rel}`"),
+            format!("Refusing to delete path outside storage root `{rel}`"),
+        ));
+    }
+    fs::remove_file(&canonical_target).map_err(|err| {
         DesktopHostError::io(
             format!("删除个人环境文件失败 `{rel}`"),
             format!("Failed to delete personal environment file `{rel}`"),
@@ -388,14 +444,14 @@ pub fn delete_personal_env(storage_root: &Path, slug: &str) -> Result<bool, Desk
 pub async fn list_personal_bank_sets(
     storage_root: &Path,
     db: &RuntimeDb,
-) -> Result<Vec<BankVariableSetSpec>, DesktopHostError> {
+) -> Result<PersonalBankSetsSnapshot, DesktopHostError> {
     let root = storage_root.to_path_buf();
-    let mut sets = tokio::task::spawn_blocking(move || {
+    let (mut sets, parse_errors) = tokio::task::spawn_blocking(move || {
         workspace_store::ensure_global_bank_set_file(&root, None)?;
         let canonical = workspace_store::canonicalize_workspace_root(&root)?;
         let mut parse_errors = Vec::new();
         let bank = workspace_store::load_split_bank(&canonical, &mut parse_errors)?;
-        Ok::<_, DesktopHostError>(bank.sets)
+        Ok::<_, DesktopHostError>((bank.sets, parse_errors))
     })
     .await
     .map_err(|err| {
@@ -407,7 +463,7 @@ pub async fn list_personal_bank_sets(
 
     let overrides = load_runtime_var_overrides(db, SETTING_RUNTIME_VAR_OVERRIDES_PERSONAL).await?;
     apply_runtime_var_overrides_to_sets(&mut sets, &overrides);
-    Ok(sets)
+    Ok(PersonalBankSetsSnapshot { sets, parse_errors })
 }
 
 /// Validates and atomically persists a Personal Domain Data Bank variable set.
@@ -463,69 +519,23 @@ pub fn list_personal_requests(
     Ok(PersonalRequestsSnapshot {
         requests,
         directories,
+        parse_errors,
     })
 }
 
-/// Validates and atomically upserts a Personal Domain saved request (including `pre_steps`/`post_steps`).
+/// Validates and atomically upserts a single Personal Domain saved request (including
+/// `pre_steps`/`post_steps`) without scanning or deleting any unlisted/corrupted files.
 pub fn save_personal_request(
     storage_root: &Path,
     request: SavedRequestSpec,
 ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
-    let trimmed_id = request.id.trim();
-    if trimmed_id.is_empty() {
-        return Err(DesktopHostError::invalid_input(
-            "个人请求缺少有效的 id",
-            "Personal saved request is missing a non-empty id",
-        ));
-    }
-    let display_rel = if request.name.trim().is_empty() {
-        format!("requests/{trimmed_id}.req.json")
-    } else {
-        format!("requests/{} ({trimmed_id})", request.name.trim())
-    };
-    workspace_store::validate_saved_request_secrets(&request, &display_rel)?;
-
-    let mut snap = list_personal_requests(storage_root)?;
-    if let Some(pos) = snap.requests.iter().position(|r| r.id == trimmed_id) {
-        snap.requests[pos] = request.clone();
-    } else {
-        snap.requests.push(request.clone());
-    }
-    let dir = request.directory_path.trim().to_string();
-    if !dir.is_empty() {
-        let mut seen: HashSet<String> = snap.directories.iter().cloned().collect();
-        if seen.insert(dir.clone()) {
-            snap.directories.push(dir);
-        }
-    }
-    workspace_store::save_workspace_requests(
-        storage_root,
-        &snap.requests,
-        &snap.directories,
-        None,
-    )?;
+    workspace_store::save_single_request_file(storage_root, &request, None)?;
     list_personal_requests(storage_root)
 }
 
-/// Deletes a Personal Domain saved request by `id`.
+/// Deletes only the Personal Domain saved request file matching `id`.
 pub fn delete_personal_request(storage_root: &Path, id: &str) -> Result<bool, DesktopHostError> {
-    let trimmed_id = id.trim();
-    if trimmed_id.is_empty() {
-        return Ok(false);
-    }
-    let mut snap = list_personal_requests(storage_root)?;
-    let before = snap.requests.len();
-    snap.requests.retain(|r| r.id != trimmed_id);
-    if snap.requests.len() == before {
-        return Ok(false);
-    }
-    workspace_store::save_workspace_requests(
-        storage_root,
-        &snap.requests,
-        &snap.directories,
-        None,
-    )?;
-    Ok(true)
+    workspace_store::delete_single_request_by_id(storage_root, id, None)
 }
 
 /// Executes a Personal Domain Data Bank operation (`db_query`, `redis_cmd`, or `http_call`) under
@@ -770,4 +780,119 @@ pub async fn run_personal_bank_operation(
     .await?;
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_store::{RequestAuthSpec, RequestBodyMode, RequestSettingsSpec};
+    use simmock_protocol::{GrpcCallType, ProtocolKind, WsFrameType};
+
+    fn sample_req(id: &str, name: &str, url: &str, dir: &str) -> SavedRequestSpec {
+        SavedRequestSpec {
+            id: id.to_string(),
+            name: name.to_string(),
+            protocol: ProtocolKind::Http,
+            directory_path: dir.to_string(),
+            sort_order: 0,
+            method: "GET".to_string(),
+            url: url.to_string(),
+            params: Vec::new(),
+            path_params: Vec::new(),
+            headers: Vec::new(),
+            disabled_auto_headers: Vec::new(),
+            auth: RequestAuthSpec::default(),
+            body_mode: RequestBodyMode::None,
+            body_text: String::new(),
+            multipart_fields: Vec::new(),
+            binary_file_path: String::new(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            graphql_operation_name: String::new(),
+            grpc_service: String::new(),
+            grpc_method: String::new(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: String::new(),
+            grpc_metadata: Vec::new(),
+            ws_send_text: String::new(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            settings: RequestSettingsSpec::default(),
+            description: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn save_and_delete_personal_request_preserve_broken_and_manual_files_and_report_parse_errors()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let req_dir = root.join("requests");
+        fs::create_dir_all(&req_dir).expect("mkdir requests");
+
+        let good_req = sample_req("good-id", "Good", "https://example.com/v1", "");
+        let good_path = req_dir.join("good.req.json");
+        fs::write(
+            &good_path,
+            serde_json::to_vec_pretty(&good_req).expect("serialize good"),
+        )
+        .expect("write good.req.json");
+
+        let broken_bytes = b"{ invalid json syntax !!!".to_vec();
+        let broken_path = req_dir.join("broken.req.json");
+        fs::write(&broken_path, &broken_bytes).expect("write broken.req.json");
+
+        let manual_req = sample_req("manual-id", "Manual", "https://example.com/manual", "");
+        let manual_bytes = serde_json::to_vec_pretty(&manual_req).expect("serialize manual");
+        let manual_path = req_dir.join("manual.req.json");
+        fs::write(&manual_path, &manual_bytes).expect("write manual.req.json");
+
+        // Also seed a broken env and broken bank set file to verify parse_errors passthrough.
+        fs::create_dir_all(root.join("environments")).expect("mkdir envs");
+        fs::write(root.join("environments/broken.env.json"), "{ bad env").expect("write bad env");
+        fs::create_dir_all(root.join("bank/sets")).expect("mkdir bank sets");
+        fs::write(root.join("bank/sets/broken.set.json"), "{ bad set").expect("write bad set");
+
+        // Save modified `good` request -> broken & manual must remain byte-for-byte intact.
+        let updated_good = sample_req("good-id", "Good Updated", "https://example.com/v2", "");
+        let snap = save_personal_request(root, updated_good).expect("save updated good");
+        assert_eq!(fs::read(&broken_path).expect("read broken"), broken_bytes);
+        assert_eq!(fs::read(&manual_path).expect("read manual"), manual_bytes);
+        assert!(snap
+            .requests
+            .iter()
+            .any(|r| r.id == "good-id" && r.url == "https://example.com/v2"));
+        assert!(snap
+            .requests
+            .iter()
+            .any(|r| r.id == "manual-id"));
+        assert!(snap
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "requests/broken.req.json"));
+
+        // Verify env & bank list functions also surface parse_errors.
+        let env_snap = list_personal_envs(root).expect("list envs");
+        assert!(env_snap
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "environments/broken.env.json"));
+
+        let db = RuntimeDb::open(&root.join("runtime.db")).await.expect("open db");
+        let bank_snap = list_personal_bank_sets(root, &db).await.expect("list bank sets");
+        assert!(bank_snap
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "bank/sets/broken.set.json"));
+
+        // Delete `good-id` -> only `good.req.json` is deleted; broken & manual stay untouched.
+        let deleted = delete_personal_request(root, "good-id").expect("delete good");
+        assert!(deleted);
+        assert!(!good_path.exists());
+        assert_eq!(fs::read(&broken_path).expect("read broken after del"), broken_bytes);
+        assert_eq!(fs::read(&manual_path).expect("read manual after del"), manual_bytes);
+    }
 }

@@ -22,6 +22,7 @@ import {
   X,
   Zap,
 } from 'lucide-vue-next'
+import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore } from '../../stores/debug.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
@@ -2005,6 +2006,13 @@ onBeforeUnmount(() => {
       </span>
       <ChevronRight :size="13" />
     </button>
+
+    <PersonalParseErrorsBanner
+      v-if="!workspace.activeWorkspaceId"
+      :errors="requests.personalRequestParseErrors"
+      :locale="workbench.locale"
+      compact
+    />
 
     <!-- Top Search & Create Actions -->
     <div class="sidebar-header">

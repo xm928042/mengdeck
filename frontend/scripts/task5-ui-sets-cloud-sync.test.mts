@@ -173,7 +173,7 @@ test('useBankStore protects global set and strips secret values before saving pe
         return set
       }
       if (cmd === HOST_IPC_COMMANDS.personalBankSetList) {
-        return savedPayloads
+        return { sets: savedPayloads, parse_errors: [] }
       }
       if (cmd === HOST_IPC_COMMANDS.personalBankSetDelete) {
         return true
@@ -393,10 +393,10 @@ test('Round 1 Critical 1: useRequestsStore saves personal requests with pre_step
       if (cmd === HOST_IPC_COMMANDS.personalRequestSave) {
         const req = args.request as SavedRequestSpec
         savedRequests.push(req)
-        return { requests: savedRequests, directories: [] }
+        return { requests: savedRequests, directories: [], parse_errors: [] }
       }
       if (cmd === HOST_IPC_COMMANDS.personalRequestList) {
-        return { requests: savedRequests, directories: [] }
+        return { requests: savedRequests, directories: [], parse_errors: [] }
       }
       if (cmd === HOST_IPC_COMMANDS.personalRequestDelete) {
         return true

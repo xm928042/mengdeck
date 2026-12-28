@@ -1407,9 +1407,20 @@ export interface MockProjectCreateParams {
   standaloneKeepPrefix?: boolean | null
 }
 
+export interface PersonalEnvsSnapshot {
+  environments: EnvironmentSpec[]
+  parse_errors: WorkspaceParseError[]
+}
+
+export interface PersonalBankSetsSnapshot {
+  sets: BankVariableSetSpec[]
+  parse_errors: WorkspaceParseError[]
+}
+
 export interface PersonalRequestsSnapshot {
   requests: SavedRequestSpec[]
   directories: string[]
+  parse_errors?: WorkspaceParseError[]
 }
 
 export interface PersonalSpaceEnvelope {
@@ -1537,6 +1548,8 @@ export interface PersonalSyncPushRequest {
   conflict_strategy?: string | null
   resolutions?: Record<string, string> | null
   expected_revision?: string | null
+  confirm_deletes?: boolean | null
+  confirm_replace?: boolean | null
 }
 
 export interface PersonalSyncPushOutcome {
@@ -1544,6 +1557,9 @@ export interface PersonalSyncPushOutcome {
   conflict: boolean
   conflict_count: number
   pull_count: number
+  confirm_required?: boolean
+  confirm_code?: string | null
+  pending_delete_keys?: string[]
   plan?: SyncPlan | null
   space?: PersonalSpaceEnvelope | null
   base_hashes: Record<string, string>

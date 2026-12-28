@@ -1189,13 +1189,39 @@ pub fn delete_bank_variable_set(
     if !target.exists() {
         return Ok(false);
     }
+    let meta = fs::symlink_metadata(&target).map_err(|err| {
+        DesktopHostError::io(
+            format!("检查变量集文件元数据失败 `{rel}`"),
+            format!("Failed to inspect bank variable set metadata `{rel}`"),
+            err,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(invalid_workspace_path_error(
+            format!("拒绝删除非普通文件或符号链接 `{rel}`"),
+            format!("Refusing to delete non-regular file or symlink `{rel}`"),
+        ));
+    }
+    let canonical_target = fs::canonicalize(&target).map_err(|err| {
+        DesktopHostError::io(
+            format!("解析变量集文件路径失败 `{rel}`"),
+            format!("Failed to canonicalize bank variable set path `{rel}`"),
+            err,
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(invalid_workspace_path_error(
+            format!("拒绝删除工作区外的路径 `{rel}`"),
+            format!("Refusing to delete path outside storage root `{rel}`"),
+        ));
+    }
     if let Some(t) = tracker {
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = canonical_target.parent() {
             t.record_write(parent);
         }
-        t.record_write(&target);
+        t.record_write(&canonical_target);
     }
-    fs::remove_file(&target).map_err(|err| {
+    fs::remove_file(&canonical_target).map_err(|err| {
         DesktopHostError::io(
             format!("删除变量集文件失败 `{rel}`"),
             format!("Failed to remove bank variable set file `{rel}`"),
@@ -1353,7 +1379,14 @@ pub fn save_workspace(
     tracker: Option<&SelfWriteTracker>,
 ) -> Result<(), DesktopHostError> {
     let (standalone_port, standalone_keep_prefix) = read_existing_standalone_options(root);
-    save_workspace_with_options(root, project, standalone_port, standalone_keep_prefix, tracker)
+    save_workspace_with_options(
+        root,
+        project,
+        standalone_port,
+        standalone_keep_prefix,
+        tracker,
+        false,
+    )
 }
 
 /// Updates only desktop-local `standalone_port` and `standalone_keep_prefix` fields in
@@ -1418,6 +1451,7 @@ pub fn save_workspace_with_options(
     standalone_port: Option<u16>,
     standalone_keep_prefix: bool,
     tracker: Option<&SelfWriteTracker>,
+    allow_delete_unlisted: bool,
 ) -> Result<(), DesktopHostError> {
     // Hard secret gate BEFORE touching disk.
     validate_project_secrets(project).map_err(DesktopHostError::from)?;
@@ -1505,7 +1539,9 @@ pub fn save_workspace_with_options(
         atomic_write_bytes(&path, json.as_bytes(), tracker)?;
         written_env_files.insert(path);
     }
-    cleanup_stale_files_in_flat_dir(&env_dir, ".env.json", &written_env_files, tracker)?;
+    if allow_delete_unlisted {
+        cleanup_stale_files_in_flat_dir(&env_dir, ".env.json", &written_env_files, tracker)?;
+    }
 
     // 4. Write `bank/datasources.json` and `bank/sets/*.set.json` (always keeping built-in `global`).
     let bank_dir = resolve_safe_workspace_path(&canonical_root, "bank")?;
@@ -1546,7 +1582,9 @@ pub fn save_workspace_with_options(
         }
         written_set_files.insert(global_path);
     }
-    cleanup_stale_files_in_flat_dir(&sets_dir, ".set.json", &written_set_files, tracker)?;
+    if allow_delete_unlisted {
+        cleanup_stale_files_in_flat_dir(&sets_dir, ".set.json", &written_set_files, tracker)?;
+    }
 
     // 5. Write `apis/<sanitized_dir>/<slug>.api.json` + `<slug>.stubs/<idx>-<stub>.meta.json` + `.template.<ext>`.
     let apis_dir = resolve_safe_workspace_path(&canonical_root, "apis")?;
@@ -1634,7 +1672,9 @@ pub fn save_workspace_with_options(
             }
         }
     }
-    cleanup_stale_api_tree(&apis_dir, &written_api_files, tracker)?;
+    if allow_delete_unlisted {
+        cleanup_stale_api_tree(&apis_dir, &written_api_files, tracker)?;
+    }
 
     // 6. Write `scenarios/<slug>.scenario.json`.
     let scenarios_dir = resolve_safe_workspace_path(&canonical_root, "scenarios")?;
@@ -1653,12 +1693,14 @@ pub fn save_workspace_with_options(
         )?;
         written_scenario_files.insert(path);
     }
-    cleanup_stale_files_in_flat_dir(
-        &scenarios_dir,
-        ".scenario.json",
-        &written_scenario_files,
-        tracker,
-    )?;
+    if allow_delete_unlisted {
+        cleanup_stale_files_in_flat_dir(
+            &scenarios_dir,
+            ".scenario.json",
+            &written_scenario_files,
+            tracker,
+        )?;
+    }
 
     // 7. Write `load_plans/<slug>.load.json`.
     let load_plans_dir = resolve_safe_workspace_path(&canonical_root, "load_plans")?;
@@ -1677,12 +1719,14 @@ pub fn save_workspace_with_options(
         )?;
         written_load_plan_files.insert(path);
     }
-    cleanup_stale_files_in_flat_dir(
-        &load_plans_dir,
-        ".load.json",
-        &written_load_plan_files,
-        tracker,
-    )?;
+    if allow_delete_unlisted {
+        cleanup_stale_files_in_flat_dir(
+            &load_plans_dir,
+            ".load.json",
+            &written_load_plan_files,
+            tracker,
+        )?;
+    }
 
     // 8. Ensure asset directories exist & write `assets/assets.json` without touching user files.
     for dir_rel in ["protos", "datasets", "assets"] {
@@ -1706,6 +1750,7 @@ pub fn save_workspace_requests(
     requests: &[SavedRequestSpec],
     request_directories: &[String],
     tracker: Option<&SelfWriteTracker>,
+    allow_delete_unlisted: bool,
 ) -> Result<(), DesktopHostError> {
     // 1. Validate directories, unique request IDs, and secret hygiene BEFORE touching disk.
     let mut normalized_dirs = Vec::new();
@@ -1809,8 +1854,292 @@ pub fn save_workspace_requests(
         written_files.insert(req_path);
     }
 
-    cleanup_stale_request_tree(&requests_dir, &written_files, tracker)?;
+    if allow_delete_unlisted {
+        cleanup_stale_request_tree(&requests_dir, &written_files, tracker)?;
+    }
     Ok(())
+}
+
+/// Atomically upserts a single saved request file under `<root>/requests/` without scanning or
+/// deleting any unrelated, manually placed, or corrupted `.req.json` files.
+pub(crate) fn save_single_request_file(
+    root: &Path,
+    request: &SavedRequestSpec,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<(), DesktopHostError> {
+    let trimmed_id = request.id.trim();
+    if trimmed_id.is_empty() {
+        return Err(DesktopHostError::invalid_input(
+            "个人请求缺少有效的 id",
+            "Personal saved request is missing a non-empty id",
+        ));
+    }
+    let dir_segments = sanitize_logical_directory_segments(&request.directory_path)?;
+    let display_rel = if request.name.trim().is_empty() {
+        format!("requests/{trimmed_id}.req.json")
+    } else {
+        format!("requests/{} ({trimmed_id})", request.name.trim())
+    };
+    validate_saved_request_secrets(request, &display_rel)?;
+
+    if let Ok(meta) = fs::symlink_metadata(root) {
+        if !meta.is_dir() && !meta.file_type().is_symlink() {
+            return Err(invalid_workspace_path_error(
+                format!("工作区路径 `{}` 不是目录", root.display()),
+                format!("Workspace path `{}` is not a directory", root.display()),
+            ));
+        }
+    }
+
+    ensure_dir_all_tracked(root, tracker)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let _ = resolve_safe_workspace_path(&canonical_root, "requests")?;
+    let _ = resolve_safe_workspace_path(&canonical_root, "requests/collection.json")?;
+
+    let requests_dir = resolve_safe_workspace_path(&canonical_root, "requests")?;
+    ensure_dir_all_tracked(&requests_dir, tracker)?;
+    let canonical_requests_root = fs::canonicalize(&requests_dir).map_err(|err| {
+        DesktopHostError::io(
+            "无法解析工作区 requests 根目录",
+            "Failed to resolve workspace requests root directory",
+            err,
+        )
+    })?;
+
+    let mut req_files = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(canonical_requests_root.clone());
+    collect_recursive_files_with_suffix(
+        &canonical_root,
+        &canonical_requests_root,
+        &canonical_requests_root,
+        ".req.json",
+        None,
+        "requests/",
+        &mut visited_dirs,
+        &mut req_files,
+    )?;
+
+    let mut matching_paths: Vec<PathBuf> = Vec::new();
+    let mut other_paths: HashSet<PathBuf> = HashSet::new();
+    for (rel_path, abs_path) in req_files {
+        let matched = read_and_parse_json_value(&abs_path, &rel_path)
+            .ok()
+            .and_then(|val| {
+                val.get("id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim() == trimmed_id)
+            })
+            .unwrap_or(false);
+        if matched {
+            matching_paths.push(abs_path);
+        } else {
+            other_paths.insert(abs_path);
+        }
+    }
+
+    let mut rel_dir = PathBuf::from("requests");
+    for seg in &dir_segments {
+        rel_dir.push(seg);
+    }
+    let rel_dir_str = path_to_slash_string(&rel_dir);
+    let abs_dir = resolve_safe_workspace_path(&canonical_root, &rel_dir_str)?;
+    ensure_dir_all_tracked(&abs_dir, tracker)?;
+    let canonical_target_dir = fs::canonicalize(&abs_dir).map_err(|err| {
+        DesktopHostError::io(
+            format!("无法解析目标请求目录 `{rel_dir_str}`"),
+            format!("Failed to resolve target request directory `{rel_dir_str}`"),
+            err,
+        )
+    })?;
+
+    let target_path = if matching_paths.len() == 1
+        && matching_paths[0]
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .as_ref()
+            == Some(&canonical_target_dir)
+    {
+        matching_paths[0].clone()
+    } else {
+        let raw_slug = build_request_slug(request);
+        let mut candidate_slug = raw_slug.clone();
+        let mut counter = 2usize;
+        loop {
+            let candidate_rel = format!("{rel_dir_str}/{candidate_slug}.req.json");
+            let candidate_path = resolve_safe_workspace_path(&canonical_root, &candidate_rel)?;
+            if !other_paths.contains(&candidate_path) && (!candidate_path.exists() || matching_paths.contains(&candidate_path)) {
+                break candidate_path;
+            }
+            candidate_slug = format!("{raw_slug}-{counter}");
+            counter += 1;
+        }
+    };
+
+    let mut normalized_req = request.clone();
+    normalized_req.id = trimmed_id.to_string();
+    normalized_req.directory_path = dir_segments.join("/");
+
+    atomic_write_bytes(
+        &target_path,
+        to_pretty_json_deterministic(&normalized_req)?.as_bytes(),
+        tracker,
+    )?;
+
+    let canonical_written = fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+    for old_path in matching_paths {
+        let Ok(meta) = fs::symlink_metadata(&old_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(canonical_old) = fs::canonicalize(&old_path) else {
+            continue;
+        };
+        if canonical_old == canonical_written || !canonical_old.starts_with(&canonical_requests_root) {
+            continue;
+        }
+        if let Some(t) = tracker {
+            if let Some(parent) = canonical_old.parent() {
+                t.record_write(parent);
+            }
+            t.record_write(&canonical_old);
+        }
+        fs::remove_file(&canonical_old).map_err(|err| {
+            DesktopHostError::io(
+                format!("清理旧请求文件失败 `{}`", canonical_old.display()),
+                format!("Failed to remove superseded request file `{}`", canonical_old.display()),
+                err,
+            )
+        })?;
+    }
+
+    let dir_joined = dir_segments.join("/");
+    if !dir_joined.is_empty() {
+        let manifest_path =
+            resolve_safe_workspace_path(&canonical_root, "requests/collection.json")?;
+        let mut should_write = false;
+        let mut dirs: Vec<String> = Vec::new();
+        if !manifest_path.exists() {
+            dirs.push(dir_joined);
+            should_write = true;
+        } else if let Ok(val) =
+            read_and_parse_json_value(&manifest_path, "requests/collection.json")
+        {
+            if let Ok(manifest) = serde_json::from_value::<RequestCollectionManifest>(val) {
+                dirs = manifest.directories;
+                if !dirs.iter().any(|d| d == &dir_joined) {
+                    dirs.push(dir_joined);
+                    should_write = true;
+                }
+            }
+        }
+        if should_write {
+            let collection_manifest = RequestCollectionManifest { directories: dirs };
+            atomic_write_bytes(
+                &manifest_path,
+                to_pretty_json_deterministic(&collection_manifest)?.as_bytes(),
+                tracker,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Deletes only the single `.req.json` file(s) whose JSON `id` matches `id`, verifying the
+/// canonical target path resides inside `<root>/requests/` and leaving all other/corrupt files untouched.
+pub(crate) fn delete_single_request_by_id(
+    root: &Path,
+    id: &str,
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<bool, DesktopHostError> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(false);
+    }
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let Some(requests_dir) = resolve_optional_existing_dir(&canonical_root, "requests")? else {
+        return Ok(false);
+    };
+    let canonical_requests_root = fs::canonicalize(&requests_dir).map_err(|err| {
+        DesktopHostError::io(
+            "无法解析工作区 requests 根目录",
+            "Failed to resolve workspace requests root directory",
+            err,
+        )
+    })?;
+
+    let mut req_files = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(canonical_requests_root.clone());
+    collect_recursive_files_with_suffix(
+        &canonical_root,
+        &canonical_requests_root,
+        &canonical_requests_root,
+        ".req.json",
+        None,
+        "requests/",
+        &mut visited_dirs,
+        &mut req_files,
+    )?;
+
+    let mut deleted = false;
+    for (rel_path, abs_path) in req_files {
+        let Ok(val) = read_and_parse_json_value(&abs_path, &rel_path) else {
+            continue;
+        };
+        let is_target = val
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| raw.trim() == trimmed_id);
+        if !is_target {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&abs_path).map_err(|err| {
+            DesktopHostError::io(
+                format!("检查请求文件元数据失败 `{rel_path}`"),
+                format!("Failed to inspect request file metadata `{rel_path}`"),
+                err,
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(invalid_workspace_path_error(
+                format!("拒绝删除非普通文件或符号链接 `{rel_path}`"),
+                format!("Refusing to delete non-regular file or symlink `{rel_path}`"),
+            ));
+        }
+        let canonical_target = fs::canonicalize(&abs_path).map_err(|err| {
+            DesktopHostError::io(
+                format!("解析请求文件路径失败 `{rel_path}`"),
+                format!("Failed to canonicalize request file path `{rel_path}`"),
+                err,
+            )
+        })?;
+        if !canonical_target.starts_with(&canonical_requests_root) {
+            return Err(invalid_workspace_path_error(
+                format!("拒绝删除 requests 目录外的路径 `{rel_path}`"),
+                format!("Refusing to delete path outside requests directory `{rel_path}`"),
+            ));
+        }
+        if let Some(t) = tracker {
+            if let Some(parent) = canonical_target.parent() {
+                t.record_write(parent);
+            }
+            t.record_write(&canonical_target);
+        }
+        fs::remove_file(&canonical_target).map_err(|err| {
+            DesktopHostError::io(
+                format!("删除请求文件失败 `{rel_path}`"),
+                format!("Failed to delete request file `{rel_path}`"),
+                err,
+            )
+        })?;
+        deleted = true;
+    }
+
+    Ok(deleted)
 }
 
 /// Loads a workspace directory (either split directory layout or single-file monolithic
@@ -4389,7 +4718,8 @@ mod tests {
         project.scenarios.clear();
         project.load_plans.clear();
 
-        save_workspace(root, &project, None).expect("resave after deletions");
+        save_workspace_with_options(root, &project, None, true, None, true)
+            .expect("resave after deletions");
 
         assert!(!root.join("environments/staging-server.env.json").exists());
         assert!(!root.join("apis/realtime").exists());
@@ -4943,6 +5273,7 @@ mod tests {
                 "empty-folder".to_string(),
             ],
             Some(&tracker),
+            false,
         )
         .expect("save five-protocol requests");
 
@@ -4972,6 +5303,7 @@ mod tests {
             &[http_req.clone(), grpc_req.clone()],
             &["orders/v1".to_string()],
             None,
+            true,
         )
         .expect("save pruned requests");
         assert!(!root.join("requests/realtime").exists());
@@ -4991,6 +5323,7 @@ mod tests {
             &[http_req, grpc_req],
             &custom_order,
             None,
+            false,
         )
         .expect("save custom ordered directories");
         let reordered = load_workspace(&root).expect("reload custom ordered directories");
@@ -5010,7 +5343,7 @@ mod tests {
         .expect("write mono project");
 
         let req = make_saved_request("req-1", "Healthy Request", ProtocolKind::Http);
-        save_workspace_requests(&root, std::slice::from_ref(&req), &["smoke".to_string()], None)
+        save_workspace_requests(&root, std::slice::from_ref(&req), &["smoke".to_string()], None, false)
             .expect("save requests alongside mono project");
 
         fs::write(root.join("requests/broken.req.json"), "{ invalid json").expect("write broken");
@@ -5038,7 +5371,7 @@ mod tests {
             enabled: true,
             description: String::new(),
         }];
-        let err = save_workspace_requests(&root, &[bad_auth], &[], None)
+        let err = save_workspace_requests(&root, &[bad_auth], &[], None, false)
             .expect_err("must reject raw Bearer token");
         assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
 
@@ -5050,14 +5383,14 @@ mod tests {
             enabled: true,
             description: String::new(),
         }];
-        let err = save_workspace_requests(&root, &[bad_apikey], &[], None)
+        let err = save_workspace_requests(&root, &[bad_apikey], &[], None, false)
             .expect_err("must reject raw X-Api-Key");
         assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
 
         // 3. Raw smp_ token in body.
         let mut bad_smp = make_saved_request("req-bad-smp", "Bad SMP", ProtocolKind::Http);
         bad_smp.body_text = r#"{"token":"smp_live_123456"}"#.to_string();
-        let err = save_workspace_requests(&root, &[bad_smp], &[], None)
+        let err = save_workspace_requests(&root, &[bad_smp], &[], None, false)
             .expect_err("must reject raw smp_ token");
         assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
 
@@ -5065,13 +5398,13 @@ mod tests {
         let mut bad_pem = make_saved_request("req-bad-pem", "Bad PEM", ProtocolKind::Http);
         bad_pem.body_text = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
             .to_string();
-        let err = save_workspace_requests(&root, &[bad_pem], &[], None)
+        let err = save_workspace_requests(&root, &[bad_pem], &[], None, false)
             .expect_err("must reject PEM private key");
         assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
 
         // 5. Templated placeholders (${vars.*} and {{ vars.* }}) are allowed.
         let clean = make_saved_request("req-clean", "Clean Templated", ProtocolKind::Http);
-        save_workspace_requests(&root, &[clean], &[], None)
+        save_workspace_requests(&root, &[clean], &[], None, false)
             .expect("templated auth headers must be allowed");
     }
 
@@ -5086,11 +5419,11 @@ mod tests {
 
         let mut bad_req = make_saved_request("req-trav", "Traversal", ProtocolKind::Http);
         bad_req.directory_path = "../escape".to_string();
-        let err = save_workspace_requests(&root, &[bad_req], &[], None)
+        let err = save_workspace_requests(&root, &[bad_req], &[], None, false)
             .expect_err("must reject ../escape in directory_path");
         assert_eq!(err.code, "desktop.invalid_workspace_path");
 
-        let err = save_workspace_requests(&root, &[], &["../escape".to_string()], None)
+        let err = save_workspace_requests(&root, &[], &["../escape".to_string()], None, false)
             .expect_err("must reject ../escape in request_directories");
         assert_eq!(err.code, "desktop.invalid_workspace_path");
 
@@ -5610,7 +5943,7 @@ mod tests {
         let root = temp.path().join("standalone-ws");
         let proj = create_default_project("standalone", "Standalone", 9000);
 
-        save_workspace_with_options(&root, &proj, Some(9123), false, None)
+        save_workspace_with_options(&root, &proj, Some(9123), false, None, false)
             .expect("save with standalone options");
         let inspected = inspect_workspace_folder(&root).expect("inspect workspace");
         assert_eq!(inspected.standalone_port, Some(9123));
@@ -5669,7 +6002,7 @@ mod tests {
             assertions: Vec::new(),
             target_set_slug: None,
         }];
-        save_workspace_requests(&root, &[req.clone()], &[], None).expect("save request with steps");
+        save_workspace_requests(&root, &[req.clone()], &[], None, false).expect("save request with steps");
         let with_req = load_workspace(&root).expect("load with request");
         assert_eq!(with_req.requests.len(), 1);
         assert_eq!(with_req.requests[0].pre_steps, req.pre_steps);
@@ -5682,7 +6015,7 @@ mod tests {
             token: "raw-bearer-token-secret".to_string(),
             ..RequestAuthSpec::default()
         };
-        let auth_err = save_workspace_requests(&root, &[bad_auth_req], &[], None)
+        let auth_err = save_workspace_requests(&root, &[bad_auth_req], &[], None, false)
             .expect_err("plaintext auth.token must be rejected");
         assert_eq!(auth_err.code, "protocol.secret_plaintext_forbidden");
 

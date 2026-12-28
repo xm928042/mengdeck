@@ -58,7 +58,9 @@ use crate::gateway_manager::{
     DEFAULT_UNIFIED_GATEWAY_PORT,
 };
 use crate::keyring::KeyringVault;
-use crate::personal_domain::{self, PersonalRequestsSnapshot, StorageStatus};
+use crate::personal_domain::{
+    self, PersonalBankSetsSnapshot, PersonalEnvsSnapshot, PersonalRequestsSnapshot, StorageStatus,
+};
 use crate::server_auth::{
     CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
     PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
@@ -1177,6 +1179,7 @@ impl DesktopHostRuntime {
                 &requests,
                 &request_directories,
                 Some(&tracker),
+                false,
             )?;
             workspace_store::load_workspace(&write_root)
         })
@@ -4503,6 +4506,7 @@ impl DesktopHostRuntime {
                 standalone_port,
                 keep_prefix,
                 None,
+                false,
             )?;
             workspace_store::ensure_global_bank_set_file(&save_root, None)?;
             Ok::<_, DesktopHostError>(())
@@ -4990,7 +4994,7 @@ impl DesktopHostRuntime {
     }
 
     /// Lists Personal Domain environments from `<storage_root>/environments/`.
-    pub async fn personal_env_list(&self) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
+    pub async fn personal_env_list(&self) -> Result<PersonalEnvsSnapshot, DesktopHostError> {
         let storage_root = self.ensure_storage_root().await?;
         tokio::task::spawn_blocking(move || personal_domain::list_personal_envs(&storage_root))
             .await
@@ -5037,7 +5041,7 @@ impl DesktopHostRuntime {
     /// Lists Personal Domain Data Bank variable sets with local runtime overrides overlaid.
     pub async fn personal_bank_set_list(
         &self,
-    ) -> Result<Vec<BankVariableSetSpec>, DesktopHostError> {
+    ) -> Result<PersonalBankSetsSnapshot, DesktopHostError> {
         let storage_root = self.ensure_storage_root().await?;
         personal_domain::list_personal_bank_sets(&storage_root, &self.inner.db).await
     }
@@ -10919,6 +10923,7 @@ service Greeter {
             standalone_port,
             standalone_keep_prefix,
             None,
+            false,
         )
         .expect("save mock project");
         project_root
@@ -11316,7 +11321,7 @@ service Greeter {
             .await
             .expect("save personal env");
         assert!(storage_root.join("environments/dev.env.json").is_file());
-        assert_eq!(runtime.personal_env_list().await.unwrap().len(), 1);
+        assert_eq!(runtime.personal_env_list().await.unwrap().environments.len(), 1);
 
         // Personal request CRUD preserves pre_steps / post_steps under <storage_root>/requests/.
         let req = SavedRequestSpec {
@@ -11525,7 +11530,7 @@ service Greeter {
             .personal_bank_set_list()
             .await
             .expect("list personal sets");
-        let auth_set = sets_after.iter().find(|s| s.slug == "session").unwrap();
+        let auth_set = sets_after.sets.iter().find(|s| s.slug == "session").unwrap();
         let tok_var = auth_set
             .variables
             .iter()
@@ -12143,6 +12148,7 @@ service Greeter {
 
         let sets_after_run = runtime.personal_bank_set_list().await.unwrap();
         let eph = sets_after_run
+            .sets
             .iter()
             .find(|s| s.slug == "ephemeral_set")
             .unwrap();
@@ -12173,6 +12179,7 @@ service Greeter {
             .expect("recreate ephemeral_set");
         let sets_recreated = runtime.personal_bank_set_list().await.unwrap();
         let eph2 = sets_recreated
+            .sets
             .iter()
             .find(|s| s.slug == "ephemeral_set")
             .unwrap();

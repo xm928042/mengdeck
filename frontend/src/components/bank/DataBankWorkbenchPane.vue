@@ -21,6 +21,7 @@ import {
   Trash2,
   Variable,
 } from 'lucide-vue-next'
+import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
@@ -1441,6 +1442,12 @@ onBeforeUnmount(() => {
         <ShieldAlert :size="14" class="banner-icon" />
         <span>{{ t('bank.personalReadonlyDsNote') }}</span>
       </div>
+
+      <PersonalParseErrorsBanner
+        v-if="isPersonalMode"
+        :errors="bank.personalBankParseErrors"
+        :locale="workbench.locale"
+      />
 
       <div
         v-if="hasValidationErrors"

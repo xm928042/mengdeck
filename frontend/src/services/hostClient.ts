@@ -89,6 +89,8 @@ import {
   type MockProjectSummary,
   type MockServerStatus,
   type PasswordLoginRequest,
+  type PersonalBankSetsSnapshot,
+  type PersonalEnvsSnapshot,
   type PersonalRequestsSnapshot,
   type PersonalSyncPlanResponse,
   type PersonalSyncPushOutcome,
@@ -4275,7 +4277,10 @@ export function createBrowserDemoTransport(): HostTransport {
         return refreshDemoMockSummary(summary)
       }
       case HOST_IPC_COMMANDS.personalEnvList: {
-        return Array.from(demoPersonalEnvs.values()).map((env) => cloneDeep(env))
+        return {
+          environments: Array.from(demoPersonalEnvs.values()).map((env) => cloneDeep(env)),
+          parse_errors: [],
+        } satisfies PersonalEnvsSnapshot
       }
       case HOST_IPC_COMMANDS.personalEnvSave: {
         const env = cloneDeep(args.env as EnvironmentSpec)
@@ -4290,7 +4295,10 @@ export function createBrowserDemoTransport(): HostTransport {
         return demoPersonalEnvs.delete(slug)
       }
       case HOST_IPC_COMMANDS.personalBankSetList: {
-        return Array.from(demoPersonalBankSets.values()).map((set) => cloneDeep(set))
+        return {
+          sets: Array.from(demoPersonalBankSets.values()).map((set) => cloneDeep(set)),
+          parse_errors: [],
+        } satisfies PersonalBankSetsSnapshot
       }
       case HOST_IPC_COMMANDS.personalBankSetSave: {
         const set = cloneDeep(args.set as BankVariableSetSpec)
@@ -4323,6 +4331,7 @@ export function createBrowserDemoTransport(): HostTransport {
         return {
           requests: Array.from(demoPersonalRequests.values()).map((req) => cloneDeep(req)),
           directories: [...demoPersonalDirectories],
+          parse_errors: [],
         } satisfies PersonalRequestsSnapshot
       }
       case HOST_IPC_COMMANDS.personalRequestSave: {
@@ -4334,6 +4343,7 @@ export function createBrowserDemoTransport(): HostTransport {
         return {
           requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
           directories: [...demoPersonalDirectories],
+          parse_errors: [],
         } satisfies PersonalRequestsSnapshot
       }
       case HOST_IPC_COMMANDS.personalRequestDelete: {
@@ -4522,6 +4532,9 @@ export function createBrowserDemoTransport(): HostTransport {
           conflict: false,
           conflict_count: 0,
           pull_count: 0,
+          confirm_required: false,
+          confirm_code: null,
+          pending_delete_keys: [],
           plan: null,
           space: null,
           base_hashes: {},
@@ -5518,8 +5531,8 @@ export class HostClient {
     })
   }
 
-  personalEnvList(): Promise<EnvironmentSpec[]> {
-    return this.invoke<EnvironmentSpec[]>(HOST_IPC_COMMANDS.personalEnvList)
+  personalEnvList(): Promise<PersonalEnvsSnapshot> {
+    return this.invoke<PersonalEnvsSnapshot>(HOST_IPC_COMMANDS.personalEnvList)
   }
 
   personalEnvSave(env: EnvironmentSpec): Promise<EnvironmentSpec> {
@@ -5530,8 +5543,8 @@ export class HostClient {
     return this.invoke<boolean>(HOST_IPC_COMMANDS.personalEnvDelete, { slug })
   }
 
-  personalBankSetList(): Promise<BankVariableSetSpec[]> {
-    return this.invoke<BankVariableSetSpec[]>(HOST_IPC_COMMANDS.personalBankSetList)
+  personalBankSetList(): Promise<PersonalBankSetsSnapshot> {
+    return this.invoke<PersonalBankSetsSnapshot>(HOST_IPC_COMMANDS.personalBankSetList)
   }
 
   personalBankSetSave(set: BankVariableSetSpec): Promise<BankVariableSetSpec> {

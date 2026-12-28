@@ -6,6 +6,7 @@ import type {
   DesktopHostError,
   ProtocolKind,
   SavedRequestSpec,
+  WorkspaceParseError,
   WorkspaceSnapshot,
 } from '../types/host.ts'
 import { cloneValue, defaultMethodForProtocol } from '../utils/apiDraft.ts'
@@ -96,6 +97,7 @@ export const useRequestsStore = defineStore('requests', () => {
   const draftDirectories = ref<string[]>([])
   const personalRequests = shallowRef<SavedRequestSpec[]>([])
   const personalDirectories = ref<string[]>([])
+  const personalRequestParseErrors = ref<WorkspaceParseError[]>([])
   const personalSaving = ref<boolean>(false)
   const isDirty = ref<boolean>(false)
   const saving = ref<boolean>(false)
@@ -909,6 +911,7 @@ export const useRequestsStore = defineStore('requests', () => {
       const snap = await client.personalRequestList()
       personalRequests.value = cloneValue(snap.requests ?? [])
       personalDirectories.value = [...(snap.directories ?? [])]
+      personalRequestParseErrors.value = [...(snap.parse_errors ?? [])]
       return personalRequests.value
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
@@ -939,6 +942,7 @@ export const useRequestsStore = defineStore('requests', () => {
       const snap = await client.personalRequestSave(payload)
       personalRequests.value = cloneValue(snap.requests ?? [])
       personalDirectories.value = [...(snap.directories ?? [])]
+      personalRequestParseErrors.value = [...(snap.parse_errors ?? [])]
       return personalRequests.value.find((item) => item.id === trimmedId) ?? payload
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
@@ -969,6 +973,7 @@ export const useRequestsStore = defineStore('requests', () => {
     draftDirectories,
     personalRequests,
     personalDirectories,
+    personalRequestParseErrors,
     personalSaving,
     activeRequests,
     activeDirectories,

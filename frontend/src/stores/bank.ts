@@ -7,6 +7,7 @@ import type {
   DataSourceHealthReport,
   DesktopHostError,
   JsonValue,
+  WorkspaceParseError,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
 import { useWorkspaceStore } from './workspace.ts'
@@ -31,6 +32,7 @@ export const useBankStore = defineStore('bank', () => {
   // Personal Domain variable sets & operations
   const bankMode = ref<'workspace' | 'personal'>('workspace')
   const personalSets = ref<BankVariableSetSpec[]>([])
+  const personalBankParseErrors = ref<WorkspaceParseError[]>([])
   const personalLoading = ref(false)
   const personalSaving = ref(false)
   const personalError = ref<DesktopHostError | null>(null)
@@ -52,9 +54,10 @@ export const useBankStore = defineStore('bank', () => {
     personalLoading.value = true
     personalError.value = null
     try {
-      const list = await client.personalBankSetList()
-      personalSets.value = list
-      return list
+      const snap = await client.personalBankSetList()
+      personalSets.value = snap.sets ?? []
+      personalBankParseErrors.value = snap.parse_errors ?? []
+      return personalSets.value
     } catch (err: unknown) {
       personalError.value = parseHostError(err)
       return personalSets.value
@@ -279,6 +282,7 @@ export const useBankStore = defineStore('bank', () => {
     lastError,
     bankMode,
     personalSets,
+    personalBankParseErrors,
     personalLoading,
     personalSaving,
     personalError,

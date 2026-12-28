@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
@@ -19,9 +19,13 @@ import {
   Settings,
   ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-vue-next'
+import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import SmSelect from '../common/SmSelect.vue'
+import { useBankStore } from '../../stores/bank.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useRequestsStore } from '../../stores/requests.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -30,6 +34,7 @@ import type {
   SyncAction,
   SyncConflictStatus,
   SyncItemDiff,
+  WorkspaceParseError,
 } from '../../types/host.ts'
 import {
   parseSecretRefCandidates,
@@ -51,6 +56,8 @@ type SyncFilterMode = 'all' | 'conflict' | 'push' | 'pull' | 'converged' | 'unch
 const { t } = useI18n()
 const sync = useSyncStore()
 const storage = useStorageStore()
+const bank = useBankStore()
+const requests = useRequestsStore()
 const mockProjects = useMockProjectsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
@@ -58,8 +65,23 @@ const workspace = useWorkspaceStore()
 const personalNotice = ref('')
 const projectsError = ref('')
 
+const personalQuarantineErrors = computed<WorkspaceParseError[]>(() => {
+  const seen = new Set<string>()
+  const merged: WorkspaceParseError[] = []
+  for (const item of [
+    ...storage.personalEnvParseErrors,
+    ...bank.personalBankParseErrors,
+    ...requests.personalRequestParseErrors,
+  ]) {
+    if (!seen.has(item.relative_path)) {
+      seen.add(item.relative_path)
+      merged.push(item)
+    }
+  }
+  return merged
+})
+
 const personalStrategyOptions = computed<SmSelectOption[]>(() => [
-  { value: '', label: t('sync.personalStrategyDefault') },
   { value: 'fail', label: t('sync.personalStrategyFail') },
   { value: 'local', label: t('sync.personalStrategyLocal') },
   { value: 'force_local', label: t('sync.personalStrategyForceLocal') },
@@ -100,6 +122,24 @@ async function handleCommitPersonalPush(): Promise<void> {
     personalNotice.value = t('sync.personalSyncSuccessMsg', {
       n: Object.keys(outcome.base_hashes).length,
     })
+  }
+}
+
+async function handleConfirmPendingDeletes(): Promise<void> {
+  personalNotice.value = ''
+  const outcome = await sync.confirmPendingDeletes()
+  if (outcome?.synced) {
+    personalNotice.value = t('sync.personalSyncSuccessMsg', {
+      n: Object.keys(outcome.base_hashes).length,
+    })
+  }
+}
+
+function handleConfirmKeyDown(event: KeyboardEvent): void {
+  if (sync.pendingDeleteConfirmation && event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    sync.cancelPendingDeletes()
   }
 }
 
@@ -386,6 +426,9 @@ watch(
   (mod) => {
     if (mod === 'sync') {
       void storage.refreshServerProfiles()
+      void storage.refreshPersonalEnvs()
+      void bank.refreshPersonalSets()
+      void requests.refreshPersonalRequests()
       void mockProjects.refreshAll()
       if (workspace.activeWorkspaceId) {
         void workspace.refreshSecretKeys('server-sync')
@@ -408,7 +451,12 @@ watch(
   { immediate: true },
 )
 
+onMounted(() => {
+  document.addEventListener('keydown', handleConfirmKeyDown, true)
+})
+
 onBeforeUnmount(() => {
+  document.removeEventListener('keydown', handleConfirmKeyDown, true)
   wipeTokenBuffer()
 })
 </script>
@@ -452,6 +500,11 @@ onBeforeUnmount(() => {
       data-testid="sync-personal-panel"
     >
       <div v-if="!isSignedIn" class="sync-empty-wrap">
+        <PersonalParseErrorsBanner
+          :errors="personalQuarantineErrors"
+          :locale="workbench.locale"
+          class="personal-signed-out-quarantine"
+        />
         <div class="sm-empty-state sync-empty-card">
           <Cloud :size="26" class="sync-accent-icon" />
           <h2 class="sync-empty-title">{{ t('sync.personalSignedOutTitle') }}</h2>
@@ -512,6 +565,11 @@ onBeforeUnmount(() => {
         </header>
 
         <div class="sync-banners">
+          <PersonalParseErrorsBanner
+            :errors="personalQuarantineErrors"
+            :locale="workbench.locale"
+          />
+
           <div
             v-if="sync.personalOutcome?.conflict"
             class="sm-alert sm-alert--danger"
@@ -1370,6 +1428,102 @@ onBeforeUnmount(() => {
       </template>
     </div>
     </template>
+
+    <Teleport to="body">
+      <Transition name="sm-modal">
+        <div
+          v-if="sync.pendingDeleteConfirmation"
+          class="sm-modal-backdrop sync-confirm-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          :aria-label="
+            sync.pendingDeleteConfirmation.code === 'server.sync_confirm_replace_required'
+              ? t('sync.personalReplaceConfirmTitle')
+              : t('sync.personalDeleteConfirmTitle')
+          "
+          data-testid="personal-delete-confirm-dialog"
+          @mousedown.self="sync.cancelPendingDeletes()"
+        >
+          <div class="sm-modal-card sync-confirm-card">
+            <div class="sm-modal-header">
+              <h2 class="sm-modal-title sync-confirm-title">
+                <AlertTriangle :size="16" class="sync-confirm-icon" />
+                <span>
+                  {{
+                    sync.pendingDeleteConfirmation.code === 'server.sync_confirm_replace_required'
+                      ? t('sync.personalReplaceConfirmTitle')
+                      : t('sync.personalDeleteConfirmTitle')
+                  }}
+                </span>
+              </h2>
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+                :aria-label="t('modals.cancel')"
+                @click="sync.cancelPendingDeletes()"
+              >
+                <X :size="15" />
+              </button>
+            </div>
+
+            <div class="sm-modal-body sync-confirm-body">
+              <div class="sm-alert sm-alert--danger" role="alert">
+                <AlertTriangle :size="15" class="alert-icon" />
+                <span>{{ t('sync.personalDeleteConfirmWarning') }}</span>
+              </div>
+              <p class="sync-confirm-detail">
+                {{ formatHostError(sync.pendingDeleteConfirmation.message, workbench.locale) }}
+              </p>
+              <div
+                v-if="sync.pendingDeleteConfirmation.pending_delete_keys.length > 0"
+                class="sync-delete-keys-box"
+              >
+                <div class="sync-delete-keys-label">
+                  {{
+                    t('sync.personalDeleteConfirmListLabel', {
+                      n: sync.pendingDeleteConfirmation.pending_delete_keys.length,
+                    })
+                  }}
+                </div>
+                <ul class="sync-delete-keys-list sm-mono sm-scroll">
+                  <li
+                    v-for="key in sync.pendingDeleteConfirmation.pending_delete_keys"
+                    :key="key"
+                    class="sync-delete-key-item"
+                  >
+                    {{ key }}
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="sm-modal-footer">
+              <button
+                type="button"
+                class="sm-btn"
+                data-testid="personal-delete-confirm-cancel-btn"
+                @click="sync.cancelPendingDeletes()"
+              >
+                {{ t('modals.cancel') }}
+              </button>
+              <button
+                type="button"
+                class="sm-btn sm-btn--danger"
+                :disabled="sync.personalPushing"
+                data-testid="personal-delete-confirm-submit-btn"
+                @click="handleConfirmPendingDeletes"
+              >
+                {{
+                  sync.pendingDeleteConfirmation.code === 'server.sync_confirm_replace_required'
+                    ? t('sync.personalReplaceConfirmAction')
+                    : t('sync.personalDeleteConfirmAction')
+                }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </section>
 </template>
 
@@ -2027,5 +2181,70 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.personal-signed-out-quarantine {
+  width: 100%;
+  max-width: 560px;
+  margin-bottom: 12px;
+}
+
+.sync-confirm-backdrop {
+  z-index: calc(var(--sm-wb-z-modal) + 12);
+}
+
+.sync-confirm-card {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.sync-confirm-title {
+  color: var(--sm-wb-danger);
+}
+
+.sync-confirm-icon {
+  color: var(--sm-wb-danger);
+  flex-shrink: 0;
+}
+
+.sync-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sync-confirm-detail {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--sm-wb-text-secondary);
+}
+
+.sync-delete-keys-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sync-delete-keys-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.sync-delete-keys-list {
+  margin: 0;
+  padding: 8px 10px 8px 26px;
+  max-height: 200px;
+  overflow-y: auto;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-danger-border);
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.sync-delete-key-item {
+  word-break: break-all;
 }
 </style>

@@ -39,7 +39,9 @@ use crate::host_runtime::{
     WorkspaceSnapshot, WorkspaceSummary,
 };
 use crate::keyring::KeyringVault;
-use crate::personal_domain::{PersonalRequestsSnapshot, StorageStatus};
+use crate::personal_domain::{
+    PersonalBankSetsSnapshot, PersonalEnvsSnapshot, PersonalRequestsSnapshot, StorageStatus,
+};
 use crate::server_auth::{
     CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
     PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
@@ -1905,7 +1907,7 @@ pub async fn mock_project_import_legacy(
 #[tauri::command]
 pub async fn personal_env_list(
     runtime: State<'_, DesktopHostRuntime>,
-) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
+) -> Result<PersonalEnvsSnapshot, DesktopHostError> {
     runtime.personal_env_list().await
 }
 
@@ -1932,7 +1934,7 @@ pub async fn personal_env_delete(
 #[tauri::command]
 pub async fn personal_bank_set_list(
     runtime: State<'_, DesktopHostRuntime>,
-) -> Result<Vec<BankVariableSetSpec>, DesktopHostError> {
+) -> Result<PersonalBankSetsSnapshot, DesktopHostError> {
     runtime.personal_bank_set_list().await
 }
 
