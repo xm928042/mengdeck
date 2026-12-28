@@ -23,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import SmSelect from '../common/SmSelect.vue'
+import { hostClient } from '../../services/hostClient.ts'
 import { useBankStore } from '../../stores/bank.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
@@ -64,6 +65,10 @@ const workspace = useWorkspaceStore()
 
 const personalNotice = ref('')
 const projectsError = ref('')
+const repairSecretVarKey = ref('SYNC_SECRET')
+const repairSecretValue = ref('')
+const repairSecretBusy = ref(false)
+const repairSecretError = ref('')
 
 const personalQuarantineErrors = computed<WorkspaceParseError[]>(() => {
   const seen = new Set<string>()
@@ -101,8 +106,8 @@ const personalDiffLines = computed<SyncDiffLine[]>(() => {
   const item = personalSelectedItem.value
   const plan = sync.personalPlan
   if (!item || !plan) return []
-  const localEntity = extractPersonalSyncEntity(plan.local_space, item.entity_key)
-  const remoteEntity = extractPersonalSyncEntity(plan.remote_space, item.entity_key)
+  const localEntity = extractPersonalSyncEntity(plan.local_space, item.entity_key, item.kind)
+  const remoteEntity = extractPersonalSyncEntity(plan.remote_space, item.entity_key, item.kind)
   return computeLineDiff(serializeSyncEntity(localEntity), serializeSyncEntity(remoteEntity))
 })
 
@@ -113,6 +118,54 @@ const isSignedIn = computed<boolean>(
 async function handlePullPersonalPlan(): Promise<void> {
   personalNotice.value = ''
   await sync.pullPersonalSyncPlan()
+}
+
+async function handleApplyPersonalPull(): Promise<void> {
+  personalNotice.value = ''
+  const res = await sync.applyPersonalSyncPull()
+  if (!res) return
+  if (res.applied) {
+    await Promise.all([
+      requests.refreshPersonalRequests(),
+      storage.refreshPersonalEnvs(),
+      bank.refreshPersonalSets(),
+      bank.refreshPersonalDatasources(),
+    ])
+    personalNotice.value = t('sync.personalApplyPullSuccess', {
+      upserts: res.applied_upserts.length,
+      deletes: res.applied_deletes.length,
+    })
+  } else if (res.conflicts.length > 0) {
+    personalNotice.value = t('sync.personalApplyPullConflicts', {
+      n: res.conflicts.length,
+    })
+  }
+}
+
+async function handleRepairPlaintextSecretAndRetry(): Promise<void> {
+  const secretVal = repairSecretValue.value.trim()
+  const keyName = repairSecretVarKey.value.trim() || 'SYNC_SECRET'
+  if (!secretVal || repairSecretBusy.value) return
+  repairSecretBusy.value = true
+  repairSecretError.value = ''
+  try {
+    const res = await hostClient.authSecretStoreAndBind({
+      domain: 'personal',
+      env_slug: storage.activePersonalEnvSlug || null,
+      preferred_key: keyName,
+      secret_value: secretVal,
+      description: 'Auto-migrated from plaintext secret sync repair',
+    })
+    repairSecretValue.value = ''
+    await storage.refreshPersonalEnvs()
+    sync.clearError()
+    personalNotice.value = t('sync.plaintextSecretFixSuccess', { expr: res.expression })
+    await handleCommitPersonalPush()
+  } catch (err: unknown) {
+    repairSecretError.value = formatHostError(err, workbench.locale)
+  } finally {
+    repairSecretBusy.value = false
+  }
 }
 
 async function handleCommitPersonalPush(): Promise<void> {
@@ -543,7 +596,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="sm-btn"
-                :disabled="sync.personalPulling || sync.personalPushing"
+                :disabled="sync.personalPulling || sync.personalPushing || sync.personalPullApplying"
                 data-testid="personal-sync-pull-btn"
                 @click="handlePullPersonalPlan"
               >
@@ -552,8 +605,18 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
+                class="sm-btn"
+                :disabled="sync.personalPulling || sync.personalPushing || sync.personalPullApplying"
+                data-testid="personal-sync-apply-pull-btn"
+                @click="handleApplyPersonalPull"
+              >
+                <RefreshCw :size="13" />
+                <span>{{ t('sync.personalApplyPullBtn') }}</span>
+              </button>
+              <button
+                type="button"
                 class="sm-btn sm-btn--primary"
-                :disabled="sync.personalPulling || sync.personalPushing"
+                :disabled="sync.personalPulling || sync.personalPushing || sync.personalPullApplying"
                 data-testid="personal-sync-push-btn"
                 @click="handleCommitPersonalPush"
               >
@@ -593,6 +656,45 @@ onBeforeUnmount(() => {
           <div v-if="sync.personalError" class="sm-alert sm-alert--danger" role="alert">
             <AlertTriangle :size="15" class="alert-icon" />
             <span>{{ formatHostError(sync.personalError, workbench.locale) }}</span>
+          </div>
+
+          <div
+            v-if="sync.plaintextSecretError"
+            class="sm-alert sm-alert--warning"
+            role="alert"
+            data-testid="personal-sync-plaintext-repair"
+          >
+            <KeyRound :size="15" class="alert-icon" />
+            <div class="guardrail-copy" style="width: 100%;">
+              <strong>{{ t('sync.plaintextSecretModalTitle') }}</strong>
+              <span>{{ t('sync.plaintextSecretModalDesc') }}</span>
+              <div class="sync-action-bar" style="margin-top: 8px;">
+                <input
+                  v-model="repairSecretVarKey"
+                  type="text"
+                  class="sm-input sm-mono"
+                  :placeholder="t('sync.plaintextSecretVarKeyLabel')"
+                  data-testid="sync-repair-key-input"
+                />
+                <input
+                  v-model="repairSecretValue"
+                  type="password"
+                  class="sm-input sm-mono"
+                  :placeholder="t('sync.plaintextSecretValueLabel')"
+                  data-testid="sync-repair-value-input"
+                />
+                <button
+                  type="button"
+                  class="sm-btn sm-btn--primary sm-btn--sm"
+                  :disabled="repairSecretBusy || !repairSecretValue.trim()"
+                  data-testid="sync-repair-submit-btn"
+                  @click="handleRepairPlaintextSecretAndRetry"
+                >
+                  {{ t('sync.plaintextSecretFixBtn') }}
+                </button>
+              </div>
+              <span v-if="repairSecretError" class="guardrail-err">{{ repairSecretError }}</span>
+            </div>
           </div>
 
           <div v-if="personalNotice" class="sm-alert sm-alert--success" data-testid="personal-sync-success">

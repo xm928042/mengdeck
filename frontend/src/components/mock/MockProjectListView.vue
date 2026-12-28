@@ -16,6 +16,7 @@ import {
   Search,
   Server,
   SlidersHorizontal,
+  Trash2,
   X,
 } from 'lucide-vue-next'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
@@ -25,9 +26,11 @@ import { useWorkbenchStore } from '../../stores/workbench.ts'
 import type { MockProjectSummary } from '../../types/host.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import {
+  buildLocalMockUrl,
   standalonePrefixMode,
   validateOptionalStandalonePort,
   type MockHubEntry,
+  type MockHubSourceFilter,
 } from '../../utils/mockHub.ts'
 import { formatDisplayPath } from '../../utils/workspacePath.ts'
 
@@ -52,6 +55,52 @@ const importError = ref('')
 const importNotice = ref('')
 const importing = ref(false)
 
+const deleteTarget = ref<MockProjectSummary | null>(null)
+const deleteFilesChecked = ref(false)
+const deleting = ref(false)
+
+const sourceFilters = computed<Array<{ value: MockHubSourceFilter; label: string }>>(() => [
+  { value: 'all', label: t('mockHub.filterAll') },
+  { value: 'local_only', label: t('mockHub.filterLocalOnly') },
+  { value: 'synced', label: t('mockHub.filterSynced') },
+  { value: 'cloud_only', label: t('mockHub.filterCloudOnly') },
+])
+
+function openDeleteModal(project: MockProjectSummary): void {
+  deleteTarget.value = project
+  deleteFilesChecked.value = false
+}
+
+function closeDeleteModal(): void {
+  if (deleting.value) return
+  deleteTarget.value = null
+}
+
+async function handleConfirmDelete(): Promise<void> {
+  const target = deleteTarget.value
+  if (!target || deleting.value) return
+  deleting.value = true
+  try {
+    const ok = await mockProjects.deleteProject(target.record.id, deleteFilesChecked.value)
+    if (ok) {
+      showToast('success', t('mockHub.deleteProjectSuccess', { code: target.record.project_code }))
+      deleteTarget.value = null
+    } else if (mockProjects.lastError) {
+      showToast('danger', formatHostError(mockProjects.lastError, workbench.locale))
+    }
+  } finally {
+    deleting.value = false
+  }
+}
+
+function syncStatusDetailLabel(project: MockProjectSummary): string | null {
+  const st = mockProjects.syncStatusById[project.record.id]
+  if (!st) return null
+  if (!st.has_baseline) return t('mockHub.syncStatusNoBaseline')
+  if (st.is_dirty) return t('mockHub.syncStatusDirty', { n: st.dirty_count })
+  return t('mockHub.syncStatusClean')
+}
+
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 
 function showToast(tone: 'success' | 'danger', text: string): void {
@@ -74,7 +123,7 @@ const cloudOnlyCount = computed(
   () => mockProjects.hubEntries.filter((entry) => entry.syncStatus === 'cloud_only').length,
 )
 
-const hasAnyEntries = computed(() => mockProjects.hubEntries.length > 0)
+const hasAnyEntries = computed(() => mockProjects.filteredHubEntries.length > 0)
 const isSearching = computed(() => mockProjects.searchQuery.trim().length > 0)
 
 function statusBadgeLabel(entry: MockHubEntry): string {
@@ -91,7 +140,7 @@ function statusBadgeClass(entry: MockHubEntry): string {
 
 function gatewayUrlPreview(project: MockProjectSummary): string {
   const port = project.gateway_port ?? storage.gatewayPort
-  return `http://127.0.0.1:${port}/mock/${project.record.project_code}`
+  return buildLocalMockUrl(port, project.record.local_route_slug || project.record.project_code)
 }
 
 function standaloneHintText(code: string, keepPrefix: boolean): string {
@@ -337,6 +386,20 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <div class="hub-stats" role="group" data-testid="mock-hub-source-filters">
+        <button
+          v-for="opt in sourceFilters"
+          :key="opt.value"
+          type="button"
+          class="sm-btn sm-btn--sm"
+          :class="mockProjects.sourceFilter === opt.value ? 'sm-btn--primary' : ''"
+          :data-testid="`mock-hub-filter-${opt.value}`"
+          @click="mockProjects.sourceFilter = opt.value"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+
       <div class="hub-stats">
         <span class="stat-chip">
           <HardDrive :size="12" />
@@ -422,7 +485,7 @@ onBeforeUnmount(() => {
 
       <div v-else class="hub-list" data-testid="mock-hub-list">
         <article
-          v-for="entry in mockProjects.hubEntries"
+          v-for="entry in mockProjects.filteredHubEntries"
           :key="entry.key"
           class="hub-card"
           :data-testid="`mock-hub-card-${entry.code}`"
@@ -442,6 +505,14 @@ onBeforeUnmount(() => {
                 :data-testid="`mock-hub-badge-${entry.code}`"
               >
                 {{ statusBadgeLabel(entry) }}
+              </span>
+              <span
+                v-if="entry.local && syncStatusDetailLabel(entry.local)"
+                class="sm-pill-badge"
+                :class="mockProjects.syncStatusById[entry.local.record.id]?.is_dirty ? 'sm-pill-badge--warning' : ''"
+                :data-testid="`mock-hub-sync-state-${entry.code}`"
+              >
+                {{ syncStatusDetailLabel(entry.local) }}
               </span>
               <span v-if="entry.cloud?.my_role" class="sm-pill-badge">
                 {{ t('mockHub.actionRoleLabel', { role: entry.cloud.my_role }) }}
@@ -565,6 +636,17 @@ onBeforeUnmount(() => {
               >
                 <span>{{ t('mockHub.actionOpenRoutes') }}</span>
               </button>
+
+              <button
+                type="button"
+                class="sm-btn sm-btn--sm sm-btn--danger"
+                :disabled="mockProjects.isProjectBusy(entry.local.record.id)"
+                :title="t('mockHub.deleteProjectBtn')"
+                :data-testid="`mock-hub-delete-btn-${entry.code}`"
+                @click="openDeleteModal(entry.local)"
+              >
+                <Trash2 :size="12" />
+              </button>
             </template>
 
             <template v-else-if="entry.cloud">
@@ -645,6 +727,78 @@ onBeforeUnmount(() => {
         </article>
       </div>
     </div>
+
+    <!-- Delete Mock Project Confirm Modal -->
+    <Teleport to="body">
+      <Transition name="sm-modal">
+        <div
+          v-if="deleteTarget"
+          class="sm-modal-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          :aria-label="t('mockHub.deleteProjectTitle')"
+          data-testid="mock-hub-delete-modal"
+          @mousedown.self="closeDeleteModal"
+        >
+          <div class="sm-modal-card import-card">
+            <div class="sm-modal-header">
+              <h2 class="sm-modal-title">
+                <Trash2 :size="16" class="hub-title-icon" />
+                <span>{{ t('mockHub.deleteProjectTitle') }}</span>
+              </h2>
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+                :disabled="deleting"
+                :aria-label="t('modals.cancel')"
+                @click="closeDeleteModal"
+              >
+                <X :size="15" />
+              </button>
+            </div>
+            <div class="sm-modal-body">
+              <p class="import-desc">
+                {{
+                  t('mockHub.deleteProjectConfirmMsg', {
+                    name: deleteTarget.record.name || deleteTarget.record.project_code,
+                    code: deleteTarget.record.project_code,
+                  })
+                }}
+              </p>
+              <label class="sm-checkbox-label">
+                <input
+                  v-model="deleteFilesChecked"
+                  type="checkbox"
+                  class="sm-checkbox"
+                  data-testid="mock-hub-delete-files-checkbox"
+                  :disabled="deleting"
+                />
+                <span>{{ t('mockHub.deleteFilesCheckbox') }}</span>
+              </label>
+              <div class="sm-modal-footer import-footer">
+                <button
+                  type="button"
+                  class="sm-btn"
+                  :disabled="deleting"
+                  @click="closeDeleteModal"
+                >
+                  {{ t('modals.cancel') }}
+                </button>
+                <button
+                  type="button"
+                  class="sm-btn sm-btn--danger"
+                  :disabled="deleting"
+                  data-testid="mock-hub-delete-confirm-btn"
+                  @click="handleConfirmDelete"
+                >
+                  {{ t('mockHub.deleteProjectBtn') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- Import Legacy Project Folder Modal -->
     <Teleport to="body">

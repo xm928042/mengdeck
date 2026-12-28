@@ -2428,6 +2428,17 @@ watch(
   },
 )
 
+async function handleConfirmDismissStaleProxy(): Promise<void> {
+  const confirmed = await workbench.requestConfirm({
+    title: t('capture.sysProxy.dismissStaleConfirmTitle'),
+    message: t('capture.sysProxy.dismissStaleConfirmMsg'),
+    confirmText: t('capture.sysProxy.dismissStaleConfirmBtn'),
+    tone: 'danger',
+  })
+  if (!confirmed) return
+  await capture.dismissStaleProxy()
+}
+
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeMenus)
   document.removeEventListener('keydown', handleKeyDown)
@@ -2464,7 +2475,7 @@ onBeforeUnmount(() => {
         <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" @click="capture.restoreStaleProxy()">
           {{ t('capture.sysProxy.restoreNow') }}
         </button>
-        <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="capture.dismissStaleProxy()">
+        <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" data-testid="capture-dismiss-stale-btn" @click="handleConfirmDismissStaleProxy">
           {{ t('capture.sysProxy.dismissStale') }}
         </button>
       </div>

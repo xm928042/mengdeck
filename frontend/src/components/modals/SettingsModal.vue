@@ -26,9 +26,12 @@ import {
 import SmSelect from '../common/SmSelect.vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
 import { hostClient, openExternalUrl } from '../../services/hostClient.ts'
+import { useBankStore } from '../../stores/bank.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useRequestsStore } from '../../stores/requests.ts'
 import { useStorageStore } from '../../stores/storage.ts'
+import { useSyncStore } from '../../stores/sync.ts'
 import {
   useWorkbenchStore,
   type SettingsModalTab,
@@ -40,6 +43,7 @@ import type {
   BreakpointScope,
   CaptureSettings,
   HttpsDecryptMode,
+  KeyringStatus,
   PkceStartResult,
   PlatformInfo,
   ServerProfileSummary,
@@ -56,8 +60,14 @@ const workspace = useWorkspaceStore()
 const capture = useCaptureStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const requests = useRequestsStore()
+const bank = useBankStore()
+const sync = useSyncStore()
 
 const platformInfo = ref<PlatformInfo | null>(null)
+const keyringStatus = ref<KeyringStatus | null>(null)
+const keyringMigrating = ref(false)
+const keyringNotice = ref('')
 const minimizeToTray = ref(true)
 const settingsBodyRef = ref<HTMLElement | null>(null)
 const statusMessage = ref('')
@@ -279,6 +289,12 @@ async function loadPlatformAndSecrets(): Promise<void> {
     errorMessage.value = formatHostError(err, workbench.locale)
   }
 
+  try {
+    keyringStatus.value = await hostClient.keyringGetStatus()
+  } catch {
+    keyringStatus.value = null
+  }
+
   await Promise.all([
     storage.refreshStorageStatus(),
     storage.refreshServerProfiles(),
@@ -390,10 +406,40 @@ async function handleApplyStorageChange(): Promise<void> {
   }
   storageTargetPath.value = next.root
   statusMessage.value = t('settings.storageChangedMsg', { path: next.root })
+  sync.resetForStorageRootChange()
+  storage.setActivePersonalEnvSlug(null)
   await Promise.all([
     mockProjects.refreshAll(),
     storage.refreshPersonalEnvs(),
+    requests.refreshPersonalRequests(),
+    bank.refreshPersonalSets(),
+    bank.refreshPersonalDatasources(),
   ])
+}
+
+async function handleMigrateKeyringToOs(): Promise<void> {
+  if (keyringMigrating.value) return
+  keyringMigrating.value = true
+  keyringNotice.value = ''
+  errorMessage.value = ''
+  try {
+    const report = await hostClient.keyringMigrateFallbackToOs()
+    if (report.remaining_fallback_count === 0) {
+      keyringNotice.value = t('settings.keyringMigrateSuccess', { n: report.migrated_count })
+    } else {
+      keyringNotice.value = t('settings.keyringMigratePartial', {
+        migrated: report.migrated_count,
+        remaining: report.remaining_fallback_count,
+        warnings: report.warnings.join('; '),
+      })
+    }
+    keyringStatus.value = await hostClient.keyringGetStatus()
+    platformInfo.value = await hostClient.getPlatformInfo()
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    keyringMigrating.value = false
+  }
 }
 
 async function refreshCloudStateAfterAuth(): Promise<void> {
@@ -768,16 +814,19 @@ async function handleSaveSecret(): Promise<void> {
   errorMessage.value = ''
   secretBusy.value = true
   try {
-    const fallbackActive = await workspace.setSecretValue(scope, key, val)
+    // `secretSet` returns true when stored in OS Keychain, false when written to fallback file.
+    const storedInOs = await workspace.setSecretValue(scope, key, val)
     if (workspace.lastError) {
       errorMessage.value = formatHostError(workspace.lastError, workbench.locale)
       return
     }
     if (platformInfo.value) {
-      platformInfo.value = { ...platformInfo.value, keyring_fallback_active: fallbackActive }
+      platformInfo.value = { ...platformInfo.value, keyring_fallback_active: !storedInOs }
     }
     newSecretKey.value = ''
-    statusMessage.value = t('settings.secretSavedToast')
+    statusMessage.value = storedInOs
+      ? t('settings.secretSavedToast')
+      : t('settings.keyringFallbackWriteWarn')
   } finally {
     newSecretValue.value = ''
     secretBusy.value = false
@@ -1785,6 +1834,44 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
                   <p class="section-hint">{{ t('settings.secretZeroEchoHint') }}</p>
+
+                  <div
+                    v-if="keyringStatus?.keychain_locked"
+                    class="sm-alert sm-alert--danger"
+                    role="alert"
+                    data-testid="settings-keyring-locked-warn"
+                  >
+                    <ShieldAlert :size="15" class="alert-icon" aria-hidden="true" />
+                    <span>{{ t('settings.keyringLockedWarning') }}</span>
+                  </div>
+
+                  <div
+                    v-else-if="keyringStatus?.fallback_active"
+                    class="sm-alert sm-alert--warning"
+                    role="alert"
+                    data-testid="settings-keyring-fallback-banner"
+                  >
+                    <ShieldAlert :size="15" class="alert-icon" aria-hidden="true" />
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; flex-wrap: wrap;">
+                      <span>
+                        {{ t('settings.keyringFallbackBanner', { n: keyringStatus.fallback_secret_count }) }}
+                      </span>
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="keyringMigrating"
+                        data-testid="settings-keyring-migrate-btn"
+                        @click="handleMigrateKeyringToOs"
+                      >
+                        <RefreshCw :size="12" aria-hidden="true" />
+                        <span>{{ t('settings.keyringMigrateBtn') }}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div v-if="keyringNotice" class="sm-alert sm-alert--info" data-testid="settings-keyring-migrate-notice">
+                    <span>{{ keyringNotice }}</span>
+                  </div>
 
                   <div class="form-field">
                     <label class="field-label" for="sm-secret-scope">

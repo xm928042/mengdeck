@@ -44,7 +44,8 @@ import {
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
-import { joinStoragePath } from '../../utils/mockHub.ts'
+import { hostClient } from '../../services/hostClient.ts'
+import { buildLocalMockUrl, joinStoragePath } from '../../utils/mockHub.ts'
 import { openMockRouteInApiCaller } from '../../utils/apiCallerLaunch.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 import { httpMethodTone, type SmSelectOption } from '../../utils/selectMenu.ts'
@@ -186,16 +187,32 @@ function showToast(tone: 'success' | 'danger', text: string): void {
   }, 3000)
 }
 
-const isMockRunning = computed(() => Boolean(workspace.activeMockStatus?.running))
+const isMockRunning = computed(() => {
+  const editing = mockProjects.activeEditingProject
+  if (editing) {
+    return Boolean(editing.mounted_on_gateway || editing.standalone_bound_port !== null)
+  }
+  return Boolean(workspace.activeMockStatus?.running)
+})
 
 const displayPort = computed<number>(() => {
-  if (workspace.activeMockStatus?.running) {
-    return workspace.activeMockStatus.port
-  }
+  const editing = mockProjects.activeEditingProject
+  if (editing?.gateway_port) return editing.gateway_port
+  if (editing?.mounted_on_gateway) return storage.gatewayPort
+  if (workspace.activeMockStatus?.running) return workspace.activeMockStatus.port
   return workspace.effectivePort
 })
 
-const localMockBaseUrl = computed<string>(() => `http://127.0.0.1:${displayPort.value}`)
+const localMockBaseUrl = computed<string>(() => {
+  const editing = mockProjects.activeEditingProject
+  if (editing) {
+    return buildLocalMockUrl(
+      displayPort.value,
+      editing.record.local_route_slug || editing.record.project_code,
+    )
+  }
+  return `http://127.0.0.1:${displayPort.value}`
+})
 const requestCount = computed<number>(() => workspace.activeMockStatus?.request_count ?? 0)
 const saveShortcut = computed(() => formatShortcut('S'))
 
@@ -268,7 +285,25 @@ function updateUpstreamProxy(patch: Partial<UpstreamProxySpec>): void {
 }
 
 async function handleToggleMock(): Promise<void> {
-  if (!workspace.activeWorkspaceId || busyMock.value) return
+  if (busyMock.value) return
+  const editing = mockProjects.activeEditingProject
+  if (editing) {
+    busyMock.value = true
+    try {
+      const nextEnabled = !editing.record.enabled
+      if (nextEnabled && !storage.isGatewayRunning) {
+        await storage.startGateway()
+      }
+      const updated = await mockProjects.toggleGateway(editing.record.id, nextEnabled)
+      if (!updated && mockProjects.lastError) {
+        showToast('danger', formatHostError(mockProjects.lastError, workbench.locale))
+      }
+    } finally {
+      busyMock.value = false
+    }
+    return
+  }
+  if (!workspace.activeWorkspaceId) return
   busyMock.value = true
   try {
     if (isMockRunning.value) {
@@ -281,6 +316,18 @@ async function handleToggleMock(): Promise<void> {
     }
   } finally {
     busyMock.value = false
+  }
+}
+
+async function handleSuggestFreePort(): Promise<void> {
+  portError.value = ''
+  try {
+    const preferred = Number(portInput.value.trim()) || displayPort.value || 9001
+    const freePort = await hostClient.suggestAvailablePort(preferred)
+    portInput.value = String(freePort)
+    showToast('success', t('mockHub.suggestedPortMsg', { port: freePort }))
+  } catch (err: unknown) {
+    portError.value = formatHostError(err, workbench.locale)
   }
 }
 
@@ -348,7 +395,10 @@ async function handleSaveMockWorkspace(): Promise<void> {
   if (!workspace.activeWorkspaceId) return
   const saved = await workspace.saveWorkspace()
   if (saved) {
-    showToast('success', t('api.savedWorkspace'))
+    showToast(
+      'success',
+      saved.hot_reloaded ? t('mockHub.hotReloadedToast') : t('mockHub.restartRequiredToast'),
+    )
   } else if (workspace.lastError) {
     showToast('danger', formatHostError(workspace.lastError, workbench.locale))
   }
@@ -525,6 +575,14 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <div v-if="portError" class="popover-error">{{ portError }}</div>
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--sm"
+                data-testid="mock-suggest-port-btn"
+                @click="handleSuggestFreePort"
+              >
+                {{ t('mockHub.suggestPortBtn') }}
+              </button>
               <button
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--sm"

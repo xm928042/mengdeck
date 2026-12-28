@@ -21,6 +21,7 @@ const mockProjects = useMockProjectsStore()
 
 const code = ref('')
 const name = ref('')
+const description = ref('')
 const basePath = ref('')
 const standalonePort = ref<string | number>('')
 const standaloneKeepPrefix = ref(true)
@@ -41,6 +42,7 @@ const displayError = computed(() => validationError.value || submitError.value)
 function resetForm(): void {
   code.value = ''
   name.value = ''
+  description.value = ''
   basePath.value = ''
   standalonePort.value = ''
   standaloneKeepPrefix.value = true
@@ -77,7 +79,7 @@ async function handleSubmit(): Promise<void> {
 
   const trimmedCode = code.value.trim()
   if (!validateMockProjectCode(trimmedCode)) {
-    validationError.value = t('mockHub.fieldCodeInvalid')
+    validationError.value = t('mockHub.fieldCodeStrictInvalid')
     return
   }
 
@@ -181,6 +183,21 @@ onBeforeUnmount(() => {
                   :disabled="submitting"
                 />
               </div>
+            </div>
+
+            <div class="form-field">
+              <label class="field-label" for="sm-mock-proj-desc">
+                {{ t('mockHub.fieldDesc') }}
+              </label>
+              <input
+                id="sm-mock-proj-desc"
+                v-model="description"
+                type="text"
+                class="sm-input"
+                data-testid="create-proj-desc-input"
+                :placeholder="t('mockHub.fieldDescPlaceholder')"
+                :disabled="submitting"
+              />
             </div>
 
             <div class="form-grid">
