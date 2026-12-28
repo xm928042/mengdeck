@@ -4,11 +4,16 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use simmock_protocol::{validate_project_json_secrets, validate_project_secrets};
+use serde_json::{json, Value};
+use simmock_protocol::{
+    has_legacy_bank_arrays, migrate_legacy_bank_json, rewrite_legacy_template_refs_in_project,
+    validate_project_code, validate_project_json_secrets, validate_project_secrets,
+    LegacyBankMigrationReport, RESERVED_PROJECT_CODES,
+};
 use simmock_runner::error::sanitize_ascii;
 use uuid::Uuid;
 
@@ -55,12 +60,30 @@ pub struct StorageInitResult {
     pub notice: Option<DesktopHostError>,
 }
 
+/// Result returned when switching or migrating the storage root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageSwitchResult {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub skipped_symlinks: Vec<String>,
+}
+
+/// Result returned when importing a legacy project directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyImportOutcome {
+    pub record: MockProjectRecord,
+    pub migration_report: LegacyBankMigrationReport,
+    #[serde(default)]
+    pub skipped_symlinks: Vec<String>,
+}
+
 /// Manages initialization, verified relocation, and legacy project import for the `MengDeck`
 /// dual-domain plaintext storage root.
 #[derive(Debug, Clone, Default)]
 pub struct StorageManager {
     docs_dir: Option<PathBuf>,
     home_dir: Option<PathBuf>,
+    cached_root: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl StorageManager {
@@ -70,23 +93,110 @@ impl StorageManager {
         Self {
             docs_dir: None,
             home_dir: None,
+            cached_root: Arc::new(RwLock::new(None)),
         }
     }
 
     /// Creates a [`StorageManager`] with explicit Documents and Home directory overrides (for tests).
     #[must_use]
     pub fn with_default_dirs(docs_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> Self {
-        Self { docs_dir, home_dir }
+        Self {
+            docs_dir,
+            home_dir,
+            cached_root: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn set_cached_root(&self, root: Option<PathBuf>) {
+        if let Ok(mut guard) = self.cached_root.write() {
+            *guard = root;
+        }
+    }
+
+    fn get_cached_root(&self) -> Option<PathBuf> {
+        self.cached_root.read().ok().and_then(|g| g.clone())
     }
 
     /// Ensures the unified storage root is initialized, persisting `app_settings.storage_root`.
+    ///
+    /// Caches the verified canonical root in memory so read-only list IPCs do not create probe
+    /// files on disk on every call. If a previously configured custom root disappears (for example
+    /// an unmounted `/Volumes/...` disk), returns `desktop.storage_root_unavailable` instead of
+    /// blindly calling `create_dir_all`.
     pub async fn ensure_initialized(
+        &self,
+        db: &RuntimeDb,
+    ) -> Result<StorageInitResult, DesktopHostError> {
+        if let Some(configured) = db.get_storage_root().await? {
+            let configured_path = PathBuf::from(&configured);
+            if let Some(cached) = self.get_cached_root() {
+                if (cached == configured_path
+                    || fs::canonicalize(&configured_path)
+                        .ok()
+                        .as_ref()
+                        == Some(&cached))
+                    && cached.is_dir()
+                {
+                    return Ok(StorageInitResult {
+                        root: cached,
+                        used_fallback: false,
+                        notice: None,
+                    });
+                }
+            }
+            if !configured_path.exists() || !configured_path.is_dir() {
+                self.set_cached_root(None);
+                return Err(DesktopHostError::new(
+                    "desktop.storage_root_unavailable",
+                    format!(
+                        "已配置的存储目录 `{configured}` 当前不可访问（磁盘未挂载或已被移动），请重新选择目录或重置为默认目录"
+                    ),
+                    format!(
+                        "Configured storage root `{}` is unavailable (unmounted or moved); choose another folder or reset to default",
+                        sanitize_ascii(&configured)
+                    ),
+                ));
+            }
+            let root = init_dual_domain_root(&configured_path).map_err(|err| {
+                DesktopHostError::new(
+                    "desktop.storage_init_failed",
+                    format!(
+                        "无法初始化已配置的存储目录 `{configured}`：{}",
+                        err.message_zh
+                    ),
+                    format!(
+                        "Failed to initialize configured storage root `{}`: {}",
+                        sanitize_ascii(&configured),
+                        err.message_en
+                    ),
+                )
+            })?;
+            self.set_cached_root(Some(root.clone()));
+            return Ok(StorageInitResult {
+                root,
+                used_fallback: false,
+                notice: None,
+            });
+        }
+
+        let docs = self.docs_dir.clone().or_else(resolve_platform_docs_dir);
+        let home = self.home_dir.clone().or_else(resolve_platform_home_dir);
+        let init = Self::ensure_initialized_with_dirs(docs, home, db).await?;
+        self.set_cached_root(Some(init.root.clone()));
+        Ok(init)
+    }
+
+    /// Resets `app_settings.storage_root` back to the platform default (`Documents/MengDeck`,
+    /// falling back to `Home/MengDeck`) without touching or deleting the previously configured root.
+    pub async fn reset_to_default(
         &self,
         db: &RuntimeDb,
     ) -> Result<StorageInitResult, DesktopHostError> {
         let docs = self.docs_dir.clone().or_else(resolve_platform_docs_dir);
         let home = self.home_dir.clone().or_else(resolve_platform_home_dir);
-        Self::ensure_initialized_with_dirs(docs, home, db).await
+        let init = Self::provision_default_dirs(docs, home, db).await?;
+        self.set_cached_root(Some(init.root.clone()));
+        Ok(init)
     }
 
     /// Testable initialization helper accepting explicit `docs_dir` and `home_dir` candidates.
@@ -96,7 +206,20 @@ impl StorageManager {
         db: &RuntimeDb,
     ) -> Result<StorageInitResult, DesktopHostError> {
         if let Some(configured) = db.get_storage_root().await? {
-            let root = init_dual_domain_root(Path::new(&configured)).map_err(|err| {
+            let configured_path = PathBuf::from(&configured);
+            if !configured_path.exists() || !configured_path.is_dir() {
+                return Err(DesktopHostError::new(
+                    "desktop.storage_root_unavailable",
+                    format!(
+                        "已配置的存储目录 `{configured}` 当前不可访问（磁盘未挂载或已被移动），请重新选择目录或重置为默认目录"
+                    ),
+                    format!(
+                        "Configured storage root `{}` is unavailable (unmounted or moved); choose another folder or reset to default",
+                        sanitize_ascii(&configured)
+                    ),
+                ));
+            }
+            let root = init_dual_domain_root(&configured_path).map_err(|err| {
                 DesktopHostError::new(
                     "desktop.storage_init_failed",
                     format!(
@@ -116,6 +239,14 @@ impl StorageManager {
                 notice: None,
             });
         }
+        Self::provision_default_dirs(docs_dir, home_dir, db).await
+    }
+
+    async fn provision_default_dirs(
+        docs_dir: Option<PathBuf>,
+        home_dir: Option<PathBuf>,
+        db: &RuntimeDb,
+    ) -> Result<StorageInitResult, DesktopHostError> {
 
         let primary_candidate = docs_dir.map(|d| d.join(DEFAULT_STORAGE_DIR_NAME));
         let fallback_candidate = home_dir.map(|h| h.join(DEFAULT_STORAGE_DIR_NAME));
@@ -198,13 +329,23 @@ impl StorageManager {
     }
 
     /// Switches `app_settings.storage_root` to `target`, optionally migrating all files with
-    /// pre-swap file count and byte-size verification.
+    /// pre-swap file count and byte-size verification inside `spawn_blocking`.
     pub async fn change_storage_root(
         &self,
         db: &RuntimeDb,
         target: PathBuf,
         migrate: bool,
     ) -> Result<PathBuf, DesktopHostError> {
+        Ok(self.change_storage_root_detailed(db, target, migrate).await?.root)
+    }
+
+    /// Detailed variant of [`Self::change_storage_root`] returning skipped external symlinks.
+    pub async fn change_storage_root_detailed(
+        &self,
+        db: &RuntimeDb,
+        target: PathBuf,
+        migrate: bool,
+    ) -> Result<StorageSwitchResult, DesktopHostError> {
         let raw_target = target.to_string_lossy();
         if target.as_os_str().is_empty() || raw_target.trim().is_empty() {
             return Err(migrate_failed(
@@ -225,19 +366,24 @@ impl StorageManager {
             }
         }
 
-        let normalized_target = normalize_target_path(&target).map_err(|err| {
-            migrate_failed(err.message_zh, err.message_en)
-        })?;
+        let normalized_target =
+            normalize_target_path(&target).map_err(|err| migrate_failed(err.message_zh, err.message_en))?;
 
         let current_opt = db.get_storage_root().await?;
-        if let Some(current_str) = current_opt {
+        let mut skipped_symlinks = Vec::new();
+        let rollback_holder: MigrationRollback;
+        let canonical_new = if let Some(current_str) = current_opt {
             let current_path = PathBuf::from(&current_str);
             let canonical_current = fs::canonicalize(&current_path).unwrap_or(current_path);
 
             if canonical_current == normalized_target {
                 let initialized = init_dual_domain_root(&normalized_target)
                     .map_err(|err| migrate_failed(err.message_zh, err.message_en))?;
-                return Ok(initialized);
+                self.set_cached_root(Some(initialized.clone()));
+                return Ok(StorageSwitchResult {
+                    root: initialized,
+                    skipped_symlinks,
+                });
             }
 
             if migrate && canonical_current.is_dir() {
@@ -254,57 +400,113 @@ impl StorageManager {
                     ));
                 }
 
+                let src_for_job = canonical_current.clone();
+                let dst_for_job = normalized_target.clone();
+                let (canonical_new, skipped, tracker) = tokio::task::spawn_blocking(move || {
+                    let mut tracker = MigrationRollback::default();
+                    let mut skipped = Vec::new();
+                    let copy_res = (|| -> Result<PathBuf, DesktopHostError> {
+                        let manifest = copy_tree_tracked(
+                            &src_for_job,
+                            &dst_for_job,
+                            &mut tracker,
+                            false,
+                            &mut skipped,
+                        )?;
+                        verify_copied_manifest(&dst_for_job, &manifest)?;
+                        init_dual_domain_root_tracked(&dst_for_job, Some(&mut tracker))
+                    })();
+                    match copy_res {
+                        Ok(path) => Ok((path, skipped, tracker)),
+                        Err(err) => {
+                            tracker.rollback();
+                            Err(migrate_failed(err.message_zh, err.message_en))
+                        }
+                    }
+                })
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("迁移存储目录任务异常中断：{err}"),
+                        format!("Storage migration blocking task panicked: {err}"),
+                    )
+                })??;
+                skipped_symlinks = skipped;
+                rollback_holder = tracker;
+                canonical_new
+            } else {
+                let dst_for_job = normalized_target.clone();
+                let (canonical_new, tracker) = tokio::task::spawn_blocking(move || {
+                    let mut tracker = MigrationRollback::default();
+                    match init_dual_domain_root_tracked(&dst_for_job, Some(&mut tracker)) {
+                        Ok(path) => Ok((path, tracker)),
+                        Err(err) => {
+                            tracker.rollback();
+                            Err(migrate_failed(err.message_zh, err.message_en))
+                        }
+                    }
+                })
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("初始化新存储目录任务异常中断：{err}"),
+                        format!("Storage init blocking task panicked: {err}"),
+                    )
+                })??;
+                rollback_holder = tracker;
+                canonical_new
+            }
+        } else {
+            let dst_for_job = normalized_target.clone();
+            let (canonical_new, tracker) = tokio::task::spawn_blocking(move || {
                 let mut tracker = MigrationRollback::default();
-                let copy_res = (|| -> Result<PathBuf, DesktopHostError> {
-                    let manifest = copy_tree_tracked(
-                        &canonical_current,
-                        &normalized_target,
-                        &mut tracker,
-                        false,
-                    )?;
-                    verify_copied_manifest(&normalized_target, &manifest)?;
-                    let canonical_new =
-                        init_dual_domain_root_tracked(&normalized_target, Some(&mut tracker))?;
-                    Ok(canonical_new)
-                })();
-
-                let canonical_new = match copy_res {
-                    Ok(path) => path,
+                match init_dual_domain_root_tracked(&dst_for_job, Some(&mut tracker)) {
+                    Ok(path) => Ok((path, tracker)),
                     Err(err) => {
                         tracker.rollback();
-                        return Err(migrate_failed(err.message_zh, err.message_en));
+                        Err(migrate_failed(err.message_zh, err.message_en))
                     }
-                };
-                if let Err(err) = db.set_storage_root(&canonical_new).await {
-                    tracker.rollback();
-                    return Err(err);
                 }
-                return Ok(canonical_new);
-            }
-        }
-
-        let mut tracker = MigrationRollback::default();
-        let canonical_new = match init_dual_domain_root_tracked(&normalized_target, Some(&mut tracker)) {
-            Ok(path) => path,
-            Err(err) => {
-                tracker.rollback();
-                return Err(migrate_failed(err.message_zh, err.message_en));
-            }
+            })
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("初始化新存储目录任务异常中断：{err}"),
+                    format!("Storage init blocking task panicked: {err}"),
+                )
+            })??;
+            rollback_holder = tracker;
+            canonical_new
         };
+
         if let Err(err) = db.set_storage_root(&canonical_new).await {
-            tracker.rollback();
+            rollback_holder.rollback();
             return Err(err);
         }
-        Ok(canonical_new)
+        self.set_cached_root(Some(canonical_new.clone()));
+        Ok(StorageSwitchResult {
+            root: canonical_new,
+            skipped_symlinks,
+        })
     }
 
     /// Copies a legacy `simmock.project.json` folder into `<storage_root>/projects/<code_or_unique>/`
-    /// without touching the source directory, old `app_data_dir`, or Keychain.
+    /// without touching the source directory, migrating legacy flat `bank/variables.json` and
+    /// `bank/operations.json` into `bank/sets/*.set.json`.
     pub async fn import_legacy_project(
         &self,
         db: &RuntimeDb,
         source_dir: &Path,
     ) -> Result<MockProjectRecord, DesktopHostError> {
+        Ok(self.import_legacy_project_detailed(db, source_dir).await?.record)
+    }
+
+    /// Detailed variant of [`Self::import_legacy_project`] returning migration report and warnings.
+    pub async fn import_legacy_project_detailed(
+        &self,
+        db: &RuntimeDb,
+        source_dir: &Path,
+    ) -> Result<LegacyImportOutcome, DesktopHostError> {
         let storage_root_str = db.get_storage_root().await?.ok_or_else(|| {
             DesktopHostError::new(
                 "desktop.storage_not_initialized",
@@ -389,9 +591,10 @@ impl StorageManager {
         validate_legacy_json_secrets(&raw_manifest_val, "simmock.project.json")?;
         validate_project_json_secrets(&raw_manifest_val).map_err(DesktopHostError::from)?;
 
-        // Pre-scan all legacy split JSON files (including bank/variables.json and bank/operations.json)
-        // for plaintext secrets, tokens, and invalid JSON BEFORE copying anything.
+        // Pre-scan all legacy files (skipping VCS/node_modules/.DS_Store) for plaintext secrets,
+        // private key files (.key/.pem/.p12/.pfx), tokens, and invalid JSON BEFORE copying.
         prescan_legacy_split_dirs(&canonical_src)?;
+        prescan_forbidden_key_files(&canonical_src, &canonical_src)?;
 
         // Load project through workspace_store and enforce zero-secret & JSON validity gates.
         let loaded = workspace_store::load_workspace(&canonical_src)?;
@@ -408,11 +611,19 @@ impl StorageManager {
         }
         validate_project_secrets(&loaded.project).map_err(DesktopHostError::from)?;
 
-        let projects_dir = storage_root.join("projects");
-        let base_dir_name = sanitize_project_dir_name(
+        let existing_in_root = db.list_mock_projects_for_root(&storage_root.to_string_lossy()).await?;
+        let taken_codes: std::collections::BTreeSet<String> = existing_in_root
+            .iter()
+            .map(|r| r.project_code.clone())
+            .collect();
+        let validated_code = sanitize_and_dedup_project_code(
             &loaded.project.project.code,
             canonical_src.file_name().and_then(OsStr::to_str),
+            &taken_codes,
         );
+
+        let projects_dir = storage_root.join("projects");
+        let base_dir_name = sanitize_project_dir_name(&validated_code, Some("project"));
         let unique_dir_name = pick_unique_project_dir(&projects_dir, &base_dir_name, db).await?;
         let relative_path = format!("projects/{unique_dir_name}");
         let dest_dir = projects_dir.join(&unique_dir_name);
@@ -423,38 +634,70 @@ impl StorageManager {
             ));
         }
 
-        let mut tracker = MigrationRollback::default();
-        if fs::symlink_metadata(&projects_dir).is_err() {
-            tracker.record_dir_chain(&projects_dir);
-        }
-        fs::create_dir_all(&projects_dir).map_err(|err| {
-            DesktopHostError::io(
-                "无法创建 projects 目录",
-                "Failed to create projects directory",
-                err,
-            )
-        })?;
+        let src_for_job = canonical_src.clone();
+        let dst_for_job = dest_dir.clone();
+        let projects_dir_job = projects_dir.clone();
+        let code_for_job = validated_code.clone();
+        let orig_apis = loaded.project.apis.clone();
 
-        let copy_res = (|| -> Result<(), DesktopHostError> {
-            let manifest = copy_tree_tracked(&canonical_src, &dest_dir, &mut tracker, true)?;
-            verify_copied_manifest(&dest_dir, &manifest)?;
-            ensure_global_set_tracked(&dest_dir, Some(&mut tracker))?;
-            Ok(())
-        })();
+        let (migration_report, skipped_symlinks, tracker) =
+            tokio::task::spawn_blocking(move || {
+                let mut tracker = MigrationRollback::default();
+                let mut skipped = Vec::new();
+                if fs::symlink_metadata(&projects_dir_job).is_err() {
+                    tracker.record_dir_chain(&projects_dir_job);
+                }
+                fs::create_dir_all(&projects_dir_job).map_err(|err| {
+                    DesktopHostError::io(
+                        "无法创建 projects 目录",
+                        "Failed to create projects directory",
+                        err,
+                    )
+                })?;
 
-        if let Err(err) = copy_res {
-            tracker.rollback();
-            return Err(err);
-        }
+                let run_res = (|| -> Result<LegacyBankMigrationReport, DesktopHostError> {
+                    let manifest = copy_tree_tracked(
+                        &src_for_job,
+                        &dst_for_job,
+                        &mut tracker,
+                        true,
+                        &mut skipped,
+                    )?;
+                    verify_copied_manifest(&dst_for_job, &manifest)?;
+                    let report = migrate_legacy_bank_in_copy(&dst_for_job, &orig_apis)?;
+                    ensure_global_set_tracked(&dst_for_job, Some(&mut tracker))?;
+                    rewrite_copied_project_code(&dst_for_job, &code_for_job)?;
+                    Ok(report)
+                })();
 
+                match run_res {
+                    Ok(report) => Ok((report, skipped, tracker)),
+                    Err(err) => {
+                        tracker.rollback();
+                        Err(err)
+                    }
+                }
+            })
+            .await
+            .map_err(|err| {
+                DesktopHostError::internal(
+                    format!("导入旧项目任务异常中断：{err}"),
+                    format!("Legacy project import task panicked: {err}"),
+                )
+            })??;
+
+        let storage_root_canonical_str = storage_root.to_string_lossy().into_owned();
         let record = MockProjectRecord {
             id: Uuid::new_v4().to_string(),
-            project_code: loaded.project.project.code.clone(),
+            project_code: validated_code.clone(),
             name: loaded.project.project.name.clone(),
             relative_path,
+            storage_root: storage_root_canonical_str,
+            local_route_slug: validated_code,
             enabled: true,
             standalone_port: loaded.standalone_port,
             standalone_keep_prefix: loaded.standalone_keep_prefix,
+            sort_order: 0,
             remote_server_url: None,
             remote_project_id: None,
             last_sync_hashes_json: "{}".to_string(),
@@ -467,7 +710,11 @@ impl StorageManager {
                 return Err(err);
             }
         };
-        Ok(persisted)
+        Ok(LegacyImportOutcome {
+            record: persisted,
+            migration_report,
+            skipped_symlinks,
+        })
     }
 }
 
@@ -741,6 +988,7 @@ fn copy_tree_tracked(
     dst_root: &Path,
     tracker: &mut MigrationRollback,
     skip_cache_dirs: bool,
+    skipped_symlinks: &mut Vec<String>,
 ) -> Result<Vec<(PathBuf, u64)>, DesktopHostError> {
     if let Ok(meta) = fs::symlink_metadata(dst_root) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -774,9 +1022,17 @@ fn copy_tree_tracked(
         dst_root,
         tracker,
         skip_cache_dirs,
+        skipped_symlinks,
         &mut manifest,
     )?;
     Ok(manifest)
+}
+
+fn should_skip_import_entry(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".simmock-cache" | ".git" | ".svn" | ".hg" | "node_modules" | ".DS_Store")
+    )
 }
 
 fn copy_dir_recursive(
@@ -785,6 +1041,7 @@ fn copy_dir_recursive(
     current_dst: &Path,
     tracker: &mut MigrationRollback,
     skip_cache_dirs: bool,
+    skipped_symlinks: &mut Vec<String>,
     manifest: &mut Vec<(PathBuf, u64)>,
 ) -> Result<(), DesktopHostError> {
     for entry_res in fs::read_dir(current_src).map_err(|err| {
@@ -805,10 +1062,14 @@ fn copy_dir_recursive(
             )
         })?;
         let name = entry.file_name();
-        if skip_cache_dirs && name == OsStr::new(".simmock-cache") {
+        if skip_cache_dirs && should_skip_import_entry(&name) {
             continue;
         }
         let src_path = entry.path();
+        let rel_display = src_path
+            .strip_prefix(src_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| src_path.display().to_string());
         let meta = fs::symlink_metadata(&src_path).map_err(|err| {
             DesktopHostError::io(
                 format!("无法检查源路径元数据 `{}`", src_path.display()),
@@ -820,31 +1081,35 @@ fn copy_dir_recursive(
             )
         })?;
 
+        let dst_path = current_dst.join(&name);
         if meta.file_type().is_symlink() {
-            let resolved = fs::canonicalize(&src_path).map_err(|err| {
-                DesktopHostError::io(
-                    format!("无法解析符号链接 `{}`", src_path.display()),
-                    format!(
-                        "Failed to resolve symlink `{}`",
-                        sanitize_ascii(&src_path.display().to_string())
-                    ),
-                    err,
-                )
-            })?;
+            let Ok(resolved) = fs::canonicalize(&src_path) else {
+                skipped_symlinks.push(rel_display);
+                continue;
+            };
             if !resolved.starts_with(src_root) {
-                return Err(DesktopHostError::new(
-                    "desktop.invalid_path",
-                    format!("拒绝复制越界符号链接 `{}`", src_path.display()),
-                    format!(
-                        "Refusing to copy symlink escaping source root: `{}`",
-                        sanitize_ascii(&src_path.display().to_string())
-                    ),
-                ));
+                skipped_symlinks.push(rel_display);
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                if let Ok(link_target) = fs::read_link(&src_path) {
+                    if fs::symlink_metadata(&dst_path).is_err() {
+                        if std::os::unix::fs::symlink(&link_target, &dst_path).is_ok() {
+                            tracker.created_files.push(dst_path.clone());
+                        } else {
+                            skipped_symlinks.push(rel_display);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                skipped_symlinks.push(rel_display);
             }
             continue;
         }
 
-        let dst_path = current_dst.join(&name);
         if meta.is_dir() {
             match fs::symlink_metadata(&dst_path) {
                 Ok(dst_meta) => {
@@ -899,6 +1164,7 @@ fn copy_dir_recursive(
                 &dst_path,
                 tracker,
                 skip_cache_dirs,
+                skipped_symlinks,
                 manifest,
             )?;
         } else if meta.is_file() {
@@ -936,7 +1202,6 @@ fn copy_dir_recursive(
                 }
             }
             let src_len = meta.len();
-            tracker.created_files.push(dst_path.clone());
             fs::copy(&src_path, &dst_path).map_err(|err| {
                 DesktopHostError::io(
                     format!("复制文件失败 `{}`", src_path.display()),
@@ -947,6 +1212,7 @@ fn copy_dir_recursive(
                     err,
                 )
             })?;
+            tracker.created_files.push(dst_path.clone());
             if let Ok(file) = File::open(&dst_path) {
                 let _ = file.sync_all();
             }
@@ -963,6 +1229,300 @@ fn copy_dir_recursive(
         }
     }
     Ok(())
+}
+
+fn prescan_forbidden_key_files(src_root: &Path, dir: &Path) -> Result<(), DesktopHostError> {
+    const FORBIDDEN_EXTS: [&str; 4] = ["key", "pem", "p12", "pfx"];
+    for entry_res in fs::read_dir(dir).map_err(|err| {
+        DesktopHostError::io(
+            "扫描待导入项目文件失败",
+            "Failed to scan legacy project files",
+            err,
+        )
+    })? {
+        let entry = entry_res.map_err(|err| {
+            DesktopHostError::io(
+                "读取待导入目录项失败",
+                "Failed to read legacy project entry",
+                err,
+            )
+        })?;
+        let name = entry.file_name();
+        if should_skip_import_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            prescan_forbidden_key_files(src_root, &path)?;
+        } else if meta.is_file() {
+            let ext = path
+                .extension()
+                .and_then(OsStr::to_str)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let rel = path
+                .strip_prefix(src_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.display().to_string());
+            if FORBIDDEN_EXTS.contains(&ext.as_str()) {
+                return Err(DesktopHostError::new(
+                    "protocol.secret_plaintext_forbidden",
+                    format!("待导入项目包含敏感私钥/证书文件 `{rel}`，拒绝导入"),
+                    format!(
+                        "Legacy project contains sensitive key/certificate file `{}`; import rejected",
+                        sanitize_ascii(&rel)
+                    ),
+                ));
+            }
+            // Scan non-JSON text files (e.g. .env, .txt, .yaml, .toml) for tokens/PEM.
+            if !rel.to_ascii_lowercase().ends_with(".json") && meta.len() <= 2 * 1024 * 1024 {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    let upper = text.to_ascii_uppercase();
+                    if (upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY-----"))
+                        || has_raw_token(&text, "smp_")
+                        || has_raw_token(&text, "smu_")
+                    {
+                        return Err(DesktopHostError::new(
+                            "protocol.secret_plaintext_forbidden",
+                            format!("待导入项目文本文件 `{rel}` 检测到明文私钥或令牌，拒绝导入"),
+                            format!(
+                                "Plaintext private key or token detected in legacy text file `{}`; import rejected",
+                                sanitize_ascii(&rel)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_and_dedup_project_code(
+    raw_code: &str,
+    folder_fallback: Option<&str>,
+    taken_codes: &std::collections::BTreeSet<String>,
+) -> String {
+    let base_raw = if validate_project_code(raw_code.trim()).is_ok() {
+        raw_code.trim().to_string()
+    } else {
+        let mut s = sanitize_project_dir_name(raw_code, folder_fallback);
+        if s.len() < 2 {
+            s = format!("{s}-proj");
+        }
+        if !s
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            s = format!("p-{s}");
+        }
+        if s.len() > 58 {
+            s.truncate(58);
+        }
+        if RESERVED_PROJECT_CODES.contains(&s.as_str()) {
+            s = format!("proj-{s}");
+        }
+        if validate_project_code(&s).is_ok() {
+            s
+        } else {
+            "imported-proj".to_string()
+        }
+    };
+    if !taken_codes.contains(&base_raw) {
+        return base_raw;
+    }
+    let mut n = 2usize;
+    loop {
+        let suffix = format!("-{n}");
+        let max_base = 63usize.saturating_sub(suffix.len());
+        let prefix = if base_raw.len() > max_base {
+            &base_raw[..max_base]
+        } else {
+            base_raw.as_str()
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !taken_codes.contains(&candidate) && validate_project_code(&candidate).is_ok() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn rewrite_copied_project_code(dest_dir: &Path, new_code: &str) -> Result<(), DesktopHostError> {
+    let manifest_path = dest_dir.join("simmock.project.json");
+    let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+        DesktopHostError::io(
+            "读取已复制项目清单失败",
+            "Failed to read copied project manifest",
+            err,
+        )
+    })?;
+    let mut val: Value = serde_json::from_str(&raw).map_err(|err| {
+        DesktopHostError::new(
+            "desktop.invalid_json",
+            format!("解析已复制项目清单失败：{err}"),
+            format!("Failed to parse copied project manifest: {err}"),
+        )
+    })?;
+    let current = val
+        .pointer("/project/code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if current == new_code {
+        return Ok(());
+    }
+    if let Some(proj_obj) = val.get_mut("project").and_then(Value::as_object_mut) {
+        proj_obj.insert("code".to_string(), Value::String(new_code.to_string()));
+    }
+    let encoded = workspace_store::to_pretty_json_deterministic(&val)?;
+    workspace_store::atomic_write_bytes(&manifest_path, encoded.as_bytes(), None)
+}
+
+fn migrate_legacy_bank_in_copy(
+    dest_dir: &Path,
+    apis: &[simmock_protocol::ApiSpec],
+) -> Result<LegacyBankMigrationReport, DesktopHostError> {
+    let vars_path = dest_dir.join("bank/variables.json");
+    let ops_path = dest_dir.join("bank/operations.json");
+    let ds_path = dest_dir.join("bank/datasources.json");
+    let manifest_path = dest_dir.join("simmock.project.json");
+
+    let mut manifest_val: Value = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let vars_val: Option<Value> = if vars_path.is_file() {
+        let text = fs::read_to_string(&vars_path).map_err(|err| {
+            DesktopHostError::io(
+                "读取旧 bank/variables.json 失败",
+                "Failed to read legacy bank/variables.json",
+                err,
+            )
+        })?;
+        Some(serde_json::from_str(&text).map_err(|err| {
+            DesktopHostError::new(
+                "desktop.invalid_json",
+                format!("解析旧 bank/variables.json 失败：{err}"),
+                format!("Failed to parse legacy bank/variables.json: {err}"),
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let ops_val: Option<Value> = if ops_path.is_file() {
+        let text = fs::read_to_string(&ops_path).map_err(|err| {
+            DesktopHostError::io(
+                "读取旧 bank/operations.json 失败",
+                "Failed to read legacy bank/operations.json",
+                err,
+            )
+        })?;
+        Some(serde_json::from_str(&text).map_err(|err| {
+            DesktopHostError::new(
+                "desktop.invalid_json",
+                format!("解析旧 bank/operations.json 失败：{err}"),
+                format!("Failed to parse legacy bank/operations.json: {err}"),
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let ds_val: Value = if ds_path.is_file() {
+        fs::read_to_string(&ds_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!([]))
+    } else {
+        manifest_val
+            .pointer("/bank/datasources")
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+    };
+
+    let mut bank_obj = serde_json::Map::new();
+    bank_obj.insert("datasources".to_string(), ds_val);
+    let mut existing_sets = Vec::new();
+    let sets_dir = dest_dir.join("bank/sets");
+    if sets_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&sets_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(OsStr::to_str) == Some("json") {
+                    if let Ok(s) = fs::read_to_string(&p) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                            existing_sets.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(arr) = manifest_val.pointer("/bank/sets").and_then(Value::as_array) {
+        existing_sets.extend(arr.iter().cloned());
+    }
+    bank_obj.insert("sets".to_string(), Value::Array(existing_sets));
+
+    if let Some(v) = vars_val {
+        bank_obj.insert("variables".to_string(), v);
+    } else if let Some(v) = manifest_val.pointer("/bank/variables") {
+        bank_obj.insert("variables".to_string(), v.clone());
+    }
+    if let Some(o) = ops_val {
+        bank_obj.insert("operations".to_string(), o);
+    } else if let Some(o) = manifest_val.pointer("/bank/operations") {
+        bank_obj.insert("operations".to_string(), o.clone());
+    }
+
+    let bank_json = Value::Object(bank_obj);
+    if !has_legacy_bank_arrays(&bank_json) {
+        return Ok(LegacyBankMigrationReport::default());
+    }
+
+    let (migrated_bank, report) =
+        migrate_legacy_bank_json(&bank_json, apis).map_err(DesktopHostError::from)?;
+
+    // Persist migrated variable sets first before removing dead legacy files.
+    for set in &migrated_bank.sets {
+        workspace_store::save_bank_variable_set(dest_dir, set, None)?;
+    }
+
+    // Rewrite exact legacy `${vars.<old>}` references in the copied workspace APIs.
+    if !report.rewrites.is_empty() {
+        if let Ok(mut loaded_copy) = workspace_store::load_workspace(dest_dir) {
+            if rewrite_legacy_template_refs_in_project(&mut loaded_copy.project, &report.rewrites) > 0 {
+                let _ = workspace_store::save_workspace(dest_dir, &loaded_copy.project, None);
+            }
+        }
+    }
+
+    // Strip legacy arrays from copied manifest if present.
+    if let Some(bank_map) = manifest_val.get_mut("bank").and_then(Value::as_object_mut) {
+        bank_map.remove("variables");
+        bank_map.remove("operations");
+        if let Ok(encoded) = workspace_store::to_pretty_json_deterministic(&manifest_val) {
+            let _ = workspace_store::atomic_write_bytes(&manifest_path, encoded.as_bytes(), None);
+        }
+    }
+
+    // Delete dead legacy flat files strictly inside the copied directory.
+    if vars_path.is_file() {
+        let _ = fs::remove_file(&vars_path);
+    }
+    if ops_path.is_file() {
+        let _ = fs::remove_file(&ops_path);
+    }
+
+    Ok(report)
 }
 
 fn verify_copied_manifest(dst_root: &Path, manifest: &[(PathBuf, u64)]) -> Result<(), DesktopHostError> {
@@ -1925,8 +2485,8 @@ mod tests {
         let clean_proj = workspace_store::create_default_project("db-fail", "DB Fail", 8787);
         workspace_store::save_workspace(&clean_src, &clean_proj, None).expect("save clean");
         sqlx::query(
-            "CREATE TRIGGER fail_mock_insert BEFORE INSERT ON mock_projects
-             BEGIN SELECT RAISE(ABORT, 'simulated mock_projects insert error'); END;",
+            "CREATE TRIGGER fail_mock_insert BEFORE INSERT ON workspaces
+             BEGIN SELECT RAISE(ABORT, 'simulated workspaces insert error'); END;",
         )
         .execute(db.pool())
         .await
@@ -2009,5 +2569,57 @@ mod tests {
             PathBuf::from(db.get_storage_root().await.expect("get").expect("set")),
             init.root
         );
+    }
+
+    #[tokio::test]
+    async fn import_legacy_project_migrates_legacy_bank_files_and_rejects_private_key_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).expect("create docs");
+        let db = open_temp_db(&tmp).await;
+        let manager = StorageManager::with_default_dirs(Some(docs), None);
+        let init = manager.ensure_initialized(&db).await.expect("init");
+
+        // 1. Legacy project containing bank/variables.json and bank/operations.json migrates cleanly.
+        let src = tmp.path().join("legacy-bank");
+        let proj = workspace_store::create_default_project("Legacy_Code", "Legacy Bank", 9000);
+        workspace_store::save_workspace(&src, &proj, None).expect("save base");
+        fs::write(
+            src.join("bank/variables.json"),
+            r#"[{"key":"g_tok","name":"g_tok","value":"v1","scope":"global","is_secret":false}]"#,
+        )
+        .expect("write legacy vars");
+        fs::write(
+            src.join("bank/operations.json"),
+            r#"[{"key":"op_ping","name":"Ping","op_type":"http_call","datasource_key":"","http_config":{"method":"GET","url":"http://127.0.0.1:9000/ping"}}]"#,
+        )
+        .expect("write legacy ops");
+
+        let outcome = manager
+            .import_legacy_project_detailed(&db, &src)
+            .await
+            .expect("import legacy bank project");
+        assert_eq!(outcome.migration_report.migrated_variables, 1);
+        assert_eq!(outcome.migration_report.migrated_operations, 1);
+        assert_eq!(outcome.record.project_code, "legacy-code");
+        let dest = init.root.join(&outcome.record.relative_path);
+        assert!(dest.join("bank/sets/global.set.json").is_file());
+        assert!(!dest.join("bank/variables.json").exists());
+        assert!(!dest.join("bank/operations.json").exists());
+        // Source directory remains untouched.
+        assert!(src.join("bank/variables.json").is_file());
+        assert!(src.join("bank/operations.json").is_file());
+
+        // 2. Private key file (.pem/.key) in legacy folder must be rejected before copy.
+        let key_src = tmp.path().join("legacy-with-pem");
+        let key_proj = workspace_store::create_default_project("pem-proj", "PEM Proj", 9000);
+        workspace_store::save_workspace(&key_src, &key_proj, None).expect("save key proj");
+        fs::write(key_src.join("server.pem"), "dummy-pem-file").expect("write pem");
+        let err = manager
+            .import_legacy_project_detailed(&db, &key_src)
+            .await
+            .expect_err("pem file must be rejected");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
+        assert!(!init.root.join("projects/pem-proj").exists());
     }
 }

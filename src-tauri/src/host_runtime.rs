@@ -784,12 +784,14 @@ struct DesktopHostInner {
     mock_status_index: StdRwLock<HashMap<String, MockStatusMeta>>,
     unified_gateway: Mutex<Option<UnifiedGatewayState>>,
     standalone_listeners: Mutex<HashMap<String, StandaloneListenerEntry>>,
+    storage_change_lock: Mutex<()>,
     project_errors: StdRwLock<BTreeMap<String, DesktopHostError>>,
     active_debug_cancels: StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     active_ws_sessions: StdMutex<HashMap<String, ActiveWsSession>>,
     ws_session_gen: AtomicU64,
     traffic_tx: broadcast::Sender<WorkspaceTrafficNotification>,
     reload_tx: broadcast::Sender<WorkspaceReloadNotification>,
+    storage_root_tx: broadcast::Sender<StorageStatus>,
     watcher_shutdown_tx: watch::Sender<bool>,
     watcher_task: Mutex<Option<JoinHandle<()>>>,
     is_shutdown: AtomicBool,
@@ -852,6 +854,7 @@ impl DesktopHostRuntime {
         );
         let (traffic_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (reload_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (storage_root_tx, _) = broadcast::channel(16);
         let (watcher_shutdown_tx, watcher_shutdown_rx) = watch::channel(false);
 
         let inner = Arc::new(DesktopHostInner {
@@ -866,12 +869,14 @@ impl DesktopHostRuntime {
             mock_status_index: StdRwLock::new(HashMap::new()),
             unified_gateway: Mutex::new(None),
             standalone_listeners: Mutex::new(HashMap::new()),
+            storage_change_lock: Mutex::new(()),
             project_errors: StdRwLock::new(BTreeMap::new()),
             active_debug_cancels: StdMutex::new(HashMap::new()),
             active_ws_sessions: StdMutex::new(HashMap::new()),
             ws_session_gen: AtomicU64::new(0),
             traffic_tx,
             reload_tx,
+            storage_root_tx,
             watcher_shutdown_tx,
             watcher_task: Mutex::new(None),
             is_shutdown: AtomicBool::new(false),
@@ -3922,6 +3927,12 @@ impl DesktopHostRuntime {
     // Storage Root, Unified Multi-Project Gateway & Personal Domain
     // =========================================================================
 
+    /// Subscribes to storage root change notifications emitted after relocation/reset.
+    #[must_use]
+    pub fn subscribe_storage_root_changes(&self) -> broadcast::Receiver<StorageStatus> {
+        self.inner.storage_root_tx.subscribe()
+    }
+
     /// Ensures the unified `MengDeck` storage root is initialized and returns its status.
     pub async fn storage_get_status(&self) -> Result<StorageStatus, DesktopHostError> {
         let init = self
@@ -3934,30 +3945,136 @@ impl DesktopHostRuntime {
             initialized: true,
             used_fallback: init.used_fallback,
             notice: init.notice,
+            skipped_symlinks: Vec::new(),
         })
     }
 
+    /// Resets `app_settings.storage_root` back to the platform default directory and rebinds.
+    pub async fn storage_reset_to_default(&self) -> Result<StorageStatus, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let _lock = self.inner.storage_change_lock.lock().await;
+        let init = self
+            .inner
+            .storage_manager
+            .reset_to_default(&self.inner.db)
+            .await?;
+        let status = StorageStatus {
+            root: init.root.to_string_lossy().into_owned(),
+            initialized: true,
+            used_fallback: init.used_fallback,
+            notice: init.notice,
+            skipped_symlinks: Vec::new(),
+        };
+        let _ = self.rescan_projects_for_root(&init.root).await?;
+        self.rebind_gateways_after_root_change(&init.root).await?;
+        let _ = self.inner.storage_root_tx.send(status.clone());
+        Ok(status)
+    }
+
     /// Relocates the unified `MengDeck` storage root (optionally migrating all files),
-    /// rebinding the unified gateway and all active standalone listeners to the new root.
+    /// serialized by `storage_change_lock`, rescanning projects on `migrate == false`,
+    /// rebinding active gateways/standalone listeners, and emitting `storage:root-changed`.
     pub async fn storage_change_root(
         &self,
         target_path: &Path,
         migrate: bool,
     ) -> Result<StorageStatus, DesktopHostError> {
         self.ensure_not_shutdown()?;
-        let new_root = self
+        let _lock = self.inner.storage_change_lock.lock().await;
+        let switch_res = self
             .inner
             .storage_manager
-            .change_storage_root(&self.inner.db, target_path.to_path_buf(), migrate)
+            .change_storage_root_detailed(&self.inner.db, target_path.to_path_buf(), migrate)
             .await?;
+        let new_root = switch_res.root;
         let status = StorageStatus {
             root: new_root.to_string_lossy().into_owned(),
             initialized: true,
             used_fallback: false,
             notice: None,
+            skipped_symlinks: switch_res.skipped_symlinks,
         };
 
-        // Drain all active standalone listeners so none keep serving the stale old storage root.
+        if !migrate {
+            let _ = self.rescan_projects_for_root(&new_root).await?;
+        }
+
+        self.rebind_gateways_after_root_change(&new_root).await?;
+        let _ = self.inner.storage_root_tx.send(status.clone());
+        Ok(status)
+    }
+
+    async fn rescan_projects_for_root(
+        &self,
+        root: &Path,
+    ) -> Result<usize, DesktopHostError> {
+        let root_str = root.to_string_lossy().into_owned();
+        let projects_dir = root.join("projects");
+        let discovered: Vec<(String, PathBuf, WorkspaceLoadResult)> =
+            tokio::task::spawn_blocking(move || {
+                let mut found = Vec::new();
+                let Ok(entries) = fs::read_dir(&projects_dir) else {
+                    return found;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() || !path.join("simmock.project.json").is_file() {
+                        continue;
+                    }
+                    let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if let Ok(loaded) = workspace_store::load_workspace(&path) {
+                        found.push((format!("projects/{dir_name}"), path, loaded));
+                    }
+                }
+                found
+            })
+            .await
+            .unwrap_or_default();
+
+        let count = discovered.len();
+        for (rel, _path, loaded) in discovered {
+            let existing = self
+                .inner
+                .db
+                .get_mock_project_by_root_and_relative_path(&root_str, &rel)
+                .await?;
+            let rec = MockProjectRecord {
+                id: existing
+                    .as_ref()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                project_code: loaded.project.project.code.clone(),
+                name: loaded.project.project.name.clone(),
+                relative_path: rel,
+                storage_root: root_str.clone(),
+                local_route_slug: existing
+                    .as_ref()
+                    .map(|e| e.local_route_slug.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| loaded.project.project.code.clone()),
+                enabled: existing.as_ref().map(|e| e.enabled).unwrap_or(true),
+                standalone_port: loaded.standalone_port,
+                standalone_keep_prefix: loaded.standalone_keep_prefix,
+                sort_order: existing.as_ref().map(|e| e.sort_order).unwrap_or(0),
+                remote_server_url: existing.as_ref().and_then(|e| e.remote_server_url.clone()),
+                remote_project_id: existing.as_ref().and_then(|e| e.remote_project_id.clone()),
+                last_sync_hashes_json: existing
+                    .as_ref()
+                    .map(|e| e.last_sync_hashes_json.clone())
+                    .unwrap_or_else(|| "{}".to_string()),
+                updated_at: now_utc_rfc3339(),
+            };
+            let _ = self.inner.db.upsert_mock_project(&rec).await;
+        }
+        Ok(count)
+    }
+
+    async fn rebind_gateways_after_root_change(
+        &self,
+        new_root: &Path,
+    ) -> Result<(), DesktopHostError> {
         let had_standalone = {
             let mut guard = self.inner.standalone_listeners.lock().await;
             let drained: Vec<StandaloneListenerEntry> =
@@ -3981,16 +4098,17 @@ impl DesktopHostRuntime {
                 return Err(err);
             }
         } else if had_standalone {
-            self.rebind_enabled_standalone_listeners(&new_root).await?;
+            self.rebind_enabled_standalone_listeners(new_root).await?;
         }
-        Ok(status)
+        Ok(())
     }
 
     async fn rebind_enabled_standalone_listeners(
         &self,
         storage_root: &Path,
     ) -> Result<(), DesktopHostError> {
-        let projects = self.inner.db.list_mock_projects().await?;
+        let root_str = storage_root.to_string_lossy();
+        let projects = self.inner.db.list_mock_projects_for_root(&root_str).await?;
         let mut first_err: Option<DesktopHostError> = None;
         for rec in projects {
             if !rec.enabled {
@@ -4144,6 +4262,20 @@ impl DesktopHostRuntime {
         }
 
         let (project_root, loaded) = self.load_mock_project_dir(storage_root, record).await?;
+        if loaded.project.project.code != record.project_code {
+            return Err(DesktopHostError::new(
+                "desktop.project_code_mismatch",
+                format!(
+                    "磁盘项目编码 `{}` 与索引记录 `{}` 不一致，拒绝挂载",
+                    loaded.project.project.code, record.project_code
+                ),
+                format!(
+                    "On-disk project code `{}` does not match index record `{}`; refusing to mount",
+                    sanitize_ascii(&loaded.project.project.code),
+                    sanitize_ascii(&record.project_code)
+                ),
+            ));
+        }
         let base_path = loaded.project.project.base_path.clone();
         let snapshot = gateway_manager::build_project_runtime_snapshot(project_root, &loaded);
         gw.handle
@@ -4205,6 +4337,8 @@ impl DesktopHostRuntime {
             gateway_port,
             standalone_bound_port,
             last_error,
+            migration_report: None,
+            skipped_symlinks: Vec::new(),
         }
     }
 
@@ -4271,7 +4405,8 @@ impl DesktopHostRuntime {
                 id_by_code: HashMap::new(),
             };
 
-            let projects = self.inner.db.list_mock_projects().await?;
+            let root_str = storage_root.to_string_lossy();
+            let projects = self.inner.db.list_mock_projects_for_root(&root_str).await?;
             for rec in projects {
                 if !rec.enabled {
                     self.set_project_error(&rec.id, None);
@@ -4293,7 +4428,8 @@ impl DesktopHostRuntime {
 
         // Start standalone listeners for enabled projects that configure `standalone_port`.
         let mut first_standalone_err: Option<DesktopHostError> = None;
-        let projects = self.inner.db.list_mock_projects().await?;
+        let root_str = storage_root.to_string_lossy();
+        let projects = self.inner.db.list_mock_projects_for_root(&root_str).await?;
         for rec in projects {
             if !rec.enabled {
                 continue;
@@ -4422,9 +4558,11 @@ impl DesktopHostRuntime {
         self.gateway_status().await
     }
 
-    /// Lists all registered Mock projects enriched with live gateway/standalone status.
+    /// Lists all registered Mock projects belonging to the active storage root.
     pub async fn mock_project_list(&self) -> Result<Vec<MockProjectSummary>, DesktopHostError> {
-        let records = self.inner.db.list_mock_projects().await?;
+        let storage_root = self.ensure_storage_root().await?;
+        let root_str = storage_root.to_string_lossy();
+        let records = self.inner.db.list_mock_projects_for_root(&root_str).await?;
         let mut out = Vec::with_capacity(records.len());
         for rec in records {
             out.push(self.build_mock_project_summary(rec).await);
@@ -4494,6 +4632,7 @@ impl DesktopHostRuntime {
             &display_name,
             default_port.unwrap_or(DEFAULT_UNIFIED_GATEWAY_PORT),
         );
+        project.project.code = valid_code.clone();
         if let Some(bp) = base_path.map(|s| s.trim().to_string()) {
             project.project.base_path = bp;
         }
@@ -4521,12 +4660,15 @@ impl DesktopHostRuntime {
 
         let record = MockProjectRecord {
             id: Uuid::new_v4().to_string(),
-            project_code: valid_code,
+            project_code: valid_code.clone(),
             name: display_name,
             relative_path,
+            storage_root: storage_root.to_string_lossy().into_owned(),
+            local_route_slug: valid_code,
             enabled: true,
             standalone_port,
             standalone_keep_prefix: keep_prefix,
+            sort_order: 0,
             remote_server_url: None,
             remote_project_id: None,
             last_sync_hashes_json: "{}".to_string(),
@@ -4931,11 +5073,12 @@ impl DesktopHostRuntime {
     ) -> Result<MockProjectSummary, DesktopHostError> {
         self.ensure_not_shutdown()?;
         let storage_root = self.ensure_storage_root().await?;
-        let persisted = self
+        let outcome = self
             .inner
             .storage_manager
-            .import_legacy_project(&self.inner.db, source_dir)
+            .import_legacy_project_detailed(&self.inner.db, source_dir)
             .await?;
+        let persisted = outcome.record;
         let copied_root = storage_root.join(&persisted.relative_path);
 
         if persisted.enabled {
@@ -4990,7 +5133,10 @@ impl DesktopHostRuntime {
                 self.set_project_error(&persisted.id, None);
             }
         }
-        Ok(self.build_mock_project_summary(persisted).await)
+        let mut summary = self.build_mock_project_summary(persisted).await;
+        summary.migration_report = Some(outcome.migration_report);
+        summary.skipped_symlinks = outcome.skipped_symlinks;
+        Ok(summary)
     }
 
     /// Lists Personal Domain environments from `<storage_root>/environments/`.
@@ -11044,9 +11190,12 @@ service Greeter {
                 project_code: "proj_a".to_string(),
                 name: "Duplicate A".to_string(),
                 relative_path: "projects/proj_a_dup".to_string(),
+                storage_root: String::new(),
+                local_route_slug: "proj_a_dup".to_string(),
                 enabled: false,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: None,
                 remote_project_id: None,
                 last_sync_hashes_json: "{}".to_string(),
@@ -12544,6 +12693,95 @@ service Greeter {
         assert!(updated.running);
         assert_eq!(updated.port, port_b);
         assert_eq!(updated.bound_port, Some(port_b));
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn storage_switch_without_migrate_isolates_projects_and_personal_sync_baseline() {
+        let (_dir, runtime, root_a) = setup_runtime_with_storage().await;
+        let mut rx = runtime.subscribe_storage_root_changes();
+
+        // Seed project and personal sync baseline in root_a.
+        runtime
+            .mock_project_create("alpha_a", "Alpha A", Some("/api".to_string()), None, None, None)
+            .await
+            .expect("create alpha_a");
+        runtime
+            .db()
+            .upsert_server_profile(&crate::runtime_db::ServerProfileRecord {
+                id: "prof-iso".to_string(),
+                name: "Iso Server".to_string(),
+                server_url: "https://srv.iso.example".to_string(),
+                user_id: Some("u1".to_string()),
+                username: Some("u1".to_string()),
+                display_name: None,
+                avatar_url: None,
+                auth_kind: "token".to_string(),
+                token_secret_ref: "server-profile/prof-iso".to_string(),
+                last_verified_at: None,
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("upsert profile");
+        runtime
+            .db()
+            .upsert_personal_sync_state(&crate::runtime_db::PersonalSyncStateRecord {
+                storage_root: root_a.to_string_lossy().into_owned(),
+                profile_id: "prof-iso".to_string(),
+                last_sync_hashes_json: r#"{"request:r1":"h1"}"#.to_string(),
+                last_revision: Some(9),
+                last_synced_at: None,
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("seed sync state for root_a");
+
+        let gw = runtime.gateway_start(Some(0)).await.expect("start gw");
+        assert_eq!(gw.mounted_projects, vec!["alpha_a".to_string()]);
+
+        // Prepare root_b with its own pre-existing project beta_b.
+        let root_b_dir = tempfile::TempDir::new().expect("root_b tempdir");
+        let root_b = root_b_dir.path().join("MengDeckB");
+        let beta_dir = root_b.join("projects/beta_b");
+        let beta_proj = workspace_store::create_default_project("beta-b", "Beta B", 9000);
+        workspace_store::save_workspace(&beta_dir, &beta_proj, None).expect("save beta_b");
+
+        let switched = runtime
+            .storage_change_root(&root_b, false)
+            .await
+            .expect("switch to root_b without migrate");
+        let evt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("storage:root-changed event")
+            .expect("event ok");
+        assert_eq!(evt.root, switched.root);
+
+        // Old root_a project is NOT mounted or listed under root_b; beta-b IS rescanned and mounted.
+        let list_b = runtime.mock_project_list().await.expect("list root_b");
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].record.project_code, "beta-b");
+        let gw_b = runtime.gateway_status().await.expect("gw status");
+        assert_eq!(gw_b.mounted_projects, vec!["beta-b".to_string()]);
+
+        // Personal sync baseline for root_b is empty (never inherits root_a's baseline).
+        assert!(runtime
+            .db()
+            .get_personal_sync_state("prof-iso")
+            .await
+            .expect("read root_b sync state")
+            .is_none());
+
+        // Root A's sync state stays intact when looked up explicitly.
+        assert_eq!(
+            runtime
+                .db()
+                .get_personal_sync_state_for_root(&root_a.to_string_lossy(), "prof-iso")
+                .await
+                .expect("read root_a sync state")
+                .and_then(|s| s.last_revision),
+            Some(9)
+        );
 
         runtime.shutdown_all().await;
     }

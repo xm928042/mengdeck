@@ -853,9 +853,12 @@ impl ServerAuthManager {
             project_code: remote_project.project.code.clone(),
             name: remote_project.project.name.clone(),
             relative_path,
+            storage_root: storage_root.to_string_lossy().into_owned(),
+            local_route_slug: remote_project.project.code.clone(),
             enabled,
             standalone_port,
             standalone_keep_prefix,
+            sort_order: 0,
             remote_server_url: Some(active_url),
             remote_project_id: validated_remote_id.or(existing_remote_id),
             last_sync_hashes_json: hashes_json,
@@ -1335,6 +1338,7 @@ impl ServerAuthManager {
             )
         })?;
         db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: storage_root.to_string_lossy().into_owned(),
             profile_id: profile.id.clone(),
             last_sync_hashes_json: hashes_json,
             last_revision: Some(next_rev_counter),
@@ -2105,9 +2109,7 @@ fn build_profile_summary(
     is_active: bool,
 ) -> ServerProfileSummary {
     let profile_slug = compute_profile_slug(&record.name, &record.server_url, &record.id);
-    let has_token = keyring::server_profile_slot(&record.id)
-        .map(|(scope, key)| vault.has_secret(&scope, &key))
-        .unwrap_or(false);
+    let has_token = vault.has_server_profile_token(&record.id);
     ServerProfileSummary {
         id: record.id,
         name: record.name,
@@ -4013,9 +4015,12 @@ mod tests {
                 project_code: "billing".to_string(),
                 name: "Billing".to_string(),
                 relative_path: "projects/billing".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "billing".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: None,
                 remote_project_id: None,
                 last_sync_hashes_json: "{}".to_string(),
@@ -4513,9 +4518,12 @@ mod tests {
                 project_code: "retry-proj".to_string(),
                 name: "Retry Proj".to_string(),
                 relative_path: "projects/retry-proj".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "retry-proj".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: None,
                 remote_project_id: None,
                 last_sync_hashes_json: "{}".to_string(),
@@ -4650,9 +4658,12 @@ mod tests {
                 project_code: "corrupt-proj".to_string(),
                 name: "Corrupt Proj".to_string(),
                 relative_path: "projects/corrupt-proj".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "corrupt-proj".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: Some(server_url),
                 remote_project_id: Some("remote-corrupt-uuid".to_string()),
                 last_sync_hashes_json: "{}".to_string(),
@@ -4725,6 +4736,7 @@ mod tests {
             .expect("login");
 
         db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: String::new(),
             profile_id: profile.id.clone(),
             last_sync_hashes_json: "{}".to_string(),
             last_revision: Some(1),
@@ -4844,9 +4856,12 @@ mod tests {
                 project_code: "linked-empty".to_string(),
                 name: "Linked Empty".to_string(),
                 relative_path: "projects/linked-empty".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "linked-empty".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: Some(server_url),
                 remote_project_id: Some("remote-existing-uuid".to_string()),
                 last_sync_hashes_json: "{}".to_string(),

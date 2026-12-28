@@ -49,6 +49,9 @@ pub struct StorageStatus {
     /// Optional non-blocking bilingual notice (for example when fallback occurred).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<DesktopHostError>,
+    /// External or broken symlinks skipped during migration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_symlinks: Vec<String>,
 }
 
 /// Snapshot of Personal Domain environments and isolated parse errors.

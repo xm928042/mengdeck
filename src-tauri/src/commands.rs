@@ -1202,6 +1202,13 @@ pub async fn secret_set(
     key: String,
     value: String,
 ) -> Result<bool, DesktopHostError> {
+    if crate::keyring::is_reserved_server_profile_scope(&scope) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过通用凭据接口写入 `server-profile` 作用域，请使用团队服务端登录流程",
+            "Writing to the reserved `server-profile` scope via generic secret_set is forbidden",
+        ));
+    }
     run_secret_set(vault.inner().clone(), scope, key, value).await
 }
 
@@ -1211,6 +1218,58 @@ pub async fn secret_delete(
     scope: String,
     key: String,
 ) -> Result<(), DesktopHostError> {
+    if crate::keyring::is_reserved_server_profile_scope(&scope) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过通用凭据接口删除 `server-profile` 作用域，请使用退出登录流程",
+            "Deleting from the reserved `server-profile` scope via generic secret_delete is forbidden",
+        ));
+    }
+    run_secret_delete(vault.inner().clone(), scope, key).await
+}
+
+/// Writes a secret into a structured canonical Keychain slot (blocks `server_profile`).
+#[tauri::command]
+pub async fn secret_set_slot(
+    vault: State<'_, KeyringVault>,
+    slot: crate::keyring::SecretSlotDescriptor,
+    value: String,
+) -> Result<bool, DesktopHostError> {
+    if matches!(slot, crate::keyring::SecretSlotDescriptor::ServerProfile { .. }) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过 `secret_set_slot` 写入 `server_profile` 槽位，请使用登录流程",
+            "Writing to `server_profile` slot via secret_set_slot is forbidden",
+        ));
+    }
+    let (scope, key) = slot.to_slot()?;
+    run_secret_set(vault.inner().clone(), scope, key, value).await
+}
+
+/// Checks whether a secret exists in a structured canonical Keychain slot (never returns plaintext).
+#[tauri::command]
+pub async fn secret_has_slot(
+    vault: State<'_, KeyringVault>,
+    slot: crate::keyring::SecretSlotDescriptor,
+) -> Result<bool, DesktopHostError> {
+    let (scope, key) = slot.to_slot()?;
+    run_secret_has(vault.inner().clone(), scope, key).await
+}
+
+/// Deletes a secret from a structured canonical Keychain slot (blocks `server_profile`).
+#[tauri::command]
+pub async fn secret_delete_slot(
+    vault: State<'_, KeyringVault>,
+    slot: crate::keyring::SecretSlotDescriptor,
+) -> Result<(), DesktopHostError> {
+    if matches!(slot, crate::keyring::SecretSlotDescriptor::ServerProfile { .. }) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过 `secret_delete_slot` 删除 `server_profile` 槽位，请使用退出登录流程",
+            "Deleting `server_profile` slot via secret_delete_slot is forbidden",
+        ));
+    }
+    let (scope, key) = slot.to_slot()?;
     run_secret_delete(vault.inner().clone(), scope, key).await
 }
 
@@ -1801,6 +1860,14 @@ pub async fn storage_change_root(
 ) -> Result<StorageStatus, DesktopHostError> {
     let trimmed = require_non_empty_arg(&target_path, "目标存储目录路径", "target_path")?;
     runtime.storage_change_root(Path::new(trimmed), migrate).await
+}
+
+/// Resets `storage_root` back to the platform default (`Documents/MengDeck`, fallback `Home/MengDeck`).
+#[tauri::command]
+pub async fn storage_reset_to_default(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<StorageStatus, DesktopHostError> {
+    runtime.storage_reset_to_default().await
 }
 
 /// Starts the unified multi-project Mock gateway (defaulting to `app_settings.unified_gateway_port`).

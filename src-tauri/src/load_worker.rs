@@ -19,7 +19,8 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simmock_protocol::{
-    validate_project_secrets, ApiSpec, EnvironmentSpec, LoadPlanSpec,
+    bank_set_secret_ref, bank_var_symbol, datasource_secret_ref, env_secret_ref,
+    secret_ref_env_var_name, validate_project_secrets, ApiSpec, EnvironmentSpec, LoadPlanSpec,
     LoadProfileMode, LoadProfileSpec, LoadReportEnvelope, LoadReportSource, LoadReportSummary,
     LoadTimeseriesPoint, ProtocolKind, ScenarioSpec, ScenarioStepKind, ScenarioStepSpec,
     SimMockProjectEnvelope, SlaResultEntry, LOAD_REPORT_FORMAT,
@@ -939,49 +940,13 @@ struct WorkerSecretInjection {
     secret_var_names: HashSet<String>,
 }
 
-/// Normalizes a secret reference segment identically to `simmock-cli`'s `EnvSecretProvider`.
-fn normalize_env_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_was_underscore = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_uppercase());
-            last_was_underscore = false;
-        } else if !last_was_underscore && !out.is_empty() {
-            out.push('_');
-            last_was_underscore = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    out
-}
-
 fn worker_secret_env_keys(secret_ref: &str) -> Vec<String> {
-    let trimmed = secret_ref.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+    let key = secret_ref_env_var_name(secret_ref);
+    if key.is_empty() {
+        Vec::new()
+    } else {
+        vec![key]
     }
-    let mut keys = Vec::with_capacity(2);
-    let full_norm = normalize_env_segment(trimmed);
-    if !full_norm.is_empty() {
-        keys.push(format!("SIMMOCK_SECRET_{full_norm}"));
-    }
-    if let Some(tail) = trimmed
-        .rsplit(['/', ':'])
-        .next()
-        .filter(|segment| !segment.is_empty() && *segment != trimmed)
-    {
-        let tail_norm = normalize_env_segment(tail);
-        if !tail_norm.is_empty() {
-            let tail_key = format!("SIMMOCK_SECRET_{tail_norm}");
-            if !keys.contains(&tail_key) {
-                keys.push(tail_key);
-            }
-        }
-    }
-    keys
 }
 
 async fn collect_worker_secret_injection(
@@ -993,10 +958,11 @@ async fn collect_worker_secret_injection(
     let mut env_vars = BTreeMap::new();
     let mut secret_values = Vec::new();
     let mut secret_var_names = HashSet::new();
+    let proj_code = project.project.code.as_str();
 
-    // 1a. Process built-in `global` Data Bank secret variables FIRST so its tail keys
-    //     (`SIMMOCK_SECRET_<SYMBOL>`) always win over non-global sets.
-    for bank_set in project.bank.sets.iter().filter(|s| s.slug == "global") {
+    // 1. Data Bank variable set secrets — strictly canonical full-path env vars only
+    //    (zero bare `SIMMOCK_SECRET_<KEY>` tail injection to prevent cross-set/cross-project bleed).
+    for bank_set in &project.bank.sets {
         for bank_var in &bank_set.variables {
             if !bank_var.is_secret {
                 continue;
@@ -1010,71 +976,22 @@ async fn collect_worker_secret_injection(
                 secret_var_names.insert(symbol.to_string());
             }
 
-            let mut candidates = Vec::with_capacity(5);
+            let mut candidates = Vec::with_capacity(2);
             if !key.is_empty() {
-                candidates.push(format!("bank-set/global/{key}"));
+                candidates.push(bank_set_secret_ref(
+                    "project",
+                    Some(proj_code),
+                    &bank_set.slug,
+                    key,
+                ));
             }
             if !symbol.is_empty() && symbol != key {
-                candidates.push(format!("bank-set/global/{symbol}"));
-            }
-            if !key.is_empty() {
-                candidates.push(format!("bank/{key}"));
-            }
-            if !symbol.is_empty() && symbol != key {
-                candidates.push(format!("bank/{symbol}"));
-            }
-            if !key.is_empty() {
-                candidates.push(format!("{}/{key}", project.project.code));
-            }
-            if let Some(val) = resolve_first_secret(vault, &candidates).await? {
-                if !val.is_empty() {
-                    secret_values.push(val.clone());
-                    if !key.is_empty() {
-                        let primary_ref = format!("bank/{key}");
-                        insert_secret_env_mapping(&mut env_vars, &primary_ref, &val);
-                        let scoped_key_ref = format!("bank-set/global/{key}");
-                        for env_key in worker_secret_env_keys(&scoped_key_ref) {
-                            env_vars.entry(env_key).or_insert_with(|| val.clone());
-                        }
-                    }
-                    if !symbol.is_empty() && symbol != key {
-                        let fallback_ref = format!("bank/{symbol}");
-                        insert_secret_env_mapping(&mut env_vars, &fallback_ref, &val);
-                        let scoped_sym_ref = format!("bank-set/global/{symbol}");
-                        for env_key in worker_secret_env_keys(&scoped_sym_ref) {
-                            env_vars.entry(env_key).or_insert_with(|| val.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 1b. Non-global Data Bank sets (`bank-set/<set_slug>/<key|symbol>`): scoped key is inserted
-    //     unconditionally while tail keys use `or_insert_with` so `global` is never shadowed.
-    for bank_set in project.bank.sets.iter().filter(|s| s.slug != "global") {
-        for bank_var in &bank_set.variables {
-            if !bank_var.is_secret {
-                continue;
-            }
-            let key = bank_var.key.trim();
-            let symbol = bank_var_symbol(bank_var).trim();
-            if !key.is_empty() {
-                secret_var_names.insert(key.to_string());
-            }
-            if !symbol.is_empty() {
-                secret_var_names.insert(symbol.to_string());
-            }
-
-            let mut candidates = Vec::with_capacity(3);
-            if !key.is_empty() {
-                candidates.push(format!("bank-set/{}/{key}", bank_set.slug));
-            }
-            if !symbol.is_empty() && symbol != key {
-                candidates.push(format!("bank-set/{}/{symbol}", bank_set.slug));
-            }
-            if !key.is_empty() {
-                candidates.push(format!("bank/{}/{key}", bank_set.slug));
+                candidates.push(bank_set_secret_ref(
+                    "project",
+                    Some(proj_code),
+                    &bank_set.slug,
+                    symbol,
+                ));
             }
             if let Some(val) = resolve_first_secret(vault, &candidates).await? {
                 if !val.is_empty() {
@@ -1083,14 +1000,13 @@ async fn collect_worker_secret_injection(
                         if var_ref.is_empty() {
                             continue;
                         }
-                        let scoped_ref = format!("bank-set/{}/{var_ref}", bank_set.slug);
-                        let scoped_keys = worker_secret_env_keys(&scoped_ref);
-                        if let Some(first) = scoped_keys.first() {
-                            env_vars.insert(first.clone(), val.clone());
-                            for tail_key in scoped_keys.iter().skip(1) {
-                                env_vars.entry(tail_key.clone()).or_insert_with(|| val.clone());
-                            }
-                        }
+                        let canonical_ref = bank_set_secret_ref(
+                            "project",
+                            Some(proj_code),
+                            &bank_set.slug,
+                            var_ref,
+                        );
+                        insert_secret_env_mapping(&mut env_vars, &canonical_ref, &val);
                         if var_ref == symbol && symbol == key {
                             break;
                         }
@@ -1100,7 +1016,7 @@ async fn collect_worker_secret_injection(
         }
     }
 
-    // 2. Target environment secret variables (`env/<slug>/<VAR>` -> `SIMMOCK_SECRET_ENV_<SLUG>_<VAR>` + `SIMMOCK_SECRET_<VAR>`)
+    // 2. Target environment secret variables (canonical full-path env key only).
     if let Some(env) = select_environment(project, effective_env_slug) {
         for env_var in &env.variables {
             if !env_var.is_secret {
@@ -1108,40 +1024,33 @@ async fn collect_worker_secret_injection(
             }
             secret_var_names.insert(env_var.key.clone());
 
-            let candidates = [
-                format!("env/{}/{}", env.slug, env_var.key),
-                format!("env://{}/{}/{}", project.project.code, env.slug, env_var.key),
-                format!("keychain://simmock/{}/{}", project.project.code, env_var.key),
-                format!("{}/{}", project.project.code, env_var.key),
-            ];
-            if let Some(val) = resolve_first_secret(vault, &candidates).await? {
+            let canonical_ref = env_secret_ref("project", Some(proj_code), &env.slug, &env_var.key);
+            if let Some(val) = vault
+                .get_secret(&canonical_ref)
+                .await
+                .map_err(DesktopHostError::from)?
+            {
                 if !val.is_empty() {
                     secret_values.push(val.clone());
-                    let primary_ref = format!("env/{}/{}", env.slug, env_var.key);
-                    let keys = worker_secret_env_keys(&primary_ref);
-                    for key in keys {
-                        // Environment secrets have higher precedence than global bank variables.
-                        env_vars.insert(key, val.clone());
-                    }
+                    insert_secret_env_mapping(&mut env_vars, &canonical_ref, &val);
                 }
             }
         }
     }
 
-    // 3. Referenced Data Bank datasource credentials (`secret_ref`)
+    // 3. Referenced Data Bank datasource credentials (canonical full-path env key only).
     let referenced_ds_keys = collect_scenario_datasource_keys(project, scenario);
     for ds in &project.bank.datasources {
         if !referenced_ds_keys.contains(&ds.key) {
             continue;
         }
-        let Some(secret_ref) = ds
+        let canonical_ds_ref = datasource_secret_ref("project", Some(proj_code), &ds.key);
+        let secret_ref = ds
             .secret_ref
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
+            .unwrap_or(canonical_ds_ref.as_str());
         if let Some(val) = vault
             .get_secret(secret_ref)
             .await
@@ -1150,6 +1059,9 @@ async fn collect_worker_secret_injection(
             if !val.is_empty() {
                 secret_values.push(val.clone());
                 insert_secret_env_mapping(&mut env_vars, secret_ref, &val);
+                if secret_ref != canonical_ds_ref {
+                    insert_secret_env_mapping(&mut env_vars, &canonical_ds_ref, &val);
+                }
             }
         }
     }
@@ -2863,14 +2775,6 @@ fn select_environment<'a>(
         .or_else(|| project.environments.first())
 }
 
-fn bank_var_symbol(var: &simmock_protocol::BankVariableSpec) -> &str {
-    if var.name.trim().is_empty() {
-        var.key.as_str()
-    } else {
-        var.name.as_str()
-    }
-}
-
 fn canonical_api_key(api: &ApiSpec) -> String {
     if api.protocol == ProtocolKind::Grpc {
         return format!("/{}", grpc_api_normalized_path(api));
@@ -2948,34 +2852,46 @@ fn strip_secret_vars(
         if secret_keys.contains(k) || text_contains_secret(k, secret_values) {
             continue;
         }
-        if value_contains_secret(v, secret_values) {
-            continue;
+        if let Some(filtered) = filter_secret_json_value(v, secret_keys, secret_values) {
+            safe.insert(k.clone(), filtered);
         }
-        safe.insert(k.clone(), v.clone());
     }
     safe
+}
+
+fn filter_secret_json_value(
+    val: &Value,
+    secret_keys: &HashSet<String>,
+    secret_values: &[String],
+) -> Option<Value> {
+    match val {
+        Value::String(s) if text_contains_secret(s, secret_values) => None,
+        Value::Array(items) => Some(Value::Array(
+            items
+                .iter()
+                .filter_map(|item| filter_secret_json_value(item, secret_keys, secret_values))
+                .collect(),
+        )),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, item) in map {
+                if secret_keys.contains(k) || text_contains_secret(k, secret_values) {
+                    continue;
+                }
+                if let Some(filtered) = filter_secret_json_value(item, secret_keys, secret_values) {
+                    out.insert(k.clone(), filtered);
+                }
+            }
+            Some(Value::Object(out))
+        }
+        other => Some(other.clone()),
+    }
 }
 
 fn text_contains_secret(text: &str, secret_values: &[String]) -> bool {
     secret_values
         .iter()
         .any(|secret| !secret.is_empty() && text.contains(secret))
-}
-
-fn value_contains_secret(val: &Value, secret_values: &[String]) -> bool {
-    if secret_values.is_empty() {
-        return false;
-    }
-    match val {
-        Value::String(s) => text_contains_secret(s, secret_values),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| value_contains_secret(item, secret_values)),
-        Value::Object(map) => map.iter().any(|(k, item)| {
-            text_contains_secret(k, secret_values) || value_contains_secret(item, secret_values)
-        }),
-        _ => false,
-    }
 }
 
 fn scrub_explicit_secrets(text: &str, secrets: &[String]) -> String {
@@ -3924,16 +3840,13 @@ mod tests {
         assert_eq!(
             injection
                 .env_vars
-                .get("SIMMOCK_SECRET_ENV_LOCAL_MOCK_API_TOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_ENV_LOCAL_MOCK_API_TOKEN")
                 .map(String::as_str),
             Some("env-secret-val-1")
         );
-        assert_eq!(
-            injection
-                .env_vars
-                .get("SIMMOCK_SECRET_API_TOKEN")
-                .map(String::as_str),
-            Some("env-secret-val-1")
+        assert!(
+            !injection.env_vars.contains_key("SIMMOCK_SECRET_API_TOKEN"),
+            "bare tail secret env key must not be injected"
         );
         assert_eq!(
             injection
@@ -4353,17 +4266,18 @@ mod tests {
             "upstream rejected [REDACTED] and [REDACTED]"
         );
 
-        // `strip_secret_vars` drops top-level secret-bearing keys and nested object keys.
+        // `strip_secret_vars` drops secret-bearing keys per-key without dropping sibling safe keys.
         let mut vars = BTreeMap::new();
         vars.insert("safe_key".to_string(), json!("safe_value"));
         vars.insert("header_tok_prod_secret".to_string(), json!("innocent"));
         vars.insert(
             "nested_obj".to_string(),
-            json!({ "key_with_tok_prod_secret": 123 }),
+            json!({ "key_with_tok_prod_secret": 123, "keep": "ok" }),
         );
         let stripped = strip_secret_vars(&vars, &HashSet::new(), &injection.secret_values);
-        assert_eq!(stripped.len(), 1);
+        assert_eq!(stripped.len(), 2);
         assert_eq!(stripped.get("safe_key"), Some(&json!("safe_value")));
+        assert_eq!(stripped.get("nested_obj"), Some(&json!({ "keep": "ok" })));
     }
 
     #[tokio::test]
@@ -4373,10 +4287,10 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
         vault
-            .set_secret("bank-set/orders", "SHARED_TOKEN", "orders-secret-val")
+            .set_secret("project/load-demo/bank-set/orders", "SHARED_TOKEN", "orders-secret-val")
             .expect("set orders secret");
         vault
-            .set_secret("bank-set/global", "SHARED_TOKEN", "global-secret-val")
+            .set_secret("project/load-demo/bank-set/global", "SHARED_TOKEN", "global-secret-val")
             .expect("set global secret");
 
         let mut project = make_load_test_project(
@@ -4430,28 +4344,28 @@ mod tests {
         .await
         .expect("collect secrets");
 
-        assert_eq!(
-            injection.env_vars.get("SIMMOCK_SECRET_SHARED_TOKEN").map(String::as_str),
-            Some("global-secret-val")
+        assert!(
+            !injection.env_vars.contains_key("SIMMOCK_SECRET_SHARED_TOKEN"),
+            "bare tail key must not be injected"
         );
         assert_eq!(
             injection
                 .env_vars
-                .get("SIMMOCK_SECRET_BANK_SET_ORDERS_SHARED_TOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_BANK_SET_ORDERS_SHARED_TOKEN")
                 .map(String::as_str),
             Some("orders-secret-val")
         );
         assert_eq!(
             injection
                 .env_vars
-                .get("SIMMOCK_SECRET_BANK_SET_GLOBAL_SHARED_TOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_BANK_SET_GLOBAL_SHARED_TOKEN")
                 .map(String::as_str),
             Some("global-secret-val")
         );
 
-        // Environment secret still overrides both `global` and non-global sets.
+        // Environment secret injects into its own canonical namespace without clobbering bank sets.
         vault
-            .set_secret("env/local-mock", "SHARED_TOKEN", "env-override-val")
+            .set_secret("project/load-demo/env/local-mock", "SHARED_TOKEN", "env-override-val")
             .expect("set env secret");
         project.environments[0].variables.push(EnvVariableSpec {
             key: "SHARED_TOKEN".to_string(),
@@ -4470,7 +4384,7 @@ mod tests {
         assert_eq!(
             env_injection
                 .env_vars
-                .get("SIMMOCK_SECRET_SHARED_TOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_ENV_LOCAL_MOCK_SHARED_TOKEN")
                 .map(String::as_str),
             Some("env-override-val")
         );
@@ -4483,10 +4397,10 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
         vault
-            .set_secret("bank-set/orders", "api_token", "orders-by-key-val")
+            .set_secret("project/load-demo/bank-set/orders", "api_token", "orders-by-key-val")
             .expect("set orders secret by key");
         vault
-            .set_secret("bank-set/global", "api_token", "global-by-key-val")
+            .set_secret("project/load-demo/bank-set/global", "api_token", "global-by-key-val")
             .expect("set global secret by key");
 
         let mut project = make_load_test_project(
@@ -4540,38 +4454,26 @@ mod tests {
         .await
         .expect("collect secrets");
 
+        assert!(!injection.env_vars.contains_key("SIMMOCK_SECRET_API_TOKEN"));
+        assert!(!injection.env_vars.contains_key("SIMMOCK_SECRET_APITOKEN"));
         assert_eq!(
             injection
                 .env_vars
-                .get("SIMMOCK_SECRET_API_TOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_BANK_SET_GLOBAL_API_TOKEN")
                 .map(String::as_str),
             Some("global-by-key-val")
         );
         assert_eq!(
             injection
                 .env_vars
-                .get("SIMMOCK_SECRET_APITOKEN")
-                .map(String::as_str),
-            Some("global-by-key-val")
-        );
-        assert_eq!(
-            injection
-                .env_vars
-                .get("SIMMOCK_SECRET_BANK_SET_GLOBAL_API_TOKEN")
-                .map(String::as_str),
-            Some("global-by-key-val")
-        );
-        assert_eq!(
-            injection
-                .env_vars
-                .get("SIMMOCK_SECRET_BANK_SET_ORDERS_API_TOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_BANK_SET_ORDERS_API_TOKEN")
                 .map(String::as_str),
             Some("orders-by-key-val")
         );
         assert_eq!(
             injection
                 .env_vars
-                .get("SIMMOCK_SECRET_BANK_SET_ORDERS_APITOKEN")
+                .get("SIMMOCK_SECRET_PROJECT_LOAD_DEMO_BANK_SET_ORDERS_APITOKEN")
                 .map(String::as_str),
             Some("orders-by-key-val")
         );

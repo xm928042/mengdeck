@@ -97,9 +97,14 @@ pub struct ServerProfileRecord {
     pub updated_at: String,
 }
 
+/// Current SQLite runtime schema version tracked via `PRAGMA user_version`.
+pub const RUNTIME_DB_SCHEMA_VERSION: i64 = 2;
+
 /// Personal-space synchronization baseline persisted in `personal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonalSyncStateRecord {
+    #[serde(default)]
+    pub storage_root: String,
     pub profile_id: String,
     pub last_sync_hashes_json: String,
     pub last_revision: Option<i64>,
@@ -107,7 +112,7 @@ pub struct PersonalSyncStateRecord {
     pub updated_at: String,
 }
 
-/// Registered Mock project index record persisted in `mock_projects`.
+/// Registered Mock project index record persisted in the unified `workspaces` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MockProjectRecord {
     pub id: String,
@@ -115,9 +120,17 @@ pub struct MockProjectRecord {
     pub name: String,
     /// Storage-root-relative directory path (for example `"projects/orders"`).
     pub relative_path: String,
+    /// Canonical storage root owning this project (empty string for legacy rootless rows).
+    #[serde(default)]
+    pub storage_root: String,
+    /// Local unified-gateway route slug (`/mock/{local_route_slug}/...`); never synced to Server.
+    #[serde(default)]
+    pub local_route_slug: String,
     pub enabled: bool,
     pub standalone_port: Option<u16>,
     pub standalone_keep_prefix: bool,
+    #[serde(default)]
+    pub sort_order: i32,
     pub remote_server_url: Option<String>,
     pub remote_project_id: Option<String>,
     pub last_sync_hashes_json: String,
@@ -443,7 +456,7 @@ impl RuntimeDb {
     }
 
     async fn init_tables(&self) -> Result<(), DesktopHostError> {
-        const DDL_STATEMENTS: [&str; 15] = [
+        const DDL_STATEMENTS: [&str; 14] = [
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id TEXT PRIMARY KEY NOT NULL,
                 root_path TEXT NOT NULL UNIQUE,
@@ -454,6 +467,13 @@ impl RuntimeDb {
                 last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
                 remote_server_url TEXT NULL,
                 remote_project_id TEXT NULL,
+                relative_path TEXT NULL,
+                storage_root TEXT NULL,
+                local_route_slug TEXT NULL,
+                standalone_port INTEGER NULL,
+                standalone_keep_prefix INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS search_index (
@@ -557,25 +577,14 @@ impl RuntimeDb {
                 updated_at TEXT NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS personal_sync_state (
-                profile_id TEXT PRIMARY KEY NOT NULL,
+                storage_root TEXT NOT NULL DEFAULT '',
+                profile_id TEXT NOT NULL,
                 last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
                 last_revision INTEGER NULL,
                 last_synced_at TEXT NULL,
                 updated_at TEXT NOT NULL,
+                PRIMARY KEY (storage_root, profile_id),
                 FOREIGN KEY (profile_id) REFERENCES server_profiles(id) ON DELETE CASCADE
-            )",
-            "CREATE TABLE IF NOT EXISTS mock_projects (
-                id TEXT PRIMARY KEY NOT NULL,
-                project_code TEXT NOT NULL,
-                name TEXT NOT NULL,
-                relative_path TEXT NOT NULL UNIQUE,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                standalone_port INTEGER NULL,
-                standalone_keep_prefix INTEGER NOT NULL DEFAULT 1,
-                remote_server_url TEXT NULL,
-                remote_project_id TEXT NULL,
-                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
-                updated_at TEXT NOT NULL
             )",
         ];
 
@@ -589,31 +598,492 @@ impl RuntimeDb {
             })?;
         }
 
-        // Idempotent column backfill for pre-existing local SQLite databases.
-        self.ensure_table_column(
-            "mock_projects",
-            "standalone_port",
-            "ALTER TABLE mock_projects ADD COLUMN standalone_port INTEGER NULL",
+        // Idempotent column backfill on `workspaces` for unified project storage.
+        for (col, alter_sql) in [
+            (
+                "relative_path",
+                "ALTER TABLE workspaces ADD COLUMN relative_path TEXT NULL",
+            ),
+            (
+                "storage_root",
+                "ALTER TABLE workspaces ADD COLUMN storage_root TEXT NULL",
+            ),
+            (
+                "local_route_slug",
+                "ALTER TABLE workspaces ADD COLUMN local_route_slug TEXT NULL",
+            ),
+            (
+                "standalone_port",
+                "ALTER TABLE workspaces ADD COLUMN standalone_port INTEGER NULL",
+            ),
+            (
+                "standalone_keep_prefix",
+                "ALTER TABLE workspaces ADD COLUMN standalone_keep_prefix INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "enabled",
+                "ALTER TABLE workspaces ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "sort_order",
+                "ALTER TABLE workspaces ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            self.ensure_table_column("workspaces", col, alter_sql).await?;
+        }
+
+        self.migrate_legacy_mock_projects_table().await?;
+        self.migrate_legacy_personal_sync_state_table().await?;
+
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_root_local_route
+             ON workspaces (storage_root, local_route_slug)
+             WHERE storage_root IS NOT NULL AND storage_root != ''
+               AND local_route_slug IS NOT NULL AND local_route_slug != ''",
         )
-        .await?;
-        self.ensure_table_column(
-            "mock_projects",
-            "standalone_keep_prefix",
-            "ALTER TABLE mock_projects ADD COLUMN standalone_keep_prefix INTEGER NOT NULL DEFAULT 1",
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "创建 workspaces 本地路由唯一索引失败",
+                "Failed to create unique index on workspaces(storage_root, local_route_slug)",
+                err,
+            )
+        })?;
+
+        sqlx::query(
+            "CREATE VIEW IF NOT EXISTS mock_projects AS
+             SELECT id, project_code, name, relative_path,
+                    COALESCE(storage_root, '') AS storage_root,
+                    COALESCE(NULLIF(local_route_slug, ''), project_code) AS local_route_slug,
+                    enabled, standalone_port, standalone_keep_prefix, sort_order,
+                    remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+             FROM workspaces
+             WHERE relative_path IS NOT NULL AND relative_path != ''",
         )
-        .await?;
-        self.ensure_table_column(
-            "personal_sync_state",
-            "last_revision",
-            "ALTER TABLE personal_sync_state ADD COLUMN last_revision INTEGER NULL",
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "创建 mock_projects 只读兼容视图失败",
+                "Failed to create mock_projects compatibility view",
+                err,
+            )
+        })?;
+
+        let cur_ver: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        if cur_ver < RUNTIME_DB_SCHEMA_VERSION {
+            sqlx::query(&format!("PRAGMA user_version = {RUNTIME_DB_SCHEMA_VERSION}"))
+                .execute(&self.pool)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "更新 SQLite user_version 失败",
+                        "Failed to update SQLite user_version",
+                        err,
+                    )
+                })?;
+        }
+
+        Ok(())
+    }
+
+    async fn migrate_legacy_mock_projects_table(&self) -> Result<(), DesktopHostError> {
+        let obj_type: Option<String> = sqlx::query_scalar(
+            "SELECT type FROM sqlite_master WHERE name = 'mock_projects'",
         )
-        .await?;
-        self.ensure_table_column(
-            "personal_sync_state",
-            "last_synced_at",
-            "ALTER TABLE personal_sync_state ADD COLUMN last_synced_at TEXT NULL",
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "检查旧 mock_projects 表状态失败",
+                "Failed to inspect legacy mock_projects table",
+                err,
+            )
+        })?;
+
+        if obj_type.as_deref() != Some("table") {
+            return Ok(());
+        }
+
+        let mp_cols = sqlx::query("PRAGMA table_info(mock_projects)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "读取旧 mock_projects 表列失败",
+                    "Failed to inspect legacy mock_projects columns",
+                    err,
+                )
+            })?;
+        let has_standalone_port = mp_cols
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("name").ok())
+            .any(|n| n == "standalone_port");
+        let has_keep_prefix = mp_cols
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("name").ok())
+            .any(|n| n == "standalone_keep_prefix");
+
+        let mut tx = self
+            .begin_write_tx(
+                "开启 mock_projects 合一迁移事务失败",
+                "Failed to begin mock_projects merge migration transaction",
+            )
+            .await?;
+
+        let raw_setting: Option<String> =
+            sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key = ?")
+                .bind(SETTING_STORAGE_ROOT)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "迁移期间读取 storage_root 失败",
+                        "Failed to read storage_root during migration",
+                        err,
+                    )
+                })?;
+        let active_root = raw_setting
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<String>(s).ok())
+            .map(|s| normalize_storage_root_str(&s))
+            .unwrap_or_default();
+
+        let select_sql = format!(
+            "SELECT id, project_code, name, relative_path, enabled, {port_expr}, {keep_expr}, \
+             remote_server_url, remote_project_id, last_sync_hashes_json, updated_at \
+             FROM mock_projects",
+            port_expr = if has_standalone_port {
+                "standalone_port"
+            } else {
+                "NULL AS standalone_port"
+            },
+            keep_expr = if has_keep_prefix {
+                "standalone_keep_prefix"
+            } else {
+                "1 AS standalone_keep_prefix"
+            }
+        );
+        let legacy_rows = sqlx::query(&select_sql)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "读取旧 mock_projects 数据失败",
+                    "Failed to read legacy mock_projects rows",
+                    err,
+                )
+            })?;
+
+        let mut used_route_slugs: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT local_route_slug FROM workspaces
+             WHERE COALESCE(storage_root, '') = ? AND local_route_slug IS NOT NULL AND local_route_slug != ''",
         )
-        .await?;
+        .bind(&active_root)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+        for row in legacy_rows {
+            let mp_id: String = row.try_get("id").map_err(column_error)?;
+            let project_code: String = row.try_get("project_code").map_err(column_error)?;
+            let name: String = row.try_get("name").map_err(column_error)?;
+            let relative_path: String = row.try_get("relative_path").map_err(column_error)?;
+            let enabled: i64 = row.try_get("enabled").map_err(column_error)?;
+            let standalone_port: Option<i64> =
+                row.try_get("standalone_port").map_err(column_error)?;
+            let keep_prefix: i64 = row
+                .try_get("standalone_keep_prefix")
+                .map_err(column_error)?;
+            let remote_server_url: Option<String> =
+                row.try_get("remote_server_url").map_err(column_error)?;
+            let remote_project_id: Option<String> =
+                row.try_get("remote_project_id").map_err(column_error)?;
+            let last_sync_hashes_json: String =
+                row.try_get("last_sync_hashes_json").map_err(column_error)?;
+            let updated_at: String = row.try_get("updated_at").map_err(column_error)?;
+
+            let root_path = compute_workspace_root_path(&active_root, &relative_path);
+            let matched_ws: Option<(String, Option<String>, Option<String>, String, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT id, remote_server_url, remote_project_id, last_sync_hashes_json, local_route_slug
+                     FROM workspaces
+                     WHERE root_path = ? OR id = ?
+                     LIMIT 1",
+                )
+                .bind(&root_path)
+                .bind(&mp_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "迁移匹配工作区记录失败",
+                        "Failed to match workspace during mock_projects merge",
+                        err,
+                    )
+                })?;
+
+            if let Some((ws_id, ws_url, ws_remote_id, ws_hashes, ws_slug)) = matched_ws {
+                let merged_url = ws_url.filter(|s| !s.trim().is_empty()).or(remote_server_url);
+                let merged_remote_id =
+                    ws_remote_id.filter(|s| !s.trim().is_empty()).or(remote_project_id);
+                let merged_hashes = if ws_hashes.trim().is_empty() || ws_hashes.trim() == "{}" {
+                    last_sync_hashes_json
+                } else {
+                    ws_hashes
+                };
+                let route_slug = ws_slug
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        pick_unique_route_slug(&project_code, &ws_id, &mut used_route_slugs)
+                    });
+                sqlx::query(
+                    "UPDATE workspaces
+                     SET relative_path = ?,
+                         storage_root = ?,
+                         local_route_slug = ?,
+                         standalone_port = COALESCE(standalone_port, ?),
+                         standalone_keep_prefix = ?,
+                         enabled = ?,
+                         remote_server_url = ?,
+                         remote_project_id = ?,
+                         last_sync_hashes_json = ?,
+                         updated_at = ?
+                     WHERE id = ?",
+                )
+                .bind(&relative_path)
+                .bind(&active_root)
+                .bind(&route_slug)
+                .bind(standalone_port)
+                .bind(keep_prefix)
+                .bind(enabled)
+                .bind(&merged_url)
+                .bind(&merged_remote_id)
+                .bind(&merged_hashes)
+                .bind(&updated_at)
+                .bind(&ws_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "合并 mock_projects 至 workspaces 失败",
+                        "Failed to merge mock_projects row into workspaces",
+                        err,
+                    )
+                })?;
+            } else {
+                let route_slug =
+                    pick_unique_route_slug(&project_code, &mp_id, &mut used_route_slugs);
+                sqlx::query(
+                    "INSERT INTO workspaces (
+                         id, root_path, project_code, name,
+                         relative_path, storage_root, local_route_slug,
+                         standalone_port, standalone_keep_prefix, enabled, sort_order,
+                         remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                )
+                .bind(&mp_id)
+                .bind(&root_path)
+                .bind(&project_code)
+                .bind(&name)
+                .bind(&relative_path)
+                .bind(&active_root)
+                .bind(&route_slug)
+                .bind(standalone_port)
+                .bind(keep_prefix)
+                .bind(enabled)
+                .bind(&remote_server_url)
+                .bind(&remote_project_id)
+                .bind(&last_sync_hashes_json)
+                .bind(&updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "迁移插入 mock_projects 至 workspaces 失败",
+                        "Failed to insert legacy mock_projects row into workspaces",
+                        err,
+                    )
+                })?;
+            }
+        }
+
+        sqlx::query("DROP TABLE mock_projects")
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "删除旧 mock_projects 物理表失败",
+                    "Failed to drop legacy mock_projects table",
+                    err,
+                )
+            })?;
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交 mock_projects 合一迁移事务失败",
+                "Failed to commit mock_projects merge migration",
+                err,
+            )
+        })?;
+
+        Ok(())
+    }
+
+    async fn migrate_legacy_personal_sync_state_table(&self) -> Result<(), DesktopHostError> {
+        let cols = sqlx::query("PRAGMA table_info(personal_sync_state)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "检查 personal_sync_state 表列失败",
+                    "Failed to inspect personal_sync_state columns",
+                    err,
+                )
+            })?;
+        let has_storage_root = cols
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("name").ok())
+            .any(|n| n == "storage_root");
+        let has_last_revision = cols
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("name").ok())
+            .any(|n| n == "last_revision");
+        let has_last_synced_at = cols
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("name").ok())
+            .any(|n| n == "last_synced_at");
+
+        if has_storage_root {
+            if !has_last_revision {
+                self.ensure_table_column(
+                    "personal_sync_state",
+                    "last_revision",
+                    "ALTER TABLE personal_sync_state ADD COLUMN last_revision INTEGER NULL",
+                )
+                .await?;
+            }
+            if !has_last_synced_at {
+                self.ensure_table_column(
+                    "personal_sync_state",
+                    "last_synced_at",
+                    "ALTER TABLE personal_sync_state ADD COLUMN last_synced_at TEXT NULL",
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        let mut tx = self
+            .begin_write_tx(
+                "开启 personal_sync_state 迁移事务失败",
+                "Failed to begin personal_sync_state migration transaction",
+            )
+            .await?;
+
+        let raw_setting: Option<String> =
+            sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key = ?")
+                .bind(SETTING_STORAGE_ROOT)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error(
+                        "迁移期间读取 storage_root 失败",
+                        "Failed to read storage_root during personal_sync_state migration",
+                        err,
+                    )
+                })?;
+        let active_root = raw_setting
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<String>(s).ok())
+            .map(|s| normalize_storage_root_str(&s))
+            .unwrap_or_default();
+
+        sqlx::query("ALTER TABLE personal_sync_state RENAME TO personal_sync_state_legacy")
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "重命名旧 personal_sync_state 表失败",
+                    "Failed to rename legacy personal_sync_state table",
+                    err,
+                )
+            })?;
+
+        sqlx::query(
+            "CREATE TABLE personal_sync_state (
+                storage_root TEXT NOT NULL DEFAULT '',
+                profile_id TEXT NOT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                last_revision INTEGER NULL,
+                last_synced_at TEXT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (storage_root, profile_id),
+                FOREIGN KEY (profile_id) REFERENCES server_profiles(id) ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            db_error(
+                "重建 personal_sync_state 表失败",
+                "Failed to recreate personal_sync_state table",
+                err,
+            )
+        })?;
+
+        let rev_expr = if has_last_revision {
+            "last_revision"
+        } else {
+            "NULL"
+        };
+        let synced_expr = if has_last_synced_at {
+            "last_synced_at"
+        } else {
+            "NULL"
+        };
+        sqlx::query(&format!(
+            "INSERT INTO personal_sync_state (
+                 storage_root, profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
+             )
+             SELECT ?, profile_id, last_sync_hashes_json, {rev_expr}, {synced_expr}, updated_at
+             FROM personal_sync_state_legacy"
+        ))
+        .bind(&active_root)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            db_error(
+                "迁移 personal_sync_state 历史行失败",
+                "Failed to migrate legacy personal_sync_state rows",
+                err,
+            )
+        })?;
+
+        sqlx::query("DROP TABLE personal_sync_state_legacy")
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "删除旧 personal_sync_state_legacy 表失败",
+                    "Failed to drop personal_sync_state_legacy",
+                    err,
+                )
+            })?;
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交 personal_sync_state 迁移事务失败",
+                "Failed to commit personal_sync_state migration",
+                err,
+            )
+        })?;
 
         Ok(())
     }
@@ -3456,11 +3926,19 @@ impl RuntimeDb {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Inserts or updates personal-space sync state for a profile.
+    /// Inserts or updates personal-space sync state scoped to `(storage_root, profile_id)`.
     pub async fn upsert_personal_sync_state(
         &self,
         state: &PersonalSyncStateRecord,
     ) -> Result<PersonalSyncStateRecord, DesktopHostError> {
+        let storage_root = if state.storage_root.trim().is_empty() {
+            self.get_storage_root()
+                .await?
+                .map(|s| normalize_storage_root_str(&s))
+                .unwrap_or_default()
+        } else {
+            normalize_storage_root_str(&state.storage_root)
+        };
         let profile_id = require_non_empty(&state.profile_id, "配置 ID", "profile_id")?;
         let last_sync_hashes_json = normalize_sync_hashes_json(&state.last_sync_hashes_json)?;
         reject_token_leak(&profile_id, "personal_sync_state.profile_id")?;
@@ -3477,14 +3955,15 @@ impl RuntimeDb {
 
         sqlx::query(
             "INSERT INTO personal_sync_state (
-                 profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(profile_id) DO UPDATE SET
+                 storage_root, profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(storage_root, profile_id) DO UPDATE SET
                  last_sync_hashes_json = excluded.last_sync_hashes_json,
                  last_revision = excluded.last_revision,
                  last_synced_at = excluded.last_synced_at,
                  updated_at = excluded.updated_at",
         )
+        .bind(&storage_root)
         .bind(&profile_id)
         .bind(&last_sync_hashes_json)
         .bind(state.last_revision)
@@ -3501,6 +3980,7 @@ impl RuntimeDb {
         })?;
 
         Ok(PersonalSyncStateRecord {
+            storage_root,
             profile_id,
             last_sync_hashes_json,
             last_revision: state.last_revision,
@@ -3509,15 +3989,32 @@ impl RuntimeDb {
         })
     }
 
-    /// Reads personal-space sync state for a profile.
+    /// Reads personal-space sync state for `(active_storage_root, profile_id)`.
     pub async fn get_personal_sync_state(
         &self,
         profile_id: &str,
     ) -> Result<Option<PersonalSyncStateRecord>, DesktopHostError> {
+        let storage_root = self
+            .get_storage_root()
+            .await?
+            .map(|s| normalize_storage_root_str(&s))
+            .unwrap_or_default();
+        self.get_personal_sync_state_for_root(&storage_root, profile_id)
+            .await
+    }
+
+    /// Reads personal-space sync state for an explicit `(storage_root, profile_id)`.
+    pub async fn get_personal_sync_state_for_root(
+        &self,
+        storage_root: &str,
+        profile_id: &str,
+    ) -> Result<Option<PersonalSyncStateRecord>, DesktopHostError> {
+        let norm_root = normalize_storage_root_str(storage_root);
         let row = sqlx::query(
-            "SELECT profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
-             FROM personal_sync_state WHERE profile_id = ?",
+            "SELECT storage_root, profile_id, last_sync_hashes_json, last_revision, last_synced_at, updated_at
+             FROM personal_sync_state WHERE storage_root = ? AND profile_id = ?",
         )
+        .bind(&norm_root)
         .bind(profile_id.trim())
         .fetch_optional(&self.pool)
         .await
@@ -3530,6 +4027,7 @@ impl RuntimeDb {
         })?;
         row.map(|r| {
             Ok(PersonalSyncStateRecord {
+                storage_root: r.try_get("storage_root").map_err(column_error)?,
                 profile_id: r.try_get("profile_id").map_err(column_error)?,
                 last_sync_hashes_json: r
                     .try_get("last_sync_hashes_json")
@@ -3542,26 +4040,37 @@ impl RuntimeDb {
         .transpose()
     }
 
-    /// Deletes personal-space sync state for a profile.
+    /// Deletes personal-space sync state for a profile under the active storage root.
     pub async fn delete_personal_sync_state(
         &self,
         profile_id: &str,
     ) -> Result<bool, DesktopHostError> {
-        let res = sqlx::query("DELETE FROM personal_sync_state WHERE profile_id = ?")
-            .bind(profile_id.trim())
-            .execute(&self.pool)
-            .await
-            .map_err(|err| {
-                db_error(
-                    "删除个人空间同步状态失败",
-                    "Failed to delete personal sync state",
-                    err,
-                )
-            })?;
+        let storage_root = self
+            .get_storage_root()
+            .await?
+            .map(|s| normalize_storage_root_str(&s))
+            .unwrap_or_default();
+        let res = sqlx::query(
+            "DELETE FROM personal_sync_state WHERE storage_root = ? AND profile_id = ?",
+        )
+        .bind(&storage_root)
+        .bind(profile_id.trim())
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "删除个人空间同步状态失败",
+                "Failed to delete personal sync state",
+                err,
+            )
+        })?;
         Ok(res.rows_affected() > 0)
     }
 
-    /// Inserts or updates a Mock project index row in `mock_projects`.
+    /// Inserts or updates a Mock project index row directly in the unified `workspaces` table.
+    ///
+    /// Preserves any existing `workspaces.id` matched by `root_path` so foreign keys
+    /// (`request_logs`, `search_index`, `example_versions`, `load_reports`) are never lost.
     pub async fn upsert_mock_project(
         &self,
         project: &MockProjectRecord,
@@ -3575,57 +4084,176 @@ impl RuntimeDb {
         let remote_server_url = validate_remote_server_url(project.remote_server_url.as_deref())?;
         let remote_project_id = normalize_optional_str(project.remote_project_id.as_deref());
         let last_sync_hashes_json = normalize_sync_hashes_json(&project.last_sync_hashes_json)?;
-        reject_token_leak(&project_code, "mock_projects.project_code")?;
-        reject_token_leak(&name, "mock_projects.name")?;
-        reject_token_leak(&relative_path, "mock_projects.relative_path")?;
-        reject_opt_token_leak(remote_project_id.as_deref(), "mock_projects.remote_project_id")?;
-        reject_token_leak(&last_sync_hashes_json, "mock_projects.last_sync_hashes_json")?;
+        reject_token_leak(&project_code, "workspaces.project_code")?;
+        reject_token_leak(&name, "workspaces.name")?;
+        reject_token_leak(&relative_path, "workspaces.relative_path")?;
+        reject_opt_token_leak(remote_project_id.as_deref(), "workspaces.remote_project_id")?;
+        reject_token_leak(&last_sync_hashes_json, "workspaces.last_sync_hashes_json")?;
         let updated_at = normalize_timestamp_or_now(&project.updated_at);
         let enabled_i64 = i64::from(project.enabled);
         let standalone_port_i64 = project.standalone_port.map(i64::from);
         let keep_prefix_i64 = i64::from(project.standalone_keep_prefix);
 
-        sqlx::query(
-            "INSERT INTO mock_projects (
-                 id, project_code, name, relative_path, enabled,
-                 standalone_port, standalone_keep_prefix,
-                 remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                 project_code = excluded.project_code,
-                 name = excluded.name,
-                 relative_path = excluded.relative_path,
-                 enabled = excluded.enabled,
-                 standalone_port = excluded.standalone_port,
-                 standalone_keep_prefix = excluded.standalone_keep_prefix,
-                 remote_server_url = excluded.remote_server_url,
-                 remote_project_id = excluded.remote_project_id,
-                 last_sync_hashes_json = excluded.last_sync_hashes_json,
-                 updated_at = excluded.updated_at",
+        let storage_root = if project.storage_root.trim().is_empty() {
+            self.get_storage_root()
+                .await?
+                .map(|s| normalize_storage_root_str(&s))
+                .unwrap_or_default()
+        } else {
+            normalize_storage_root_str(&project.storage_root)
+        };
+        let root_path = compute_workspace_root_path(&storage_root, &relative_path);
+
+        let mut tx = self
+            .begin_write_tx(
+                "开启 Mock 项目写入事务失败",
+                "Failed to begin mock project upsert transaction",
+            )
+            .await?;
+
+        let existing_by_id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM workspaces WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error("按 ID 查询项目失败", "Failed to query workspace by id", err)
+                })?;
+        let existing_by_path: Option<String> =
+            sqlx::query_scalar("SELECT id FROM workspaces WHERE root_path = ?")
+                .bind(&root_path)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| {
+                    db_error("按路径查询项目失败", "Failed to query workspace by root_path", err)
+                })?;
+
+        let target_id = match (existing_by_id, existing_by_path) {
+            (Some(_), Some(path_id)) => path_id,
+            (Some(id_match), None) => id_match,
+            (None, Some(path_id)) => path_id,
+            (None, None) => id.clone(),
+        };
+
+        let mut taken_slugs: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT local_route_slug FROM workspaces
+             WHERE COALESCE(storage_root, '') = ? AND id != ?
+               AND local_route_slug IS NOT NULL AND local_route_slug != ''",
         )
-        .bind(&id)
-        .bind(&project_code)
-        .bind(&name)
-        .bind(&relative_path)
-        .bind(enabled_i64)
-        .bind(standalone_port_i64)
-        .bind(keep_prefix_i64)
-        .bind(&remote_server_url)
-        .bind(&remote_project_id)
-        .bind(&last_sync_hashes_json)
-        .bind(&updated_at)
-        .execute(&self.pool)
+        .bind(&storage_root)
+        .bind(&target_id)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|err| db_error("写入 Mock 项目索引失败", "Failed to save mock project", err))?;
+        .map_err(|err| {
+            db_error(
+                "检查本地路由别名失败",
+                "Failed to query existing local_route_slug values",
+                err,
+            )
+        })?
+        .into_iter()
+        .collect();
+
+        let requested_slug = if project.local_route_slug.trim().is_empty() {
+            project_code.as_str()
+        } else {
+            project.local_route_slug.trim()
+        };
+        let local_route_slug =
+            pick_unique_route_slug(requested_slug, &target_id, &mut taken_slugs);
+
+        let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM workspaces WHERE id = ?")
+            .bind(&target_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0)
+            > 0;
+
+        if exists {
+            sqlx::query(
+                "UPDATE workspaces
+                 SET root_path = ?,
+                     project_code = ?,
+                     name = ?,
+                     relative_path = ?,
+                     storage_root = ?,
+                     local_route_slug = ?,
+                     enabled = ?,
+                     standalone_port = ?,
+                     standalone_keep_prefix = ?,
+                     sort_order = ?,
+                     remote_server_url = ?,
+                     remote_project_id = ?,
+                     last_sync_hashes_json = ?,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&root_path)
+            .bind(&project_code)
+            .bind(&name)
+            .bind(&relative_path)
+            .bind(&storage_root)
+            .bind(&local_route_slug)
+            .bind(enabled_i64)
+            .bind(standalone_port_i64)
+            .bind(keep_prefix_i64)
+            .bind(i64::from(project.sort_order))
+            .bind(&remote_server_url)
+            .bind(&remote_project_id)
+            .bind(&last_sync_hashes_json)
+            .bind(&updated_at)
+            .bind(&target_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error("更新 Mock 项目失败", "Failed to update mock project", err))?;
+        } else {
+            sqlx::query(
+                "INSERT INTO workspaces (
+                     id, root_path, project_code, name,
+                     relative_path, storage_root, local_route_slug,
+                     enabled, standalone_port, standalone_keep_prefix, sort_order,
+                     remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&target_id)
+            .bind(&root_path)
+            .bind(&project_code)
+            .bind(&name)
+            .bind(&relative_path)
+            .bind(&storage_root)
+            .bind(&local_route_slug)
+            .bind(enabled_i64)
+            .bind(standalone_port_i64)
+            .bind(keep_prefix_i64)
+            .bind(i64::from(project.sort_order))
+            .bind(&remote_server_url)
+            .bind(&remote_project_id)
+            .bind(&last_sync_hashes_json)
+            .bind(&updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error("写入 Mock 项目索引失败", "Failed to save mock project", err))?;
+        }
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交 Mock 项目事务失败",
+                "Failed to commit mock project transaction",
+                err,
+            )
+        })?;
 
         Ok(MockProjectRecord {
-            id,
+            id: target_id,
             project_code,
             name,
             relative_path,
+            storage_root,
+            local_route_slug,
             enabled: project.enabled,
             standalone_port: project.standalone_port,
             standalone_keep_prefix: project.standalone_keep_prefix,
+            sort_order: project.sort_order,
             remote_server_url,
             remote_project_id,
             last_sync_hashes_json,
@@ -3633,16 +4261,19 @@ impl RuntimeDb {
         })
     }
 
-    /// Reads a Mock project index row by ID.
+    /// Reads a Mock project index row by ID from the unified `workspaces` table.
     pub async fn get_mock_project(
         &self,
         id: &str,
     ) -> Result<Option<MockProjectRecord>, DesktopHostError> {
         let row = sqlx::query(
-            "SELECT id, project_code, name, relative_path, enabled,
-                    standalone_port, standalone_keep_prefix,
+            "SELECT id, project_code, name, relative_path,
+                    COALESCE(storage_root, '') AS storage_root,
+                    COALESCE(NULLIF(local_route_slug, ''), project_code) AS local_route_slug,
+                    enabled, standalone_port, standalone_keep_prefix, sort_order,
                     remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
-             FROM mock_projects WHERE id = ?",
+             FROM workspaces
+             WHERE id = ? AND relative_path IS NOT NULL AND relative_path != ''",
         )
         .bind(id.trim())
         .fetch_optional(&self.pool)
@@ -3651,17 +4282,37 @@ impl RuntimeDb {
         row.map(parse_mock_project_row).transpose()
     }
 
-    /// Reads a Mock project index row by storage-root-relative path.
+    /// Reads a Mock project index row by storage-root-relative path (preferring active root).
     pub async fn get_mock_project_by_relative_path(
         &self,
         relative_path: &str,
     ) -> Result<Option<MockProjectRecord>, DesktopHostError> {
+        let storage_root = self
+            .get_storage_root()
+            .await?
+            .map(|s| normalize_storage_root_str(&s))
+            .unwrap_or_default();
+        self.get_mock_project_by_root_and_relative_path(&storage_root, relative_path)
+            .await
+    }
+
+    /// Reads a Mock project index row scoped to an explicit `(storage_root, relative_path)`.
+    pub async fn get_mock_project_by_root_and_relative_path(
+        &self,
+        storage_root: &str,
+        relative_path: &str,
+    ) -> Result<Option<MockProjectRecord>, DesktopHostError> {
+        let norm_root = normalize_storage_root_str(storage_root);
         let row = sqlx::query(
-            "SELECT id, project_code, name, relative_path, enabled,
-                    standalone_port, standalone_keep_prefix,
+            "SELECT id, project_code, name, relative_path,
+                    COALESCE(storage_root, '') AS storage_root,
+                    COALESCE(NULLIF(local_route_slug, ''), project_code) AS local_route_slug,
+                    enabled, standalone_port, standalone_keep_prefix, sort_order,
                     remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
-             FROM mock_projects WHERE relative_path = ?",
+             FROM workspaces
+             WHERE COALESCE(storage_root, '') = ? AND relative_path = ?",
         )
+        .bind(&norm_root)
         .bind(relative_path.trim())
         .fetch_optional(&self.pool)
         .await
@@ -3675,13 +4326,17 @@ impl RuntimeDb {
         row.map(parse_mock_project_row).transpose()
     }
 
-    /// Lists all registered Mock projects ordered by most recently updated first.
+    /// Lists all registered Mock projects across all roots ordered by sort_order / updated_at.
     pub async fn list_mock_projects(&self) -> Result<Vec<MockProjectRecord>, DesktopHostError> {
         let rows = sqlx::query(
-            "SELECT id, project_code, name, relative_path, enabled,
-                    standalone_port, standalone_keep_prefix,
+            "SELECT id, project_code, name, relative_path,
+                    COALESCE(storage_root, '') AS storage_root,
+                    COALESCE(NULLIF(local_route_slug, ''), project_code) AS local_route_slug,
+                    enabled, standalone_port, standalone_keep_prefix, sort_order,
                     remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
-             FROM mock_projects ORDER BY updated_at DESC, id ASC",
+             FROM workspaces
+             WHERE relative_path IS NOT NULL AND relative_path != ''
+             ORDER BY sort_order ASC, updated_at DESC, id ASC",
         )
         .fetch_all(&self.pool)
         .await
@@ -3689,14 +4344,39 @@ impl RuntimeDb {
         rows.into_iter().map(parse_mock_project_row).collect()
     }
 
-    /// Deletes a Mock project index row by ID.
+    /// Lists registered Mock projects strictly belonging to `storage_root`.
+    pub async fn list_mock_projects_for_root(
+        &self,
+        storage_root: &str,
+    ) -> Result<Vec<MockProjectRecord>, DesktopHostError> {
+        let norm_root = normalize_storage_root_str(storage_root);
+        let rows = sqlx::query(
+            "SELECT id, project_code, name, relative_path,
+                    COALESCE(storage_root, '') AS storage_root,
+                    COALESCE(NULLIF(local_route_slug, ''), project_code) AS local_route_slug,
+                    enabled, standalone_port, standalone_keep_prefix, sort_order,
+                    remote_server_url, remote_project_id, last_sync_hashes_json, updated_at
+             FROM workspaces
+             WHERE relative_path IS NOT NULL AND relative_path != ''
+               AND COALESCE(storage_root, '') = ?
+             ORDER BY sort_order ASC, updated_at DESC, id ASC",
+        )
+        .bind(&norm_root)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "按存储根查询 Mock 项目列表失败",
+                "Failed to list mock projects for storage root",
+                err,
+            )
+        })?;
+        rows.into_iter().map(parse_mock_project_row).collect()
+    }
+
+    /// Deletes a Mock project index row from the unified `workspaces` table (cascading logs/index).
     pub async fn delete_mock_project(&self, id: &str) -> Result<bool, DesktopHostError> {
-        let res = sqlx::query("DELETE FROM mock_projects WHERE id = ?")
-            .bind(id.trim())
-            .execute(&self.pool)
-            .await
-            .map_err(|err| db_error("删除 Mock 项目索引失败", "Failed to delete mock project", err))?;
-        Ok(res.rows_affected() > 0)
+        self.delete_workspace(id).await
     }
 }
 
@@ -3771,6 +4451,55 @@ fn parse_server_profile_row(
     })
 }
 
+pub(crate) fn normalize_storage_root_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    fs::canonicalize(trimmed)
+        .unwrap_or_else(|_| Path::new(trimmed).to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn compute_workspace_root_path(storage_root: &str, relative_path: &str) -> String {
+    if storage_root.trim().is_empty() {
+        return relative_path.trim().to_string();
+    }
+    let joined = Path::new(storage_root.trim()).join(relative_path.trim());
+    fs::canonicalize(&joined)
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn pick_unique_route_slug(
+    preferred: &str,
+    seed: &str,
+    taken: &mut std::collections::BTreeSet<String>,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let clean = preferred.trim();
+    let base = if clean.is_empty() { "project" } else { clean };
+    if taken.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let hash = Sha256::digest(seed.as_bytes());
+    let short_hex = format!("{:02x}{:02x}", hash[0], hash[1]);
+    let candidate = format!("{base}-{short_hex}");
+    if taken.insert(candidate.clone()) {
+        return candidate;
+    }
+    let mut n = 2usize;
+    loop {
+        let next = format!("{base}-{short_hex}-{n}");
+        if taken.insert(next.clone()) {
+            return next;
+        }
+        n += 1;
+    }
+}
+
 fn parse_mock_project_row(
     row: sqlx::sqlite::SqliteRow,
 ) -> Result<MockProjectRecord, DesktopHostError> {
@@ -3789,15 +4518,19 @@ fn parse_mock_project_row(
     let keep_prefix_raw: i64 = row
         .try_get("standalone_keep_prefix")
         .map_err(column_error)?;
+    let sort_order_raw: i64 = row.try_get("sort_order").unwrap_or(0);
 
     Ok(MockProjectRecord {
         id: row.try_get("id").map_err(column_error)?,
         project_code: row.try_get("project_code").map_err(column_error)?,
         name: row.try_get("name").map_err(column_error)?,
         relative_path: row.try_get("relative_path").map_err(column_error)?,
+        storage_root: row.try_get("storage_root").unwrap_or_default(),
+        local_route_slug: row.try_get("local_route_slug").unwrap_or_default(),
         enabled: enabled_raw != 0,
         standalone_port,
         standalone_keep_prefix: keep_prefix_raw != 0,
+        sort_order: i32::try_from(sort_order_raw).unwrap_or(0),
         remote_server_url: row.try_get("remote_server_url").map_err(column_error)?,
         remote_project_id: row.try_get("remote_project_id").map_err(column_error)?,
         last_sync_hashes_json: row
@@ -5627,6 +6360,7 @@ mod tests {
 
         // 3. personal_sync_state CRUD + FK ON DELETE CASCADE.
         let orphan_sync = PersonalSyncStateRecord {
+            storage_root: String::new(),
             profile_id: "missing-prof".to_string(),
             last_sync_hashes_json: "{}".to_string(),
             last_revision: Some(1),
@@ -5636,6 +6370,7 @@ mod tests {
         assert!(db.upsert_personal_sync_state(&orphan_sync).await.is_err());
 
         let sync_state = PersonalSyncStateRecord {
+            storage_root: String::new(),
             profile_id: "prof-1".to_string(),
             last_sync_hashes_json: r#"{"request:r1":"abc123"}"#.to_string(),
             last_revision: Some(7),
@@ -5686,9 +6421,12 @@ mod tests {
             project_code: "orders".to_string(),
             name: "Orders Mock".to_string(),
             relative_path: "projects/orders".to_string(),
+            storage_root: String::new(),
+            local_route_slug: "orders".to_string(),
             enabled: true,
             standalone_port: Some(9011),
             standalone_keep_prefix: false,
+            sort_order: 0,
             remote_server_url: Some("https://mengdeck.internal.example".to_string()),
             remote_project_id: Some("remote-1".to_string()),
             last_sync_hashes_json: "{}".to_string(),
@@ -5814,5 +6552,175 @@ mod tests {
             .expect("search http_call");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entity_key, "fetch_token");
+    }
+
+    #[tokio::test]
+    async fn legacy_workspaces_and_mock_projects_merge_preserves_request_logs_and_scopes_sync_state() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("merge.db");
+        let root_a = tmp.path().join("root-a");
+        let root_b = tmp.path().join("root-b");
+        fs::create_dir_all(root_a.join("projects/orders")).expect("mkdir orders");
+        fs::create_dir_all(&root_b).expect("mkdir root-b");
+        let root_a_str = fs::canonicalize(&root_a).unwrap().to_string_lossy().into_owned();
+        let proj_abs = fs::canonicalize(root_a.join("projects/orders"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("open raw sqlite");
+        for ddl in [
+            "CREATE TABLE app_settings (key TEXT PRIMARY KEY NOT NULL, value_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "CREATE TABLE workspaces (
+                id TEXT PRIMARY KEY NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                project_code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                local_port_override INTEGER NULL,
+                active_env_slug TEXT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                remote_server_url TEXT NULL,
+                remote_project_id TEXT NULL,
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE request_logs (
+                id TEXT PRIMARY KEY NOT NULL,
+                workspace_id TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                protocol TEXT NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                latency_ms REAL NOT NULL,
+                match_source TEXT NOT NULL,
+                matched_api_key TEXT NULL,
+                matched_example_name TEXT NULL,
+                request_headers_json TEXT NOT NULL,
+                response_headers_json TEXT NOT NULL,
+                request_preview TEXT NOT NULL,
+                response_preview TEXT NOT NULL,
+                timestamp_utc TEXT NOT NULL,
+                FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+            )",
+            "CREATE TABLE mock_projects (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                relative_path TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                standalone_port INTEGER NULL,
+                standalone_keep_prefix INTEGER NOT NULL DEFAULT 1,
+                remote_server_url TEXT NULL,
+                remote_project_id TEXT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE server_profiles (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                server_url TEXT NOT NULL,
+                user_id TEXT NULL,
+                username TEXT NULL,
+                display_name TEXT NULL,
+                avatar_url TEXT NULL,
+                auth_kind TEXT NOT NULL,
+                token_secret_ref TEXT NOT NULL,
+                last_verified_at TEXT NULL,
+                updated_at TEXT NOT NULL
+            )",
+            "CREATE TABLE personal_sync_state (
+                profile_id TEXT PRIMARY KEY NOT NULL,
+                last_sync_hashes_json TEXT NOT NULL DEFAULT '{}',
+                last_revision INTEGER NULL,
+                last_synced_at TEXT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (profile_id) REFERENCES server_profiles(id) ON DELETE CASCADE
+            )",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.expect("legacy ddl");
+        }
+        sqlx::query("INSERT INTO app_settings VALUES ('storage_root', ?, '2026-12-01T00:00:00Z')")
+            .bind(serde_json::to_string(&root_a_str).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces VALUES ('ws-legacy-id', ?, 'orders', 'Orders', NULL, 'dev', '{}', NULL, NULL, '2026-12-01T00:00:00Z')",
+        )
+        .bind(&proj_abs)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO request_logs VALUES ('log-keep-1', 'ws-legacy-id', 9000, 'http', 'GET', '/ok', 200, 1.5, 'stub', NULL, NULL, '{}', '{}', '', '', '2026-12-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mock_projects VALUES ('mp-other-id', 'orders', 'Orders MP', 'projects/orders', 1, 9123, 0, 'https://srv.example', 'rem-1', '{\"api:1\":\"h1\"}', '2026-12-02T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO server_profiles VALUES ('p1', 'Main', 'https://srv.example', 'u1', 'alice', 'Alice', NULL, 'token', 'server-profile/p1', NULL, '2026-12-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO personal_sync_state VALUES ('p1', '{\"request:r1\":\"abc\"}', 5, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = RuntimeDb::open(&db_path).await.expect("migrate db");
+        // Verify mock_projects is now a view, not a table.
+        let kind: String = sqlx::query_scalar(
+            "SELECT type FROM sqlite_master WHERE name = 'mock_projects'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(kind, "view");
+
+        // Verify workspaces preserved its original ID and request_logs survived zero-loss.
+        let merged = db.get_mock_project("ws-legacy-id").await.unwrap().expect("merged row");
+        assert_eq!(merged.standalone_port, Some(9123));
+        assert!(!merged.standalone_keep_prefix);
+        assert_eq!(merged.remote_server_url.as_deref(), Some("https://srv.example"));
+        assert_eq!(merged.last_sync_hashes_json, "{\"api:1\":\"h1\"}");
+        assert_eq!(merged.local_route_slug, "orders");
+        let log_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1) FROM request_logs WHERE id = 'log-keep-1' AND workspace_id = 'ws-legacy-id'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(log_count, 1);
+
+        // Verify personal_sync_state migrated bound to root_a, and root_b sees empty baseline.
+        let st_a = db
+            .get_personal_sync_state_for_root(&root_a_str, "p1")
+            .await
+            .unwrap()
+            .expect("root_a sync state");
+        assert_eq!(st_a.last_revision, Some(5));
+        assert!(
+            db.get_personal_sync_state_for_root(&root_b.to_string_lossy(), "p1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

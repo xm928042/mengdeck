@@ -21,36 +21,183 @@ use crate::error::DesktopHostError;
 
 pub const SERVICE_PREFIX: &str = "dev.mengdeck.desktop";
 
+/// Structured Keychain slot descriptor used by `secret_set_slot` / `secret_has_slot` /
+/// `secret_delete_slot` to avoid ad-hoc caller-constructed scope strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretSlotDescriptor {
+    Env {
+        domain: String,
+        #[serde(default)]
+        project_code: Option<String>,
+        env_slug: String,
+        var_key: String,
+    },
+    BankSet {
+        domain: String,
+        #[serde(default)]
+        project_code: Option<String>,
+        set_slug: String,
+        var_key: String,
+    },
+    Datasource {
+        domain: String,
+        #[serde(default)]
+        project_code: Option<String>,
+        datasource_key: String,
+    },
+    ServerProfile {
+        profile_id: String,
+    },
+}
+
+impl SecretSlotDescriptor {
+    /// Returns the canonical `simmock-protocol` secret reference for this slot.
+    pub fn canonical_ref(&self) -> Result<String, DesktopHostError> {
+        match self {
+            Self::Env {
+                domain,
+                project_code,
+                env_slug,
+                var_key,
+            } => {
+                let d = validate_domain_name(domain)?;
+                let code = validate_optional_project_code(&d, project_code.as_deref())?;
+                let env = validate_slot_segment("env_slug", env_slug)?;
+                let key = validate_slot_segment("var_key", var_key)?;
+                Ok(simmock_protocol::env_secret_ref(&d, code.as_deref(), &env, &key))
+            }
+            Self::BankSet {
+                domain,
+                project_code,
+                set_slug,
+                var_key,
+            } => {
+                let d = validate_domain_name(domain)?;
+                let code = validate_optional_project_code(&d, project_code.as_deref())?;
+                let set = validate_slot_segment("set_slug", set_slug)?;
+                let key = validate_slot_segment("var_key", var_key)?;
+                Ok(simmock_protocol::bank_set_secret_ref(
+                    &d,
+                    code.as_deref(),
+                    &set,
+                    &key,
+                ))
+            }
+            Self::Datasource {
+                domain,
+                project_code,
+                datasource_key,
+            } => {
+                let d = validate_domain_name(domain)?;
+                let code = validate_optional_project_code(&d, project_code.as_deref())?;
+                let ds = validate_slot_segment("datasource_key", datasource_key)?;
+                Ok(simmock_protocol::datasource_secret_ref(&d, code.as_deref(), &ds))
+            }
+            Self::ServerProfile { profile_id } => server_profile_secret_ref(profile_id),
+        }
+    }
+
+    /// Maps this descriptor to its canonical `(scope, key)` OS Keychain slot.
+    pub fn to_slot(&self) -> Result<(String, String), DesktopHostError> {
+        let canonical = self.canonical_ref()?;
+        canonical_ref_to_slot(&canonical)
+    }
+}
+
+fn validate_domain_name(raw: &str) -> Result<String, DesktopHostError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "personal" | "project") {
+        Ok(lower)
+    } else {
+        Err(DesktopHostError::invalid_input(
+            format!("非法的凭据域 `{raw}`：仅支持 `personal` 或 `project`"),
+            format!("Invalid credential domain `{raw}`: expected `personal` or `project`"),
+        ))
+    }
+}
+
+fn validate_optional_project_code(
+    domain: &str,
+    project_code: Option<&str>,
+) -> Result<Option<String>, DesktopHostError> {
+    if domain == "personal" {
+        return Ok(None);
+    }
+    let Some(raw) = project_code.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(DesktopHostError::invalid_input(
+            "项目域凭据槽位必须提供 `project_code`",
+            "Project-domain credential slot requires `project_code`",
+        ));
+    };
+    Ok(Some(validate_slot_segment("project_code", raw)?))
+}
+
+/// Returns `true` if `scope` targets the reserved `server-profile` credential namespace.
+#[must_use]
+pub fn is_reserved_server_profile_scope(scope: &str) -> bool {
+    let lower = scope.trim().to_ascii_lowercase();
+    lower == "server-profile"
+        || lower.starts_with("server-profile/")
+        || lower.starts_with("server-profile:")
+}
+
 /// Returns the canonical Keychain secret reference (`server-profile/<id>`) for a server profile.
 pub fn server_profile_secret_ref(profile_id: &str) -> Result<String, DesktopHostError> {
     let id = validate_slot_segment("profile_id", profile_id)?;
-    Ok(format!("server-profile/{id}"))
+    Ok(simmock_protocol::server_profile_secret_ref(&id))
 }
 
-/// Returns the `(scope, key)` Keychain slot for a Team Server profile token.
+/// Returns the canonical `(scope, key)` Keychain slot `("server-profile/<id>", "token")`.
 pub fn server_profile_slot(profile_id: &str) -> Result<(String, String), DesktopHostError> {
     let id = validate_slot_segment("profile_id", profile_id)?;
-    Ok(("server-profile".to_string(), id))
+    Ok((format!("server-profile/{id}"), "token".to_string()))
 }
 
-/// Returns the `(scope, key)` Keychain slot for a Data Bank variable set secret.
+/// Returns the `(scope, key)` Keychain slot for a Data Bank variable set secret in personal domain.
 pub fn bank_set_slot(slug: &str, var_name: &str) -> Result<(String, String), DesktopHostError> {
     let clean_slug = validate_slot_segment("slug", slug)?;
     let clean_var = validate_slot_segment("var_name", var_name)?;
-    Ok((format!("bank-set/{clean_slug}"), clean_var))
+    let canonical = simmock_protocol::bank_set_secret_ref("personal", None, &clean_slug, &clean_var);
+    canonical_ref_to_slot(&canonical)
 }
 
-/// Returns the `(scope, key)` Keychain slot for a Data Bank datasource password.
+/// Returns the `(scope, key)` Keychain slot for a Data Bank datasource password in personal domain.
 pub fn bank_ds_slot(key: &str) -> Result<(String, String), DesktopHostError> {
     let clean_key = validate_slot_segment("key", key)?;
-    Ok((format!("bank-ds/{clean_key}"), "password".to_string()))
+    let canonical = simmock_protocol::datasource_secret_ref("personal", None, &clean_key);
+    canonical_ref_to_slot(&canonical)
 }
 
-/// Returns the `(scope, key)` Keychain slot for an environment secret variable.
+/// Returns the `(scope, key)` Keychain slot for an environment secret variable in personal domain.
 pub fn env_slot(slug: &str, var_name: &str) -> Result<(String, String), DesktopHostError> {
     let clean_slug = validate_slot_segment("slug", slug)?;
     let clean_var = validate_slot_segment("var_name", var_name)?;
-    Ok((format!("env/{clean_slug}"), clean_var))
+    let canonical = simmock_protocol::env_secret_ref("personal", None, &clean_slug, &clean_var);
+    canonical_ref_to_slot(&canonical)
+}
+
+/// Maps a canonical `simmock-protocol` secret ref to its `(scope, key)` Keychain slot.
+pub fn canonical_ref_to_slot(canonical_ref: &str) -> Result<(String, String), DesktopHostError> {
+    let parts = validate_slash_segments(canonical_ref.trim(), canonical_ref)?;
+    if parts.len() == 2 && parts[0] == "server-profile" {
+        return Ok((format!("server-profile/{}", parts[1]), "token".to_string()));
+    }
+    if parts.len() == 3 && parts[0] == "personal" && parts[1] == "ds" {
+        return Ok((format!("personal/ds/{}", parts[2]), "password".to_string()));
+    }
+    if parts.len() == 4 && parts[0] == "project" && parts[2] == "ds" {
+        return Ok((
+            format!("project/{}/ds/{}", parts[1], parts[3]),
+            "password".to_string(),
+        ));
+    }
+    if parts.len() < 2 {
+        return Err(invalid_secret_ref(canonical_ref));
+    }
+    let key = parts[parts.len() - 1];
+    let scope = parts[..parts.len() - 1].join("/");
+    Ok((scope, key.to_string()))
 }
 
 fn validate_slot_segment(label: &str, raw: &str) -> Result<String, DesktopHostError> {
@@ -319,8 +466,41 @@ impl KeyringVault {
     #[must_use]
     pub fn has_server_profile_token(&self, profile_id: &str) -> bool {
         server_profile_slot(profile_id)
-            .map(|(scope, key)| self.has_secret(&scope, &key))
+            .map(|(scope, key)| {
+                self.has_secret(&scope, &key)
+                    || validate_slot_segment("profile_id", profile_id)
+                        .map(|id| self.has_secret("server-profile", &id))
+                        .unwrap_or(false)
+            })
             .unwrap_or(false)
+    }
+
+    /// One-shot startup migration moving legacy `("server-profile", id)` tokens to the canonical
+    /// `("server-profile/<id>", "token")` slot and deleting the legacy entry once persisted.
+    pub fn migrate_legacy_server_profiles(
+        &self,
+        profile_ids: &[String],
+    ) -> Result<usize, DesktopHostError> {
+        let mut migrated = 0usize;
+        for raw_id in profile_ids {
+            let Ok(id) = validate_slot_segment("profile_id", raw_id) else {
+                continue;
+            };
+            let (new_scope, new_key) = server_profile_slot(&id)?;
+            if self.get_secret_raw(&new_scope, &new_key)?.is_some() {
+                // Canonical slot already populated; remove stale legacy entry if present.
+                if self.has_secret("server-profile", &id) {
+                    let _ = self.delete_secret("server-profile", &id);
+                }
+                continue;
+            }
+            if let Some(legacy_val) = self.get_secret_raw("server-profile", &id)? {
+                self.set_secret(&new_scope, &new_key, &legacy_val)?;
+                let _ = self.delete_secret("server-profile", &id);
+                migrated += 1;
+            }
+        }
+        Ok(migrated)
     }
 
     /// Retrieves a raw secret value for internal runtime use only (never exposed via IPC).
@@ -354,10 +534,12 @@ impl KeyringVault {
         Ok(store.get(scope).and_then(|bucket| bucket.get(key)).cloned())
     }
 
-    /// Resolves a structured `secret_ref` across supported reference schemes:
-    /// - `keychain://simmock/<scope>/<key>` (with exact `"refs"` fallback)
-    /// - `env://<project>/<env>/<key>` (mapping to `env:<project>:<env>`, fallback `simmock:<project>:<env>`)
-    /// - `<scope>/<key>` or `<scope>:<key>` (splitting on the last `/` or `:`)
+    /// Resolves a structured `secret_ref` across canonical and legacy compatible schemes.
+    ///
+    /// Personal-domain canonical refs (`personal/env/...`, `personal/bank-set/...`, `personal/ds/...`)
+    /// and `server-profile/<id>` perform read-only fallback onto their legacy slot with write-through
+    /// migration (and delete of the old slot once persisted). Project-domain `bank-set` refs strictly
+    /// NEVER fall back to bare `bank/<key>` to prevent cross-project secret bleed.
     pub fn resolve_secret_ref(&self, secret_ref: &str) -> Result<Option<String>, DesktopHostError> {
         let trimmed = secret_ref.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -365,6 +547,24 @@ impl KeyringVault {
                 "凭据引用不能为空且不能包含控制字符",
                 "Secret reference must be non-empty and contain no control characters",
             ));
+        }
+
+        if let Some((primary, legacy_list, write_through)) =
+            parse_canonical_ref_plan(trimmed)?
+        {
+            if let Some(val) = self.get_secret_raw(&primary.0, &primary.1)? {
+                return Ok(Some(val));
+            }
+            for (old_scope, old_key) in legacy_list {
+                if let Some(val) = self.get_secret_raw(&old_scope, &old_key)? {
+                    if write_through {
+                        self.set_secret(&primary.0, &primary.1, &val)?;
+                        let _ = self.delete_secret(&old_scope, &old_key);
+                    }
+                    return Ok(Some(val));
+                }
+            }
+            return Ok(None);
         }
 
         let candidates = parse_secret_ref_candidates(trimmed)?;
@@ -689,6 +889,87 @@ fn validate_slash_segments<'a>(
     Ok(segments)
 }
 
+type SlotPair = (String, String);
+
+/// Returns `(primary_slot, legacy_fallbacks, write_through_migrate)` for canonical W07 refs.
+fn parse_canonical_ref_plan(
+    secret_ref: &str,
+) -> Result<Option<(SlotPair, Vec<SlotPair>, bool)>, DesktopHostError> {
+    if secret_ref.contains("://") || secret_ref.contains(':') || !secret_ref.contains('/') {
+        return Ok(None);
+    }
+    let parts = validate_slash_segments(secret_ref, secret_ref)?;
+    if parts.len() == 2 && parts[0] == "server-profile" {
+        let id = parts[1];
+        return Ok(Some((
+            (format!("server-profile/{id}"), "token".to_string()),
+            vec![("server-profile".to_string(), id.to_string())],
+            true,
+        )));
+    }
+    if parts.len() == 4 && parts[0] == "personal" && parts[1] == "env" {
+        let (slug, key) = (parts[2], parts[3]);
+        return Ok(Some((
+            (format!("personal/env/{slug}"), key.to_string()),
+            vec![(format!("env/{slug}"), key.to_string())],
+            true,
+        )));
+    }
+    if parts.len() == 4 && parts[0] == "personal" && parts[1] == "bank-set" {
+        let (slug, key) = (parts[2], parts[3]);
+        return Ok(Some((
+            (format!("personal/bank-set/{slug}"), key.to_string()),
+            vec![(format!("bank-set/{slug}"), key.to_string())],
+            true,
+        )));
+    }
+    if parts.len() == 3 && parts[0] == "personal" && parts[1] == "ds" {
+        let ds_key = parts[2];
+        return Ok(Some((
+            (format!("personal/ds/{ds_key}"), "password".to_string()),
+            vec![
+                (format!("bank-ds/{ds_key}"), "password".to_string()),
+                (format!("bank/{ds_key}"), "password".to_string()),
+            ],
+            true,
+        )));
+    }
+    if parts.len() == 5 && parts[0] == "project" && parts[2] == "env" {
+        let (code, slug, key) = (parts[1], parts[3], parts[4]);
+        return Ok(Some((
+            (format!("project/{code}/env/{slug}"), key.to_string()),
+            vec![
+                (format!("env:{code}:{slug}"), key.to_string()),
+                (format!("simmock:{code}:{slug}"), key.to_string()),
+                (format!("{code}/{slug}"), key.to_string()),
+                (code.to_string(), key.to_string()),
+            ],
+            false,
+        )));
+    }
+    if parts.len() == 5 && parts[0] == "project" && parts[2] == "bank-set" {
+        let (code, slug, key) = (parts[1], parts[3], parts[4]);
+        // Never fall back to bare `bank/<key>` for project domain to avoid cross-project bleed.
+        return Ok(Some((
+            (format!("project/{code}/bank-set/{slug}"), key.to_string()),
+            Vec::new(),
+            false,
+        )));
+    }
+    if parts.len() == 4 && parts[0] == "project" && parts[2] == "ds" {
+        let (code, ds_key) = (parts[1], parts[3]);
+        return Ok(Some((
+            (format!("project/{code}/ds/{ds_key}"), "password".to_string()),
+            vec![
+                (format!("bank-ds/{ds_key}"), "password".to_string()),
+                (format!("bank/{ds_key}"), "password".to_string()),
+            ],
+            false,
+        )));
+    }
+    Ok(None)
+}
+
 fn parse_secret_ref_candidates(
     secret_ref: &str,
 ) -> Result<Vec<(String, String)>, DesktopHostError> {
@@ -709,6 +990,12 @@ fn parse_secret_ref_candidates(
         let parts = validate_slash_segments(path_part, secret_ref)?;
         if parts.len() < 2 {
             return Err(invalid_secret_ref(secret_ref));
+        }
+        if parts.len() == 3 && parts[0] == "bank" && parts[2] == "password" {
+            let ds_key = parts[1];
+            push_unique(format!("personal/ds/{ds_key}"), "password".to_string());
+            push_unique(format!("bank-ds/{ds_key}"), "password".to_string());
+            push_unique(format!("bank/{ds_key}"), "password".to_string());
         }
         let key = parts[parts.len() - 1];
         let scope = parts[..parts.len() - 1].join("/");
@@ -1125,19 +1412,135 @@ mod tests {
         );
         assert_eq!(
             server_profile_slot("prof-1").expect("profile slot"),
-            ("server-profile".to_string(), "prof-1".to_string())
+            ("server-profile/prof-1".to_string(), "token".to_string())
         );
         assert_eq!(
             bank_set_slot("global", "API_TOKEN").expect("bank set slot"),
-            ("bank-set/global".to_string(), "API_TOKEN".to_string())
+            ("personal/bank-set/global".to_string(), "API_TOKEN".to_string())
         );
         assert_eq!(
             bank_ds_slot("orders-pg").expect("bank ds slot"),
-            ("bank-ds/orders-pg".to_string(), "password".to_string())
+            ("personal/ds/orders-pg".to_string(), "password".to_string())
         );
         assert_eq!(
             env_slot("staging", "SECRET_KEY").expect("env slot"),
-            ("env/staging".to_string(), "SECRET_KEY".to_string())
+            ("personal/env/staging".to_string(), "SECRET_KEY".to_string())
         );
+        assert!(is_reserved_server_profile_scope("server-profile"));
+        assert!(is_reserved_server_profile_scope("server-profile/abc"));
+        assert!(is_reserved_server_profile_scope("SERVER-PROFILE:abc"));
+        assert!(!is_reserved_server_profile_scope("personal/env/dev"));
+    }
+
+    #[tokio::test]
+    async fn canonical_slots_isolate_projects_and_migrate_personal_legacy_entries() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = KeyringVault::encrypted_only(dir.path().to_path_buf());
+
+        // Legacy personal entries migrate write-through to canonical slot and delete old key.
+        vault.set_secret("env/dev", "API_TOKEN", "legacy-env-val").unwrap();
+        vault
+            .set_secret("bank-set/global", "SHARED", "legacy-bank-val")
+            .unwrap();
+        vault
+            .set_secret("server-profile", "p1", "legacy-profile-tok")
+            .unwrap();
+        vault
+            .set_secret("bank-ds/orders", "password", "legacy-ds-pw")
+            .unwrap();
+
+        assert_eq!(
+            vault
+                .get_secret("personal/env/dev/API_TOKEN")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-env-val")
+        );
+        assert!(vault.has_secret("personal/env/dev", "API_TOKEN"));
+        assert!(!vault.has_secret("env/dev", "API_TOKEN"));
+
+        assert_eq!(
+            vault
+                .get_secret("personal/bank-set/global/SHARED")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-bank-val")
+        );
+        assert!(vault.has_secret("personal/bank-set/global", "SHARED"));
+        assert!(!vault.has_secret("bank-set/global", "SHARED"));
+
+        assert_eq!(
+            vault
+                .get_secret("server-profile/p1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-profile-tok")
+        );
+        assert!(vault.has_secret("server-profile/p1", "token"));
+        assert!(!vault.has_secret("server-profile", "p1"));
+
+        // Legacy keychain://simmock/bank/<ds>/password prefers new slot, falls back to old slot.
+        assert_eq!(
+            vault
+                .get_secret("keychain://simmock/bank/orders/password")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-ds-pw")
+        );
+        vault
+            .set_secret("personal/ds/orders", "password", "canonical-ds-pw")
+            .unwrap();
+        assert_eq!(
+            vault
+                .get_secret("keychain://simmock/bank/orders/password")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("canonical-ds-pw")
+        );
+
+        // Project domain bank-set NEVER falls back to bare bank/<key> (zero cross-project bleed).
+        vault.set_secret("bank/TOKEN", "TOKEN", "bare-tok").unwrap();
+        vault.set_secret("bank", "TOKEN", "bare-tok-2").unwrap();
+        assert_eq!(
+            vault
+                .get_secret("project/alpha/bank-set/global/TOKEN")
+                .await
+                .unwrap(),
+            None
+        );
+        vault
+            .set_secret("project/alpha/bank-set/global", "TOKEN", "alpha-tok")
+            .unwrap();
+        assert_eq!(
+            vault
+                .get_secret("project/beta/bank-set/global/TOKEN")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get_secret("project/alpha/bank-set/global/TOKEN")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("alpha-tok")
+        );
+
+        // Startup server profile migration helper.
+        vault
+            .set_secret("server-profile", "p2", "legacy-p2-tok")
+            .unwrap();
+        let migrated = vault
+            .migrate_legacy_server_profiles(&["p2".to_string()])
+            .unwrap();
+        assert_eq!(migrated, 1);
+        assert!(vault.has_secret("server-profile/p2", "token"));
+        assert!(!vault.has_secret("server-profile", "p2"));
     }
 }

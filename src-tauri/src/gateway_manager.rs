@@ -85,6 +85,12 @@ pub struct MockProjectSummary {
     /// Non-fatal isolated error from the last mount/import attempt, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<DesktopHostError>,
+    /// Optional legacy bank migration summary returned by `mock_project_import_legacy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_report: Option<simmock_protocol::LegacyBankMigrationReport>,
+    /// External or broken symlinks skipped during legacy import copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_symlinks: Vec<String>,
 }
 
 pub(crate) struct UnifiedGatewayState {

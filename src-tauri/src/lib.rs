@@ -43,6 +43,9 @@ pub const EVENT_MOCK_TRAFFIC: &str = "mock:traffic";
 /// Event name emitted to frontend listeners when external disk changes trigger workspace reload.
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace:changed";
 
+/// Event name emitted to frontend listeners when the unified storage root changes.
+pub const EVENT_STORAGE_ROOT_CHANGED: &str = "storage:root-changed";
+
 const EVENT_FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const DEFAULT_WINDOW_WIDTH: f64 = 1360.0;
@@ -437,8 +440,8 @@ fn spawn_host_event_forwarders(
 
     let mut reload_rx = runtime.subscribe_workspace_reloads();
     let mut reload_shutdown_rx = shutdown_guard.subscribe_events_shutdown();
-    let app_reload = app;
-    let runtime_reload = runtime;
+    let app_reload = app.clone();
+    let runtime_reload = runtime.clone();
     let tray_reload = tray;
     let guard_reload = shutdown_guard.clone();
 
@@ -472,6 +475,31 @@ fn spawn_host_event_forwarders(
         }
     });
     shutdown_guard.register_forwarder_task(reload_task);
+
+    let mut storage_rx = runtime.subscribe_storage_root_changes();
+    let mut storage_shutdown_rx = shutdown_guard.subscribe_events_shutdown();
+    let storage_task = tauri::async_runtime::handle().inner().spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = storage_shutdown_rx.changed() => {
+                    if changed.is_err() || *storage_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                recv = storage_rx.recv() => {
+                    match recv {
+                        Ok(status) => {
+                            let _ = app.emit(EVENT_STORAGE_ROOT_CHANGED, &status);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    shutdown_guard.register_forwarder_task(storage_task);
 }
 
 pub fn run() {
@@ -534,6 +562,17 @@ pub fn run() {
                 tauri::async_runtime::block_on(async {
                     let vault = KeyringVault::with_data_dir(data_dir.clone());
                     let db = RuntimeDb::open(&data_dir.join("runtime.db")).await?;
+                    if let Ok(profiles) = db.list_server_profiles().await {
+                        let profile_ids: Vec<String> =
+                            profiles.into_iter().map(|p| p.id).collect();
+                        if !profile_ids.is_empty() {
+                            let vault_mig = vault.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                vault_mig.migrate_legacy_server_profiles(&profile_ids)
+                            })
+                            .await;
+                        }
+                    }
                     let capture_store = CaptureStore::init(db.pool().clone()).await?;
                     let ca = Arc::new(MitmCaManager::with_data_dir(&data_dir));
                     let capture_mgr = CaptureManager::new(
@@ -632,6 +671,9 @@ pub fn run() {
             commands::secret_delete,
             commands::secret_list_keys,
             commands::secret_has,
+            commands::secret_set_slot,
+            commands::secret_has_slot,
+            commands::secret_delete_slot,
             // Platform, Window, Dialog & Tray
             commands::get_platform_info,
             commands::set_window_theme_bg,
@@ -691,6 +733,7 @@ pub fn run() {
             // Storage Root, Unified Multi-Project Gateway & Personal Domain
             commands::storage_get_status,
             commands::storage_change_root,
+            commands::storage_reset_to_default,
             commands::gateway_start,
             commands::gateway_stop,
             commands::gateway_status,
