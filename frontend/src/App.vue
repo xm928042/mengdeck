@@ -4,12 +4,12 @@ import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
   Copy,
-  FolderPlus,
   Layers,
   Plus,
+  Radar,
   RefreshCw,
-  Search,
   Send,
+  Server,
   Zap,
 } from 'lucide-vue-next'
 import CaptureCertGuideModal from './components/capture/CaptureCertGuideModal.vue'
@@ -56,7 +56,7 @@ import type { ProtocolKind, SavedRequestSpec, UnlistenFn } from './types/host.ts
 import { protocolDisplayBadge } from './utils/apiDraft.ts'
 import { installGlobalContextMenuGuard } from './utils/contextMenu.ts'
 import { formatHostError } from './utils/hostError.ts'
-import { detectClientPlatform, formatShortcut, type PlatformOS } from './utils/shortcut.ts'
+import { detectClientPlatform, type PlatformOS } from './utils/shortcut.ts'
 import type { DesktopMenuAction } from './utils/appMenuModel.ts'
 import {
   getSidebarUndoScope,
@@ -136,8 +136,6 @@ let unmounted = false
 let offTabsClosed: (() => void) | null = null
 let offContextMenuGuard: (() => void) | null = null
 const unlistenFns: UnlistenFn[] = []
-
-const commandShortcut = computed(() => formatShortcut('K'))
 
 const hasWorkbenchSidebar = computed(
   () =>
@@ -415,18 +413,6 @@ async function handleOpenLocalFolder(): Promise<void> {
     }
   } catch (err: unknown) {
     welcomeError.value = formatHostError(err, workbench.locale)
-  }
-}
-
-async function handleOpenFirstRegisteredWorkspace(): Promise<void> {
-  welcomeError.value = ''
-  const first = workspace.workspaces[0]
-  if (!first) return
-  const snap = await workspace.selectWorkspace(first.record.id)
-  if (snap) {
-    workbench.setActiveModule('api_caller')
-  } else if (workspace.lastError) {
-    welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
   }
 }
 
@@ -1050,7 +1036,6 @@ function badgeForRequest(req: SavedRequestSpec) {
             </div>
             <h1 class="welcome-title">{{ t('workbench.workspaceEmptyTitle') }}</h1>
             <p class="welcome-desc">{{ t('workbench.workspaceEmptyDesc') }}</p>
-            <p class="welcome-hint">{{ t('workbench.workspaceEmptyHint') }}</p>
 
             <div v-if="welcomeError" class="sm-alert sm-alert--danger welcome-error">
               <AlertTriangle :size="14" />
@@ -1061,51 +1046,29 @@ function badgeForRequest(req: SavedRequestSpec) {
               <button
                 type="button"
                 class="sm-btn sm-btn--primary"
+                data-testid="welcome-quick-request"
+                @click="workbench.setActiveModule('api_caller'); tabs.openQuickRequestTab('http')"
+              >
+                <Zap :size="14" />
+                <span>{{ t('workbench.welcomeQuickRequestBtn') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
                 data-testid="welcome-open-mock-hub"
                 @click="mockProjects.backToHub(); workbench.setActiveModule('mock_service')"
               >
-                <Layers :size="14" />
-                <span>{{ t('mockHub.openHubBtn') }}</span>
+                <Server :size="14" />
+                <span>{{ t('workbench.welcomeOpenMockBtn') }}</span>
               </button>
               <button
                 type="button"
                 class="sm-btn"
-                data-testid="welcome-create-project"
-                @click="workbench.openCreateProjectModal()"
+                data-testid="welcome-traffic-capture"
+                @click="workbench.setActiveModule('traffic_capture')"
               >
-                <FolderPlus :size="14" />
-                <span>{{ t('mockHub.createProject') }}</span>
-              </button>
-              <button
-                v-if="workspace.workspaces.length > 0"
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-open-demo"
-                @click="handleOpenFirstRegisteredWorkspace"
-              >
-                <Layers :size="14" />
-                <span>{{ t('workbench.openDemoWorkspace') }}</span>
-              </button>
-              <button
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-quick-request"
-                @click="tabs.openQuickRequestTab('http')"
-              >
-                <Zap :size="14" />
-                <span>{{ t('workbench.quickRequest') }}</span>
-              </button>
-            </div>
-
-            <div class="welcome-shortcut-row">
-              <button
-                type="button"
-                class="sm-btn sm-btn--ghost sm-btn--sm"
-                @click="workbench.setCommandPaletteOpen(true)"
-              >
-                <Search :size="13" />
-                <span>{{ t('workbench.commandSearch') }}</span>
-                <kbd class="sm-kbd">{{ commandShortcut }}</kbd>
+                <Radar :size="14" />
+                <span>{{ t('workbench.welcomeTrafficCaptureBtn') }}</span>
               </button>
             </div>
           </div>
@@ -1345,12 +1308,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   color: var(--sm-wb-text-secondary);
 }
 
-.welcome-hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--sm-wb-text-muted);
-}
-
 .welcome-error {
   width: 100%;
   text-align: left;
@@ -1364,10 +1321,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   justify-content: center;
   gap: 8px;
   margin-top: 6px;
-}
-
-.welcome-shortcut-row {
-  margin-top: 4px;
 }
 
 .empty-header {
