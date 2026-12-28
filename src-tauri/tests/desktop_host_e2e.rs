@@ -6,19 +6,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use simmock_desktop_lib::host_runtime::{
+use mengdeck_lib::host_runtime::{
     DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugSseRequest, DebugWsRequest,
     DesktopHostRuntime,
 };
-use simmock_desktop_lib::keyring::KeyringVault;
-use simmock_desktop_lib::load_worker::{
+use mengdeck_lib::keyring::KeyringVault;
+use mengdeck_lib::load_worker::{
     resolve_simmock_cli_binary, LoadStartRequest, LoadStreamEvent, LoadWorkerManager,
 };
-use simmock_desktop_lib::runtime_db::{
+use mengdeck_lib::runtime_db::{
     RequestLogFilter, RuntimeDb, DEFAULT_MAX_EXAMPLE_VERSIONS,
 };
-use simmock_desktop_lib::tray::{format_tray_tooltip, TrayState};
-use simmock_desktop_lib::HostShutdownGuard;
+use mengdeck_lib::tray::{format_tray_tooltip, TrayState};
+use mengdeck_lib::HostShutdownGuard;
 use simmock_matcher::{MatchMode, MatchOperator, MatchType, WsFrameMessage};
 use simmock_protocol::{
     ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType,
@@ -111,7 +111,7 @@ async fn poll_request_logs_until_non_empty(
     db: &RuntimeDb,
     workspace_id: &str,
     min_count: usize,
-) -> Vec<simmock_desktop_lib::runtime_db::RequestLogRecord> {
+) -> Vec<mengdeck_lib::runtime_db::RequestLogRecord> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let logs = db

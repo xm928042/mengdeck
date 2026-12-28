@@ -2794,6 +2794,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "mengdeck"
+version = "1.0.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "base64 0.22.1",
+ "brotli",
+ "bytes",
+ "chrono",
+ "flate2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "keyring",
+ "notify",
+ "rand 0.8.8",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "simmock-faker",
+ "simmock-matcher",
+ "simmock-protocol",
+ "simmock-runner",
+ "simmock-template",
+ "sqlx",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-opener",
+ "tauri-plugin-shell",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-window-state",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4618,53 +4665,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "simmock-desktop"
-version = "1.0.0"
-dependencies = [
- "aes-gcm",
- "async-trait",
- "base64 0.22.1",
- "brotli",
- "bytes",
- "chrono",
- "flate2",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "keyring",
- "notify",
- "rand 0.8.8",
- "rcgen",
- "regex",
- "reqwest 0.12.28",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "simmock-faker",
- "simmock-matcher",
- "simmock-protocol",
- "simmock-runner",
- "simmock-template",
- "sqlx",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-opener",
- "tauri-plugin-shell",
- "tauri-plugin-single-instance",
- "tauri-plugin-window-state",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "url",
- "uuid",
- "webpki-roots 1.0.12",
-]
 
 [[package]]
 name = "simmock-faker"

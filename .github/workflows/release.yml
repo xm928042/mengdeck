@@ -279,9 +279,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $releaseDir = "src-tauri/target/${{ matrix.target }}/release"
-          $appExe = Join-Path $releaseDir "simmock-desktop.exe"
+          $appExe = Join-Path $releaseDir "mengdeck.exe"
           if (-not (Test-Path $appExe)) {
-            $fallbackExe = Join-Path $releaseDir "SimMock.exe"
+            $fallbackExe = Join-Path $releaseDir "MengDeck.exe"
             if (Test-Path $fallbackExe) {
               $appExe = $fallbackExe
             } else {
@@ -294,20 +294,20 @@ jobs:
           }
 
           $winArch = if ("${{ matrix.target }}" -like "aarch64-*") { "arm64" } else { "x64" }
-          $portableName = "SimMock-$($env:APP_VERSION)-windows-$winArch-portable"
+          $portableName = "MengDeck-$($env:APP_VERSION)-windows-$winArch-portable"
           $portableDir = Join-Path "dist" $portableName
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
-          Copy-Item -Path $appExe -Destination (Join-Path $portableDir "SimMock.exe") -Force
+          Copy-Item -Path $appExe -Destination (Join-Path $portableDir "MengDeck.exe") -Force
           Copy-Item -Path $cliExe -Destination (Join-Path $portableDir "simmock-cli.exe") -Force
 
           $readmeLines = @(
-            "SimMock Desktop $($env:APP_VERSION) (Windows $winArch 绿色免安装版 / Portable)",
+            "MengDeck $($env:APP_VERSION) (Windows $winArch 绿色免安装版 / Portable)",
             "",
             "使用说明 / Usage:",
-            "1. 解压整个压缩包到任意可写目录后，直接双击 SimMock.exe 启动。",
-            "2. 请务必保持 SimMock.exe 与 simmock-cli.exe 位于同一目录（性能压测功能依赖该独立子进程）。",
+            "1. 解压整个压缩包到任意可写目录后，直接双击 MengDeck.exe 启动。",
+            "2. 请务必保持 MengDeck.exe 与 simmock-cli.exe 位于同一目录（性能压测功能依赖该独立子进程）。",
             "3. 本应用依赖 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装；如缺失请从微软官网安装 Evergreen WebView2 Runtime）。",
             "4. 若首次启动出现 Windows SmartScreen 未签名提示，请点击「更多信息」 -> 「仍要运行」。",
             "5. 敏感凭据通过 Windows Credential Manager 安全保存，不会明文写入项目目录。"
@@ -347,7 +347,7 @@ jobs:
       - name: Upload built artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: simmock-desktop-${{ matrix.target }}
+          name: mengdeck-${{ matrix.target }}
           path: release-assets/*
           if-no-files-found: error
 
@@ -377,6 +377,6 @@ jobs:
           draft: true
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          name: "SimMock Desktop ${{ needs.prepare.outputs.release_tag }}"
+          name: "MengDeck ${{ needs.prepare.outputs.release_tag }}"
           generate_release_notes: true
           files: release-assets/*

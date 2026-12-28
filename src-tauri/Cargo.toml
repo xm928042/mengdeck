@@ -1,12 +1,12 @@
 [package]
-name = "simmock-desktop"
+name = "mengdeck"
 version = "1.0.0"
-description = "SimMock Desktop - Local-first programmable API Mock, Debugger & Load Studio"
+description = "MengDeck - Local-first API Debugger, Multi-Protocol Mock, Scenario & Load Workbench"
 authors = ["SimMock Contributors"]
 edition = "2021"
 
 [lib]
-name = "simmock_desktop_lib"
+name = "mengdeck_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
