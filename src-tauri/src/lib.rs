@@ -576,17 +576,18 @@ pub fn run() {
                             .await;
                         }
                     }
+                    let runtime = DesktopHostRuntime::new(db.clone(), vault.clone())?;
                     let capture_store = CaptureStore::init(db.pool().clone()).await?;
                     let ca = Arc::new(MitmCaManager::with_data_dir(&data_dir));
-                    let capture_mgr = CaptureManager::new(
+                    let capture_mgr = CaptureManager::new_with_outbound_policy(
                         capture_store,
                         ca,
                         vault.clone(),
                         Arc::new(NativeOsProxyBackend),
+                        runtime.outbound_policy_clone() as Arc<dyn simmock_template::OutboundPolicy>,
                         Some(handle_for_capture),
                     )
                     .await?;
-                    let runtime = DesktopHostRuntime::new(db, vault.clone())?;
                     let worker = LoadWorkerManager::new(runtime.clone(), resource_dir);
                     Ok::<_, DesktopHostError>((vault, runtime, worker, capture_mgr))
                 })

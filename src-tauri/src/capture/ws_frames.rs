@@ -394,4 +394,38 @@ mod tests {
         assert!(!frames[2].is_base64);
         assert_eq!(frames[2].payload_preview.len(), MAX_WS_FRAME_PREVIEW_BYTES - 1);
     }
+
+    #[test]
+    fn enforces_200_frame_and_16kib_payload_caps_under_concurrent_parsers() {
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let mut parser = WsFrameParser::new(if tid % 2 == 0 { "send" } else { "recv" });
+                    let mut frames = Vec::new();
+                    let mut seq = 0u64;
+                    let mask = (tid % 2 == 0).then_some([tid as u8, 0x33, 0x77, 0xaa]);
+                    let oversized_payload = vec![b'a' + (tid as u8 % 26); 20 * 1024];
+
+                    for _ in 0..250 {
+                        let encoded = encode_frame(0x1, &oversized_payload, mask);
+                        for chunk in encoded.chunks(513) {
+                            parser.push(chunk, &mut frames, &mut seq);
+                        }
+                    }
+                    assert_eq!(frames.len(), MAX_CAPTURED_WS_FRAMES);
+                    assert_eq!(seq, MAX_CAPTURED_WS_FRAMES as u64);
+                    for (idx, frame) in frames.iter().enumerate() {
+                        assert_eq!(frame.seq, (idx + 1) as u64);
+                        assert_eq!(frame.size_bytes, 20 * 1024);
+                        assert!(frame.truncated);
+                        assert_eq!(frame.payload_preview.len(), MAX_WS_FRAME_PREVIEW_BYTES);
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("ws parser thread must not panic");
+        }
+    }
 }

@@ -285,11 +285,36 @@ struct VaultState {
     meta: VaultMeta,
 }
 
+/// Abstraction over the OS native keychain so fallback lifecycles can be tested deterministically.
+pub(crate) trait OsKeyringBackend: Send + Sync {
+    fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error>;
+    fn set_password(&self, service: &str, key: &str, value: &str) -> Result<(), keyring::Error>;
+    fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error>;
+}
+
+struct NativeOsKeyringBackend;
+
+impl OsKeyringBackend for NativeOsKeyringBackend {
+    fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error> {
+        keyring::Entry::new(service, key)?.get_password()
+    }
+
+    fn set_password(&self, service: &str, key: &str, value: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new(service, key)?.set_password(value)
+    }
+
+    fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new(service, key)?.delete_credential()
+    }
+}
+
 /// Dual-layer desktop secret vault implementing [`simmock_runner::SecretProvider`].
 #[derive(Clone)]
 pub struct KeyringVault {
     data_dir: PathBuf,
     mode: KeyringBackendMode,
+    os_backend: Arc<dyn OsKeyringBackend>,
+    is_linux_platform: bool,
     inner: Arc<Mutex<VaultState>>,
 }
 
@@ -297,6 +322,20 @@ impl KeyringVault {
     /// Creates a [`KeyringVault`] rooted at `data_dir` with the specified backend mode.
     #[must_use]
     pub fn new(data_dir: PathBuf, mode: KeyringBackendMode) -> Self {
+        Self::new_with_backend(
+            data_dir,
+            mode,
+            Arc::new(NativeOsKeyringBackend),
+            cfg!(target_os = "linux"),
+        )
+    }
+
+    fn new_with_backend(
+        data_dir: PathBuf,
+        mode: KeyringBackendMode,
+        os_backend: Arc<dyn OsKeyringBackend>,
+        is_linux_platform: bool,
+    ) -> Self {
         let index = load_key_index(&data_dir.join(VAULT_INDEX_NAME)).unwrap_or_default();
         let meta = load_vault_meta(&data_dir.join(VAULT_META_NAME)).unwrap_or_default();
         let fallback_active = mode == KeyringBackendMode::EncryptedFileOnly
@@ -304,6 +343,8 @@ impl KeyringVault {
         Self {
             data_dir,
             mode,
+            os_backend,
+            is_linux_platform,
             inner: Arc::new(Mutex::new(VaultState {
                 fallback_active,
                 keychain_locked: false,
@@ -312,6 +353,20 @@ impl KeyringVault {
                 meta,
             })),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_os_backend(
+        data_dir: PathBuf,
+        os_backend: Arc<dyn OsKeyringBackend>,
+        is_linux_platform: bool,
+    ) -> Self {
+        Self::new_with_backend(
+            data_dir,
+            KeyringBackendMode::OsWithEncryptedFallback,
+            os_backend,
+            is_linux_platform,
+        )
     }
 
     /// Creates a production [`KeyringVault`] with OS keychain primary and gated Linux fallback.
@@ -332,8 +387,9 @@ impl KeyringVault {
         if self.mode == KeyringBackendMode::EncryptedFileOnly {
             return self.status();
         }
-        let probe_res = keyring::Entry::new(&format!("{SERVICE_PREFIX}:__probe__"), "status")
-            .and_then(|entry| entry.get_password());
+        let probe_res = self
+            .os_backend
+            .get_password(&format!("{SERVICE_PREFIX}:__probe__"), "status");
         if let Ok(mut guard) = self.inner.lock() {
             match probe_res {
                 Ok(_) | Err(keyring::Error::NoEntry) => {
@@ -343,7 +399,7 @@ impl KeyringVault {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    if fallback_policy_allows(cfg!(target_os = "linux"), &msg) {
+                    if fallback_policy_allows(self.is_linux_platform, &msg) {
                         guard.fallback_active = true;
                         guard.keychain_locked = false;
                         guard.last_os_error = Some(msg.clone());
@@ -383,7 +439,7 @@ impl KeyringVault {
         } else if guard.keychain_locked {
             "locked"
         } else if guard.fallback_active {
-            if cfg!(target_os = "linux") {
+            if self.is_linux_platform {
                 "encrypted_file_linux_no_secret_service"
             } else {
                 "encrypted_file_fallback"
@@ -428,7 +484,7 @@ impl KeyringVault {
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            match keyring::Entry::new(&service, key).and_then(|entry| entry.set_password(value)) {
+            match self.os_backend.set_password(&service, key, value) {
                 Ok(()) => {
                     stored_in_os = true;
                     guard.keychain_locked = false;
@@ -436,7 +492,7 @@ impl KeyringVault {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    if !fallback_policy_allows(cfg!(target_os = "linux"), &msg) {
+                    if !fallback_policy_allows(self.is_linux_platform, &msg) {
                         guard.keychain_locked = true;
                         guard.last_os_error = Some(msg.clone());
                         guard.meta.last_os_error = Some(msg.clone());
@@ -517,9 +573,7 @@ impl KeyringVault {
         for (scope, bucket) in &store {
             let service = format!("{SERVICE_PREFIX}:{scope}");
             for (key, value) in bucket {
-                match keyring::Entry::new(&service, key)
-                    .and_then(|entry| entry.set_password(value))
-                {
+                match self.os_backend.set_password(&service, key, value) {
                     Ok(()) => {
                         to_remove.push((scope.clone(), key.clone()));
                         report.migrated_count += 1;
@@ -527,7 +581,7 @@ impl KeyringVault {
                     Err(err) => {
                         let msg = err.to_string();
                         if first_locked_err.is_none()
-                            && !fallback_policy_allows(cfg!(target_os = "linux"), &msg)
+                            && !fallback_policy_allows(self.is_linux_platform, &msg)
                         {
                             first_locked_err = Some(msg.clone());
                         }
@@ -637,27 +691,16 @@ impl KeyringVault {
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            match keyring::Entry::new(&service, key) {
-                Ok(entry) => match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(err) => {
-                        if !guard.fallback_active {
-                            return Err(DesktopHostError::new(
-                                "desktop.keyring_delete_failed",
-                                format!("从系统钥匙串删除凭据失败：{err}"),
-                                format!(
-                                    "Failed to delete credential from OS keychain: {err}"
-                                ),
-                            ));
-                        }
-                    }
-                },
+            match self.os_backend.delete_credential(&service, key) {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
                 Err(err) => {
                     if !guard.fallback_active {
                         return Err(DesktopHostError::new(
                             "desktop.keyring_delete_failed",
-                            format!("初始化系统钥匙串条目失败：{err}"),
-                            format!("Failed to access OS keychain entry: {err}"),
+                            format!("从系统钥匙串删除凭据失败：{err}"),
+                            format!(
+                                "Failed to delete credential from OS keychain: {err}"
+                            ),
                         ));
                     }
                 }
@@ -806,14 +849,14 @@ impl KeyringVault {
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            match keyring::Entry::new(&service, key).and_then(|entry| entry.get_password()) {
+            match self.os_backend.get_password(&service, key) {
                 Ok(secret) => return Ok(Some(secret)),
                 Err(keyring::Error::NoEntry) => {
                     // Fall through to encrypted store in case this key was saved during fallback.
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    if fallback_policy_allows(cfg!(target_os = "linux"), &msg) {
+                    if fallback_policy_allows(self.is_linux_platform, &msg) {
                         guard.fallback_active = true;
                         guard.last_os_error = Some(msg);
                     } else {
@@ -1942,5 +1985,171 @@ mod tests {
         assert!(warn.is_empty());
         assert_eq!(vault.status().fallback_secret_count, 0);
         assert!(vault.list_secret_keys("personal/env/staging").is_empty());
+    }
+
+    #[derive(Default)]
+    struct MockOsState {
+        unavailable_msg: Option<String>,
+        entries: BTreeMap<(String, String), String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockOsKeyringBackend {
+        state: Arc<Mutex<MockOsState>>,
+    }
+
+    impl MockOsKeyringBackend {
+        fn set_unavailable(&self, msg: Option<&str>) {
+            self.state.lock().unwrap().unavailable_msg = msg.map(str::to_string);
+        }
+
+        fn seed(&self, scope: &str, key: &str, val: &str) {
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            self.state
+                .lock()
+                .unwrap()
+                .entries
+                .insert((service, key.to_string()), val.to_string());
+        }
+
+        fn raw(&self, scope: &str, key: &str) -> Option<String> {
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            self.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&(service, key.to_string()))
+                .cloned()
+        }
+    }
+
+    impl OsKeyringBackend for MockOsKeyringBackend {
+        fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error> {
+            let guard = self.state.lock().unwrap();
+            if let Some(msg) = &guard.unavailable_msg {
+                return Err(keyring::Error::PlatformFailure(msg.clone().into()));
+            }
+            guard
+                .entries
+                .get(&(service.to_string(), key.to_string()))
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+
+        fn set_password(
+            &self,
+            service: &str,
+            key: &str,
+            value: &str,
+        ) -> Result<(), keyring::Error> {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(msg) = &guard.unavailable_msg {
+                return Err(keyring::Error::PlatformFailure(msg.clone().into()));
+            }
+            guard
+                .entries
+                .insert((service.to_string(), key.to_string()), value.to_string());
+            Ok(())
+        }
+
+        fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error> {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(msg) = &guard.unavailable_msg {
+                return Err(keyring::Error::PlatformFailure(msg.clone().into()));
+            }
+            guard
+                .entries
+                .remove(&(service.to_string(), key.to_string()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn linux_no_secret_service_fallback_authoritative_and_migration_lifecycle() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        mock_os.set_unavailable(Some("org.freedesktop.secrets not found"));
+
+        // 1. Linux without Secret Service activates encrypted fallback.
+        let vault = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            true,
+        );
+        let probe = vault.probe_os_backend();
+        assert!(probe.fallback_active);
+        assert!(!probe.keychain_locked);
+        assert_eq!(probe.backend, "encrypted_file_linux_no_secret_service");
+
+        // 2. Write during fallback creates vault.enc / vault.key / vault-meta.json with 0600 on Unix.
+        let stored_in_os = vault
+            .set_secret("personal/env/dev", "API_TOKEN", "fallback-fresh-v2")
+            .expect("fallback write must succeed on linux without secret service");
+        assert!(!stored_in_os);
+        assert_eq!(vault.status().fallback_secret_count, 1);
+        assert!(dir.path().join(VAULT_FILE_NAME).exists());
+        assert!(dir.path().join(VAULT_KEY_NAME).exists());
+        assert!(dir.path().join(VAULT_META_NAME).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [VAULT_FILE_NAME, VAULT_KEY_NAME, VAULT_META_NAME] {
+                let mode = fs::metadata(dir.path().join(name))
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{name} must have mode 0600");
+            }
+        }
+
+        // 3. OS Secret Service comes back containing a stale value; vault_meta keeps fallback authoritative.
+        mock_os.set_unavailable(None);
+        mock_os.seed("personal/env/dev", "API_TOKEN", "os-stale-v1");
+        let reloaded = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            true,
+        );
+        assert_eq!(
+            reloaded
+                .get_secret_raw("personal/env/dev", "API_TOKEN")
+                .expect("read authoritative fallback")
+                .as_deref(),
+            Some("fallback-fresh-v2")
+        );
+
+        // 4. Migrate fallback secrets back into recovered OS keyring and verify cleanup.
+        let report = reloaded
+            .migrate_fallback_to_os_keyring()
+            .expect("migrate fallback secrets");
+        assert_eq!(report.migrated_count, 1);
+        assert_eq!(report.remaining_fallback_count, 0);
+        assert!(report.warnings.is_empty());
+        assert_eq!(
+            mock_os.raw("personal/env/dev", "API_TOKEN").as_deref(),
+            Some("fallback-fresh-v2")
+        );
+        assert!(!dir.path().join(VAULT_FILE_NAME).exists());
+        let after = reloaded.status();
+        assert!(!after.fallback_active);
+        assert_eq!(after.fallback_secret_count, 0);
+        assert_eq!(after.backend, "os_keyring");
+
+        // 5. Non-Linux fails closed on the same error instead of writing fallback files.
+        let mac_dir = TempDir::new().expect("mac tempdir");
+        let locked_os = MockOsKeyringBackend::default();
+        locked_os.set_unavailable(Some("org.freedesktop.secrets not found"));
+        let non_linux = KeyringVault::with_mock_os_backend(
+            mac_dir.path().to_path_buf(),
+            Arc::new(locked_os),
+            false,
+        );
+        let err = non_linux
+            .set_secret("personal/env/dev", "API_TOKEN", "nope")
+            .expect_err("non-linux must fail closed");
+        assert_eq!(err.code, "desktop.keychain_locked");
+        assert!(!mac_dir.path().join(VAULT_FILE_NAME).exists());
     }
 }
