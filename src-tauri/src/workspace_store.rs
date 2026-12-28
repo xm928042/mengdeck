@@ -4610,8 +4610,11 @@ mod tests {
         let root = temp.path();
         let project = sample_five_protocol_project();
 
-        let tracker = SelfWriteTracker::default();
+        let tracker = SelfWriteTracker::new(std::time::Duration::from_secs(5));
         save_workspace(root, &project, Some(&tracker)).expect("save split workspace");
+
+        // Verify self-write tracker recorded written paths before slow subsequent I/O.
+        assert!(tracker.is_suppressed(&root.join("simmock.project.json")));
 
         // Write actual `.proto` and user files in protos/datasets/root to verify preservation & loading.
         let proto_text = "syntax = \"proto3\";\npackage greeter;\nservice Greeter {}\n";
