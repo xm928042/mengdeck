@@ -115,7 +115,7 @@ jobs:
               if not nm:
                   continue
               name = nm.group(1)
-              if not name.startswith("simmock-") or name in ("simmock-desktop", "simmock_desktop_lib"):
+              if not name.startswith("simmock-") or name in ("mengdeck", "mengdeck_lib"):
                   continue
               sm = re.search(r'^source\s*=\s*"([^"]+)"', block, re.M)
               src = sm.group(1) if sm else ""

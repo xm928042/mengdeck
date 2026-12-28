@@ -20,6 +20,13 @@ frontend/dist/
 src-tauri/target/
 src-tauri/simmock-root-ca.crt
 
+# Certificates & Private Keys
+*.key
+*.pem
+*-root-ca.crt
+*.p12
+*.pfx
+
 # OS
 .DS_Store
 Thumbs.db

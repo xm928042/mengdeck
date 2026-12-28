@@ -609,7 +609,7 @@ fn try_serve_mobile_cert_endpoint(
                     .header("content-type", "application/x-x509-ca-cert")
                     .header(
                         "content-disposition",
-                        "attachment; filename=\"simmock-root-ca.crt\"",
+                        "attachment; filename=\"mengdeck-root-ca.crt\"",
                     )
                     .header("cache-control", "no-store")
                     .header("content-length", pem.len().to_string())
@@ -636,7 +636,7 @@ fn try_serve_mobile_cert_endpoint(
   <div class="card">
     <h1>MengDeck Root CA</h1>
     <p>Download and install the public root certificate below to decrypt HTTPS traffic on your mobile device (private key never leaves the desktop).</p>
-    <a class="btn" href="/ca.crt">Download simmock-root-ca.crt</a>
+    <a class="btn" href="/ca.crt">Download mengdeck-root-ca.crt</a>
     <ol>
       <li><strong>iOS:</strong> Open Settings &rarr; Profile Downloaded &rarr; Install, then Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings &rarr; Enable full trust.</li>
       <li><strong>Android:</strong> Open Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate.</li>
@@ -4384,6 +4384,7 @@ mod tests {
         let mut cert_resp = String::new();
         direct_stream.read_to_string(&mut cert_resp).await.unwrap();
         assert!(cert_resp.contains("200 OK") && cert_resp.contains("BEGIN CERTIFICATE"));
+        assert!(cert_resp.contains("mengdeck-root-ca.crt"));
 
         // 1b. Absolute-form request for non-self host on same port number must NOT be hijacked as /cert page.
         // We point a request at a non-loopback host with own_port (192.0.2.1:<proxy_port>): proxy must attempt

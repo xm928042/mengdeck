@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="MengDeck">
+  <defs>
+    <linearGradient id="bg-black" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111214" />
+      <stop offset="100%" stop-color="#000000" />
+    </linearGradient>
+    <radialGradient id="top-sheen" cx="512" cy="12" r="696" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="rim" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.20" />
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed opaque rectangular background (all four corners alpha == 255) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bg-black)" />
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#top-sheen)" />
+  <rect x="6" y="6" width="1012" height="1012" fill="none" stroke="url(#rim)" stroke-width="12" />
+
+  <!-- Proportionally scaled V6-A twin battened-sail vessel + twin flowing waves -->
+  <g id="mengdeck-mark" fill="#ffffff" transform="translate(512 512) scale(1.242718) translate(-509 -508)">
+    <path d="M 424 222 C 470 256, 510 300, 538 346 C 472 336, 404 334, 336 340 C 362 292, 392 250, 424 222 Z" />
+    <path d="M 322 372 C 398 362, 474 366, 542 384 C 546 418, 542 452, 530 484 C 452 470, 372 470, 294 484 C 300 444, 309 406, 322 372 Z" />
+    <path d="M 286 516 C 368 500, 448 500, 520 516 C 510 546, 498 574, 484 598 C 414 588, 344 592, 274 606 C 276 574, 280 544, 286 516 Z" />
+    <path d="M 626 340 C 664 370, 694 408, 714 452 C 664 442, 614 438, 566 442 C 582 402, 602 368, 626 340 Z" />
+    <path d="M 558 474 C 614 466, 670 472, 722 490 C 728 526, 722 560, 710 590 C 654 582, 596 586, 542 598 C 544 556, 549 514, 558 474 Z" />
+    <path d="M 222 612 C 366 658, 578 656, 796 586 C 760 658, 704 696, 624 704 L 352 704 C 282 702, 240 670, 222 612 Z" />
+    <path d="M 244 736 C 330 718, 412 718, 496 734 C 580 750, 668 748, 756 728 C 674 762, 580 768, 492 752 C 410 736, 326 738, 244 736 Z" />
+    <path d="M 324 780 C 402 766, 476 766, 548 778 C 608 788, 662 786, 712 772 C 660 800, 602 806, 542 794 C 468 780, 398 782, 324 780 Z" />
+  </g>
+</svg>
