@@ -5,6 +5,7 @@ import {
   Database,
   Gauge,
   GitBranch,
+  House,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -26,7 +27,7 @@ interface RailModuleItem {
   icon: Component
 }
 
-type TooltipKey = ActivityModule | 'sidebar' | 'theme' | 'locale' | 'settings'
+type TooltipKey = ActivityModule | 'home' | 'sidebar' | 'theme' | 'locale' | 'settings'
 
 const TOOLTIP_INITIAL_DELAY_MS = 300
 const TOOLTIP_SWITCH_GRACE_MS = 180
@@ -94,6 +95,7 @@ let graceTimer: ReturnType<typeof setTimeout> | null = null
 const visibleTooltipText = computed(() => {
   const key = visibleTooltipKey.value
   if (!key) return ''
+  if (key === 'home') return t('workbench.moduleHome')
   if (key === 'sidebar') return sidebarTooltip.value
   if (key === 'theme') return themeTooltip.value
   if (key === 'locale') return t('workbench.commandToggleLocale')
@@ -168,6 +170,11 @@ function selectModule(mod: ActivityModule): void {
   workbench.setActiveModule(mod)
 }
 
+function selectHome(): void {
+  clearAllTooltips()
+  workbench.openHomePage()
+}
+
 function handleToggleSidebar(): void {
   if (workbench.activeModule === 'traffic_capture') {
     capture.toggleDomainTree()
@@ -207,30 +214,51 @@ onBeforeUnmount(() => {
 
 <template>
   <nav class="activity-rail" :aria-label="t('app.title')" @mouseleave="handleRailLeave">
-    <div class="rail-group">
-      <button
-        v-for="item in modules"
-        :key="item.id"
-        type="button"
-        class="rail-btn"
-        :class="{ 'is-active': workbench.activeModule === item.id }"
-        :aria-label="t(item.labelKey)"
-        :aria-pressed="workbench.activeModule === item.id"
-        @mouseenter="showTooltip(item.id, $event)"
-        @mouseleave="hideTooltip(item.id)"
-        @focus="showTooltip(item.id, $event)"
-        @blur="hideTooltip(item.id)"
-        @click="selectModule(item.id)"
-      >
-        <span class="rail-indicator" aria-hidden="true" />
-        <component :is="item.icon" :size="18" :stroke-width="1.8" />
-        <span
-          v-if="item.id === 'traffic_capture' && captureDotClass"
-          class="rail-capture-dot"
-          :class="captureDotClass"
-          aria-hidden="true"
-        />
-      </button>
+    <div class="rail-main">
+      <div class="rail-group rail-group--home">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': workbench.homePageOpen }"
+          :aria-label="t('workbench.moduleHome')"
+          :aria-pressed="workbench.homePageOpen"
+          data-testid="rail-home-btn"
+          @mouseenter="showTooltip('home', $event)"
+          @mouseleave="hideTooltip('home')"
+          @focus="showTooltip('home', $event)"
+          @blur="hideTooltip('home')"
+          @click="selectHome"
+        >
+          <span class="rail-indicator" aria-hidden="true" />
+          <House :size="18" :stroke-width="1.8" />
+        </button>
+      </div>
+
+      <div class="rail-group">
+        <button
+          v-for="item in modules"
+          :key="item.id"
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': !workbench.homePageOpen && workbench.activeModule === item.id }"
+          :aria-label="t(item.labelKey)"
+          :aria-pressed="!workbench.homePageOpen && workbench.activeModule === item.id"
+          @mouseenter="showTooltip(item.id, $event)"
+          @mouseleave="hideTooltip(item.id)"
+          @focus="showTooltip(item.id, $event)"
+          @blur="hideTooltip(item.id)"
+          @click="selectModule(item.id)"
+        >
+          <span class="rail-indicator" aria-hidden="true" />
+          <component :is="item.icon" :size="18" :stroke-width="1.8" />
+          <span
+            v-if="item.id === 'traffic_capture' && captureDotClass"
+            class="rail-capture-dot"
+            :class="captureDotClass"
+            aria-hidden="true"
+          />
+        </button>
+      </div>
     </div>
 
     <div class="rail-group rail-group--bottom">
@@ -356,12 +384,25 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 
+.rail-main {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
 .rail-group {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   width: 100%;
+}
+
+.rail-group--home {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
 }
 
 .rail-group--bottom {

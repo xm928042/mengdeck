@@ -397,6 +397,7 @@ export default {
     removeWorkspaceUnsavedMessage: '工作区「{name}」存在未保存的更改，移除后未保存的修改将丢失。仅从列表移除，不会删除本地磁盘文件。',
   },
   workbench: {
+    moduleHome: '首页',
     moduleApiCaller: 'API 调用',
     moduleMockService: 'Mock 服务',
     moduleTrafficCapture: '接口抓包',
@@ -489,6 +490,8 @@ export default {
     commandGroupActions: '快捷操作',
     commandToggleTheme: '切换深色 / 浅色主题',
     commandToggleLocale: '切换界面语言 (中 / EN)',
+    commandOpenFolder: '打开工作区目录…',
+    commandSwitchWorkspace: '切换工作区',
     commandOpenSettings: '打开应用设置与钥匙串',
     commandToggleTraffic: '展开 / 收起实时流量抽屉',
     commandNewQuickTab: '新建快速调试标签页',

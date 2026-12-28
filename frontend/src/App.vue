@@ -139,13 +139,16 @@ const unlistenFns: UnlistenFn[] = []
 
 const hasWorkbenchSidebar = computed(
   () =>
+    !workbench.homePageOpen &&
     Boolean(workspace.activeWorkspaceId) &&
     (workbench.activeModule === 'api_caller' ||
       (workbench.activeModule === 'mock_service' && Boolean(mockProjects.editingProjectId))),
 )
 
 const hasSidebar = computed(
-  () => workbench.activeModule === 'traffic_capture' || hasWorkbenchSidebar.value,
+  () =>
+    !workbench.homePageOpen &&
+    (workbench.activeModule === 'traffic_capture' || hasWorkbenchSidebar.value),
 )
 
 const SIDEBAR_ANIMATION_FALLBACK_MS = 300
@@ -352,6 +355,7 @@ watch(
 function handleQuickCreateRequest(protocol: ProtocolKind): void {
   const wsId = workspace.activeWorkspaceId
   if (!wsId) {
+    workbench.setActiveModule('api_caller')
     tabs.openQuickRequestTab(protocol)
     return
   }
@@ -874,11 +878,7 @@ onMounted(async () => {
     void mockProjects.refreshCloudProjects()
   }
 
-  const list = await workspace.refreshWorkspaces()
-  await workspace.refreshMockStatuses()
-  if (!unmounted && !workspace.activeWorkspaceId && list.length > 0) {
-    await workspace.selectWorkspace(list[0].record.id)
-  }
+  await workspace.refreshWorkspaces()
 })
 
 onBeforeUnmount(() => {
@@ -1013,23 +1013,12 @@ function badgeForRequest(req: SavedRequestSpec) {
       </div>
 
       <main class="sm-workbench-main" data-testid="workbench-main">
-        <!-- Three-Way Sync & Conflict Diff Workbench -->
-        <SyncWorkbenchPane v-if="workbench.activeModule === 'sync'" />
-
-        <!-- Data Bank Manager Workbench -->
-        <DataBankWorkbenchPane v-else-if="workbench.activeModule === 'bank'" />
-
-        <!-- Three-Phase Scenario Orchestration Workbench -->
-        <ScenarioWorkbenchPane v-else-if="workbench.activeModule === 'scenarios'" />
-
-        <!-- Load Runner Module -->
-        <LoadRunnerWorkbenchPane v-else-if="workbench.activeModule === 'load'" />
-
-        <!-- HTTP/HTTPS Traffic Capture Workbench (independent of active workspace) -->
-        <TrafficCaptureWorkbenchPane v-else-if="workbench.activeModule === 'traffic_capture'" />
-
-        <!-- Welcome Onboarding Screen (No Active Workspace & No Open Tabs) -->
-        <section v-else-if="showWelcome" class="welcome-pane sm-scroll" data-testid="welcome-pane">
+        <!-- Home / Welcome Screen (explicit home view, or cold start with no active workspace & tabs) -->
+        <section
+          v-if="workbench.homePageOpen || showWelcome"
+          class="welcome-pane sm-scroll"
+          data-testid="welcome-pane"
+        >
           <div class="welcome-card">
             <div class="welcome-badge">
               <Layers :size="24" />
@@ -1073,6 +1062,21 @@ function badgeForRequest(req: SavedRequestSpec) {
             </div>
           </div>
         </section>
+
+        <!-- Three-Way Sync & Conflict Diff Workbench -->
+        <SyncWorkbenchPane v-else-if="workbench.activeModule === 'sync'" />
+
+        <!-- Data Bank Manager Workbench -->
+        <DataBankWorkbenchPane v-else-if="workbench.activeModule === 'bank'" />
+
+        <!-- Three-Phase Scenario Orchestration Workbench -->
+        <ScenarioWorkbenchPane v-else-if="workbench.activeModule === 'scenarios'" />
+
+        <!-- Load Runner Module -->
+        <LoadRunnerWorkbenchPane v-else-if="workbench.activeModule === 'load'" />
+
+        <!-- HTTP/HTTPS Traffic Capture Workbench (independent of active workspace) -->
+        <TrafficCaptureWorkbenchPane v-else-if="workbench.activeModule === 'traffic_capture'" />
 
         <!-- Mock Service Workbench (Hub list view by default, route editor when a project is selected) -->
         <MockServiceWorkbenchPane

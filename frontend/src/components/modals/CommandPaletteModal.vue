@@ -6,6 +6,7 @@ import {
   ArrowLeftRight,
   Check,
   Database,
+  FolderOpen,
   Gauge,
   GitBranch,
   Languages,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
+import { hostClient } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
@@ -40,6 +42,7 @@ import {
   type ProtocolBadgeMeta,
 } from '../../utils/apiDraft.ts'
 import { formatCaptureUndoLabel } from '../../utils/captureHelpers.ts'
+import { formatHostError } from '../../utils/hostError.ts'
 
 type CommandGroup = 'requests' | 'apis' | 'envs' | 'actions'
 
@@ -423,6 +426,45 @@ const allCommands = computed<CommandEntry[]>(() => {
         workbench.toggleTrafficDrawer()
       },
     },
+    {
+      id: 'action:open-folder',
+      group: 'actions',
+      title: t('workbench.commandOpenFolder'),
+      icon: FolderOpen,
+      keywords: `open folder workspace directory ${t('workbench.commandOpenFolder')}`.toLowerCase(),
+      run: async () => {
+        try {
+          const picked = await hostClient.pickFolder()
+          if (!picked) return
+          const prevId = workspace.activeWorkspaceId
+          const snap = await workspace.openWorkspace(picked)
+          if (snap) {
+            if (prevId && prevId !== snap.record.id) tabs.closeWorkspaceTabs(prevId)
+            workbench.setActiveModule('api_caller')
+          } else if (workspace.lastError) {
+            undoHistory.showUndoToast('danger', formatHostError(workspace.lastError, workbench.locale), 4000)
+          }
+        } catch (err: unknown) {
+          undoHistory.showUndoToast('danger', formatHostError(err, workbench.locale), 4000)
+        }
+      },
+    },
+    ...workspace.workspaces.map((w) => ({
+      id: `action:switch-workspace-${w.record.id}`,
+      group: 'actions' as const,
+      title: `${t('workbench.commandSwitchWorkspace')} · ${w.record.name || w.record.project_code}`,
+      subtitle: w.record.root_path,
+      icon: FolderOpen,
+      keywords: `workspace switch open ${w.record.name} ${w.record.project_code} ${w.record.root_path}`.toLowerCase(),
+      run: async () => {
+        const prevId = workspace.activeWorkspaceId
+        const snap = await workspace.selectWorkspace(w.record.id)
+        if (snap) {
+          if (prevId && prevId !== snap.record.id) tabs.closeWorkspaceTabs(prevId)
+          workbench.setActiveModule('api_caller')
+        }
+      },
+    })),
     {
       id: 'action:open-settings',
       group: 'actions',

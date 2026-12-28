@@ -397,6 +397,7 @@ export default {
     removeWorkspaceUnsavedMessage: 'Workspace "{name}" has unsaved changes that will be lost. Only the entry is removed; files on disk will not be deleted.',
   },
   workbench: {
+    moduleHome: 'Home',
     moduleApiCaller: 'API Caller',
     moduleMockService: 'Mock Service',
     moduleTrafficCapture: 'Traffic Capture',
@@ -489,6 +490,8 @@ export default {
     commandGroupActions: 'Quick Actions',
     commandToggleTheme: 'Toggle Dark / Light Theme',
     commandToggleLocale: 'Switch Language (中 / EN)',
+    commandOpenFolder: 'Open Workspace Folder…',
+    commandSwitchWorkspace: 'Switch Workspace',
     commandOpenSettings: 'Open Settings & OS Keychain',
     commandToggleTraffic: 'Toggle Live Traffic Drawer',
     commandNewQuickTab: 'New Quick Request Tab',

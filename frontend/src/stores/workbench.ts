@@ -146,6 +146,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const initial = readPersistedPrefs()
 
   const activeModule = ref<ActivityModule>('api_caller')
+  const homePageOpen = ref<boolean>(true)
   const selectedMockApiKey = ref<string | null>(null)
   const selectedMockStubName = ref<string | null>(null)
   const sidebarCollapsed = ref<boolean>(initial.sidebarCollapsed ?? false)
@@ -213,6 +214,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   function setActiveModule(mod: ActivityModule): void {
     activeModule.value = mod
+    homePageOpen.value = false
+  }
+
+  function openHomePage(): void {
+    homePageOpen.value = true
   }
 
   function selectMockApiKey(apiKey: string | null): void {
@@ -427,6 +433,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   return {
     activeModule,
+    homePageOpen,
     selectedMockApiKey,
     selectedMockStubName,
     sidebarCollapsed,
@@ -456,6 +463,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setClient,
     onLocaleChange,
     setActiveModule,
+    openHomePage,
     selectMockApiKey,
     selectMockRoute,
     toggleSidebar,
