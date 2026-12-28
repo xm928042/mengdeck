@@ -326,6 +326,53 @@ export function isTauriRuntime(): boolean {
   )
 }
 
+export interface OpenExternalUrlDeps {
+  isTauri?: () => boolean
+  tauriInvoke?: (cmd: string, args: Record<string, unknown>) => Promise<unknown>
+  browserOpen?: (url: string, target: string, features: string) => unknown
+}
+
+/**
+ * Opens an external `http://` or `https://` URL using `tauri-plugin-opener` (`plugin:opener|open_url`)
+ * in desktop runtime, falling back to `window.open` in browser preview mode.
+ */
+export async function openExternalUrl(
+  rawUrl: string,
+  deps: OpenExternalUrlDeps = {},
+): Promise<void> {
+  const url = rawUrl.trim()
+  if (!/^https?:\/\//i.test(url)) {
+    throw hostError(
+      'desktop.invalid_input',
+      '仅支持打开 http:// 或 https:// 外部链接',
+      'Only http:// or https:// external URLs are permitted',
+    )
+  }
+  const inTauri = deps.isTauri ? deps.isTauri() : isTauriRuntime()
+  if (inTauri) {
+    if (deps.tauriInvoke) {
+      await deps.tauriInvoke('plugin:opener|open_url', { url })
+      return
+    }
+    const mod = await import('@tauri-apps/api/core')
+    await mod.invoke('plugin:opener|open_url', { url })
+    return
+  }
+  const openFn =
+    deps.browserOpen ??
+    (typeof window !== 'undefined' && typeof window.open === 'function'
+      ? (u: string, target: string, features: string) => window.open(u, target, features)
+      : null)
+  if (!openFn) {
+    throw hostError(
+      'desktop.opener_unavailable',
+      '无法自动打开系统浏览器，请手动复制授权链接打开',
+      'Unable to launch browser automatically; please copy the authorize URL manually',
+    )
+  }
+  openFn(url, '_blank', 'noopener,noreferrer')
+}
+
 function createTauriTransport(): HostTransport {
   return {
     async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {

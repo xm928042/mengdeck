@@ -5,16 +5,24 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createPinia, setActivePinia } from 'pinia'
 
-import { HOST_IPC_COMMANDS, HostClient, type HostTransport } from '../src/services/hostClient.ts'
+import {
+  HOST_IPC_COMMANDS,
+  HostClient,
+  openExternalUrl,
+  type HostTransport,
+} from '../src/services/hostClient.ts'
 import { useBankStore } from '../src/stores/bank.ts'
+import { useRequestsStore } from '../src/stores/requests.ts'
 import { useSyncStore } from '../src/stores/sync.ts'
 import type {
   BankVariableSetSpec,
   PersonalSyncPlanResponse,
   PersonalSyncPushOutcome,
+  SavedRequestSpec,
 } from '../src/types/host.ts'
 import {
   BANK_SET_RESERVED_SLUGS,
+  bankSetSecretScope,
   findDependentOperationsForDatasource,
   isValidBankSetSlug,
   normalizeBankVariableForSave,
@@ -373,4 +381,185 @@ test('Task 5 UI security & feature wiring invariants hold across components', ()
   const topbarSrc = readSrc('components/workbench/TopWorkbenchBar.vue')
   assert.ok(topbarSrc.includes("workbench.openSettingsModal('cloud')"))
   assert.ok(topbarSrc.includes("workbench.setActiveModule('sync')"))
+})
+
+test('Round 1 Critical 1: useRequestsStore saves personal requests with pre_steps/post_steps and ApiWorkbenchPane mounts StepPipelineEditor', async () => {
+  setActivePinia(createPinia())
+  const requests = useRequestsStore()
+  const savedRequests: SavedRequestSpec[] = []
+  const transport: HostTransport = {
+    async invoke(cmd, args) {
+      if (cmd === HOST_IPC_COMMANDS.personalRequestSave) {
+        const req = args.request as SavedRequestSpec
+        savedRequests.push(req)
+        return { requests: savedRequests, directories: [] }
+      }
+      if (cmd === HOST_IPC_COMMANDS.personalRequestList) {
+        return { requests: savedRequests, directories: [] }
+      }
+      if (cmd === HOST_IPC_COMMANDS.personalRequestDelete) {
+        return true
+      }
+      return null
+    },
+    async listen() {
+      return () => {}
+    },
+  }
+  requests.setClient(new HostClient(transport))
+
+  const draft = requests.createDefaultSavedRequest('http', '')
+  draft.pre_steps = [
+    {
+      id: 'pre-1',
+      kind: 'set_var',
+      var_name: 'token',
+      value: 'abc',
+      target_set_slug: 'checkout_ctx',
+      assertions: [],
+    },
+  ]
+  draft.post_steps = [
+    {
+      id: 'post-1',
+      kind: 'delay',
+      delay_ms: 50,
+      assertions: [],
+    },
+  ]
+  const saved = await requests.savePersonalRequest(draft)
+  assert.ok(saved)
+  assert.equal(savedRequests.length, 1)
+  assert.equal(savedRequests[0]?.pre_steps?.[0]?.target_set_slug, 'checkout_ctx')
+  assert.equal(savedRequests[0]?.post_steps?.[0]?.kind, 'delay')
+
+  const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
+  assert.ok(apiSrc.includes('<StepPipelineEditor'))
+  assert.ok(apiSrc.includes(':available-set-slugs="availableSetSlugs"'))
+  assert.ok(apiSrc.includes('requests.savePersonalRequest'))
+  assert.ok(apiSrc.includes("activeSubTab === 'steps'"))
+})
+
+test('Round 1 Important 1 & 2: openExternalUrl invokes plugin:opener|open_url in Tauri and falls back cleanly; PKCE cancels on method/tab switch', async () => {
+  const tauriCalls: Array<{ cmd: string; args: Record<string, unknown> }> = []
+  await openExternalUrl('https://mengdeck.example.com/authorize?x=1', {
+    isTauri: () => true,
+    tauriInvoke: async (cmd, args) => {
+      tauriCalls.push({ cmd, args })
+    },
+  })
+  assert.deepEqual(tauriCalls, [
+    { cmd: 'plugin:opener|open_url', args: { url: 'https://mengdeck.example.com/authorize?x=1' } },
+  ])
+
+  const browserCalls: Array<[string, string, string]> = []
+  await openExternalUrl('http://127.0.0.1:9000/auth', {
+    isTauri: () => false,
+    browserOpen: (url, target, features) => {
+      browserCalls.push([url, target, features])
+    },
+  })
+  assert.deepEqual(browserCalls, [['http://127.0.0.1:9000/auth', '_blank', 'noopener,noreferrer']])
+
+  await assert.rejects(() => openExternalUrl('javascript:alert(1)', { isTauri: () => false }))
+
+  const settingsSrc = readSrc('components/modals/SettingsModal.vue')
+  assert.ok(settingsSrc.includes('openExternalUrl(url)'))
+  assert.equal(settingsSrc.includes('window.open('), false)
+  assert.ok(settingsSrc.includes('cancelAndClearPkceSession'))
+  assert.equal((settingsSrc.match(/cancelAndClearPkceSession\(false\)/g) ?? []).length >= 5, true)
+})
+
+test('Round 1 Important 3: Personal Space secrets use bank-set/<slug> scope without activeWorkspaceId guard', () => {
+  assert.equal(bankSetSecretScope('checkout_ctx'), 'bank-set/checkout_ctx')
+  assert.equal(bankSetSecretScope(''), 'bank-set/global')
+
+  const bankSrc = readSrc('components/bank/DataBankWorkbenchPane.vue')
+  assert.ok(bankSrc.includes('bankSetSecretScope('))
+  assert.equal(bankSrc.includes('secretToWrite !== null && workspace.activeWorkspaceId'), false)
+  assert.equal(bankSrc.includes('!key || varSecretBusy.value || !workspace.activeWorkspaceId'), false)
+  assert.equal(
+    bankSrc.includes('selectedVariable && isSelectedVarSecretStored && workspace.activeWorkspaceId'),
+    false,
+  )
+})
+
+test('Round 1 Important 4 & Minor 2: push-before-pull 409 populates personalPlan and synced with space=null clears stale plan', async () => {
+  setActivePinia(createPinia())
+  const sync = useSyncStore()
+  const conflictPlan = {
+    items: [
+      {
+        kind: 'bank_set' as const,
+        entity_key: 'bank_set:global',
+        status: 'conflict' as const,
+        action: 'resolve_conflict' as const,
+        base_hash: 'aaa',
+        local_hash: 'bbb',
+        remote_hash: 'ccc',
+        readonly_server_managed: false,
+      },
+    ],
+    unchanged_count: 0,
+    push_count: 0,
+    pull_count: 0,
+    converged_count: 0,
+    conflict_count: 1,
+    skipped_local_envs: [],
+  }
+  let mode: 'conflict' | 'synced_null' = 'conflict'
+  const transport: HostTransport = {
+    async invoke(cmd) {
+      if (cmd === HOST_IPC_COMMANDS.personalSyncCommitPush) {
+        if (mode === 'conflict') {
+          return {
+            synced: false,
+            conflict: true,
+            conflict_count: 1,
+            pull_count: 0,
+            plan: conflictPlan,
+            space: null,
+            base_hashes: {},
+            revision: 'rev-11',
+            error: {
+              code: 'server.sync_conflict',
+              message_zh: '同步冲突',
+              message_en: 'Sync conflict',
+            },
+          } satisfies PersonalSyncPushOutcome
+        }
+        return {
+          synced: true,
+          conflict: false,
+          conflict_count: 0,
+          pull_count: 0,
+          plan: null,
+          space: null,
+          base_hashes: {},
+          revision: 'rev-12',
+          error: null,
+        } satisfies PersonalSyncPushOutcome
+      }
+      return null
+    },
+    async listen() {
+      return () => {}
+    },
+  }
+  sync.setClient(new HostClient(transport))
+
+  // Push BEFORE pull hits 409 conflict: personalPlan must still populate with conflict items!
+  assert.equal(sync.personalPlan, null)
+  const conflictOutcome = await sync.commitPersonalSyncPush()
+  assert.equal(conflictOutcome?.conflict, true)
+  assert.equal(sync.personalPlan?.plan.items[0]?.entity_key, 'bank_set:global')
+  assert.equal(sync.personalSelectedKey, 'bank_set:global')
+  assert.equal(sync.personalPlan?.remote_revision, 'rev-11')
+
+  // Subsequent synced:true with space:null clears stale personalPlan & selection (Minor 2)
+  mode = 'synced_null'
+  const syncedOutcome = await sync.commitPersonalSyncPush()
+  assert.equal(syncedOutcome?.synced, true)
+  assert.equal(sync.personalPlan, null)
+  assert.equal(sync.personalSelectedKey, null)
 })

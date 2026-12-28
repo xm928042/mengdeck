@@ -42,6 +42,7 @@ import type {
 } from '../../types/host.ts'
 import { cloneValue } from '../../utils/apiDraft.ts'
 import {
+  bankSetSecretScope,
   bankVarSecretScope,
   createDefaultBankOperation,
   createDefaultBankVariable,
@@ -708,10 +709,16 @@ const selectedVariable = computed<BankVariableSpec | null>(() => {
   return list[0] ?? null
 })
 
+const activeVarSecretScope = computed<string>(() =>
+  isPersonalMode.value
+    ? bankSetSecretScope(selectedSet.value?.slug ?? 'global')
+    : bankVarSecretScope(),
+)
+
 const isSelectedVarSecretStored = computed<boolean>(() => {
   const key = selectedVariable.value?.key.trim()
   if (!key) return false
-  return (workspace.secretKeyCache[bankVarSecretScope()] ?? []).includes(key)
+  return (workspace.secretKeyCache[activeVarSecretScope.value] ?? []).includes(key)
 })
 
 function wipeVarSecretBuffer(): void {
@@ -821,9 +828,10 @@ async function handleSaveVariable(): Promise<void> {
   try {
     const ok = await persistSetMutation(nextSet, currentSet.slug)
     if (!ok) return
-    if (secretToWrite !== null && workspace.activeWorkspaceId) {
-      await workspace.setSecretValue(bankVarSecretScope(), cleanKey, secretToWrite)
-      await workspace.refreshSecretKeys(bankVarSecretScope())
+    if (secretToWrite !== null) {
+      const targetScope = activeVarSecretScope.value
+      const fallbackActive = await workspace.setSecretValue(targetScope, cleanKey, secretToWrite)
+      void fallbackActive
       if (workspace.lastError) {
         varError.value = formatHostError(workspace.lastError, workbench.locale)
         return
@@ -860,17 +868,17 @@ async function handleDeleteVariable(v: BankVariableSpec): Promise<void> {
 
 async function handleDeleteVarSecret(): Promise<void> {
   const key = selectedVariable.value?.key.trim()
-  if (!key || varSecretBusy.value || !workspace.activeWorkspaceId) return
+  if (!key || varSecretBusy.value) return
+  const targetScope = activeVarSecretScope.value
   varSecretBusy.value = true
   varNotice.value = ''
   varError.value = ''
   try {
-    const ok = await workspace.deleteSecretValue(bankVarSecretScope(), key)
+    const ok = await workspace.deleteSecretValue(targetScope, key)
     if (!ok && workspace.lastError) {
       varError.value = formatHostError(workspace.lastError, workbench.locale)
       return
     }
-    await workspace.refreshSecretKeys(bankVarSecretScope())
     varNotice.value = t('bank.varSecretDeletedMsg', { key })
   } finally {
     varSecretBusy.value = false
@@ -1333,12 +1341,14 @@ watch(
     saveNotice.value = ''
     saveActionError.value = ''
     reconcileSelections()
-    if (nextWsId) {
-      void workspace.refreshSecretKeys(bankVarSecretScope())
-    }
+    void workspace.refreshSecretKeys(activeVarSecretScope.value)
   },
   { immediate: true },
 )
+
+watch(activeVarSecretScope, (scope) => {
+  void workspace.refreshSecretKeys(scope)
+})
 
 watch(
   () => workbench.activeModule,
@@ -1347,9 +1357,7 @@ watch(
       if (isPersonalMode.value) {
         void bank.refreshPersonalSets()
       }
-      if (workspace.activeWorkspaceId) {
-        void workspace.refreshSecretKeys(bankVarSecretScope())
-      }
+      void workspace.refreshSecretKeys(activeVarSecretScope.value)
     } else {
       clearAllSecretBuffers()
     }
@@ -1796,10 +1804,11 @@ onBeforeUnmount(() => {
                       data-testid="bank-var-secret-input"
                     />
                     <button
-                      v-if="selectedVariable && isSelectedVarSecretStored && workspace.activeWorkspaceId"
+                      v-if="selectedVariable && isSelectedVarSecretStored"
                       type="button"
                       class="sm-btn sm-btn--danger sm-btn--sm"
                       :disabled="varSecretBusy"
+                      data-testid="bank-var-secret-delete-btn"
                       @click="handleDeleteVarSecret"
                     >
                       <Trash2 :size="12" />

@@ -94,6 +94,9 @@ export const useRequestsStore = defineStore('requests', () => {
 
   const draftRequests = shallowRef<SavedRequestSpec[]>([])
   const draftDirectories = ref<string[]>([])
+  const personalRequests = shallowRef<SavedRequestSpec[]>([])
+  const personalDirectories = ref<string[]>([])
+  const personalSaving = ref<boolean>(false)
   const isDirty = ref<boolean>(false)
   const saving = ref<boolean>(false)
   const lastError = ref<DesktopHostError | null>(null)
@@ -900,9 +903,73 @@ export const useRequestsStore = defineStore('requests', () => {
     }
   }
 
+  async function refreshPersonalRequests(): Promise<SavedRequestSpec[]> {
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestList()
+      personalRequests.value = cloneValue(snap.requests ?? [])
+      personalDirectories.value = [...(snap.directories ?? [])]
+      return personalRequests.value
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return personalRequests.value
+    }
+  }
+
+  async function savePersonalRequest(
+    request: SavedRequestSpec,
+  ): Promise<SavedRequestSpec | null> {
+    const trimmedId = request.id.trim()
+    if (!trimmedId) {
+      lastError.value = {
+        code: 'desktop.invalid_input',
+        message_zh: '请求 ID 不能为空',
+        message_en: 'Request ID must not be empty',
+      }
+      return null
+    }
+    personalSaving.value = true
+    lastError.value = null
+    try {
+      const payload = cloneValue(request)
+      payload.id = trimmedId
+      payload.directory_path = normalizeDirectoryPath(payload.directory_path)
+      payload.pre_steps = cloneValue(payload.pre_steps ?? [])
+      payload.post_steps = cloneValue(payload.post_steps ?? [])
+      const snap = await client.personalRequestSave(payload)
+      personalRequests.value = cloneValue(snap.requests ?? [])
+      personalDirectories.value = [...(snap.directories ?? [])]
+      return personalRequests.value.find((item) => item.id === trimmedId) ?? payload
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    } finally {
+      personalSaving.value = false
+    }
+  }
+
+  async function deletePersonalRequest(id: string): Promise<boolean> {
+    const trimmedId = id.trim()
+    if (!trimmedId) return false
+    lastError.value = null
+    try {
+      const ok = await client.personalRequestDelete(trimmedId)
+      if (ok) {
+        personalRequests.value = personalRequests.value.filter((item) => item.id !== trimmedId)
+      }
+      return ok
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
+  }
+
   return {
     draftRequests,
     draftDirectories,
+    personalRequests,
+    personalDirectories,
+    personalSaving,
     activeRequests,
     activeDirectories,
     isDirty,
@@ -935,5 +1002,8 @@ export const useRequestsStore = defineStore('requests', () => {
     clearContentDirty,
     persistTreeStructure,
     saveRequests,
+    refreshPersonalRequests,
+    savePersonalRequest,
+    deletePersonalRequest,
   }
 })

@@ -21,10 +21,12 @@ import KvTableEditor from './KvTableEditor.vue'
 import ProtocolBodyEditor from './ProtocolBodyEditor.vue'
 import RequestSettingsEditor from './RequestSettingsEditor.vue'
 import ResponseInspectorPane from './ResponseInspectorPane.vue'
+import StepPipelineEditor from './StepPipelineEditor.vue'
 import SaveResponseToMockModal from '../modals/SaveResponseToMockModal.vue'
 import VarInput from '../common/VarInput.vue'
 import SmSelect from '../common/SmSelect.vue'
 import { hostClient } from '../../services/hostClient.ts'
+import { useBankStore } from '../../stores/bank.ts'
 import {
   extractEditableDebugFields,
   useDebugStore,
@@ -46,10 +48,12 @@ import type {
   RequestExtractRuleSpec,
   RequestSettingsSpec,
   SavedRequestSpec,
+  ScenarioStepSpec,
 } from '../../types/host.ts'
 import {
   allowedMethodsForProtocol,
   cloneValue,
+  computeApiKey,
   createKvRow,
   defaultMethodForProtocol,
   normalizeMethodForProtocol,
@@ -77,11 +81,13 @@ type RequestSubTab =
   | 'body'
   | 'assertions'
   | 'extract'
+  | 'steps'
   | 'settings'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const bank = useBankStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
@@ -142,8 +148,10 @@ const extractVarNames = computed<string[]>(() => {
   return names
 })
 
-// Local assertions store for ephemeral quick_request tabs
+// Local assertions & pre/post steps stores for ephemeral quick / personal request tabs
 const quickAssertionsByTab = reactive<Record<string, AssertionSpec[]>>({})
+const quickPreStepsByTab = reactive<Record<string, ScenarioStepSpec[]>>({})
+const quickPostStepsByTab = reactive<Record<string, ScenarioStepSpec[]>>({})
 
 const PROTOCOLS: Array<{ value: ProtocolKind; labelKey: string }> = [
   { value: 'http', labelKey: 'api.protocolHttp' },
@@ -260,6 +268,44 @@ const activeAssertions = computed<AssertionSpec[]>(() => {
   return quickAssertionsByTab[tab.id] ?? []
 })
 
+const activePreSteps = computed<ScenarioStepSpec[]>(() => {
+  if (boundRequest.value) return boundRequest.value.pre_steps ?? []
+  const tab = activeTab.value
+  if (!tab) return []
+  return quickPreStepsByTab[tab.id] ?? []
+})
+
+const activePostSteps = computed<ScenarioStepSpec[]>(() => {
+  if (boundRequest.value) return boundRequest.value.post_steps ?? []
+  const tab = activeTab.value
+  if (!tab) return []
+  return quickPostStepsByTab[tab.id] ?? []
+})
+
+const stepsCount = computed<number>(
+  () => activePreSteps.value.length + activePostSteps.value.length,
+)
+
+const availableStepSets = computed(() =>
+  workspace.activeWorkspaceId ? (workspace.activeBank.sets ?? []) : bank.personalSets,
+)
+
+const availableSetSlugs = computed<string[]>(() => {
+  const slugs = new Set<string>(['global'])
+  for (const s of availableStepSets.value) {
+    if (s.slug.trim()) slugs.add(s.slug.trim())
+  }
+  return Array.from(slugs)
+})
+
+const availableBankOps = computed<string[]>(() =>
+  availableStepSets.value.flatMap((s) => (s.operations ?? []).map((o) => o.key)),
+)
+
+const availableApiKeys = computed<string[]>(() =>
+  (workspace.draftProject?.apis ?? []).map((api) => computeApiKey(api)),
+)
+
 const paramsCount = computed<number>(() => {
   const s = debugState.value
   if (!s) return 0
@@ -305,7 +351,11 @@ const assertionsCount = computed<number>(() => activeAssertions.value.length)
 const sendShortcut = computed(() => formatShortcut('Enter'))
 const saveShortcut = computed(() => formatShortcut('S'))
 
-function syncDebugToBoundRequest(overrideAssertions?: AssertionSpec[]): void {
+function syncDebugToBoundRequest(
+  overrideAssertions?: AssertionSpec[],
+  overridePreSteps?: ScenarioStepSpec[],
+  overridePostSteps?: ScenarioStepSpec[],
+): void {
   const tab = activeTab.value
   const state = debugState.value
   const current = boundRequest.value
@@ -318,6 +368,8 @@ function syncDebugToBoundRequest(overrideAssertions?: AssertionSpec[]): void {
     state,
     overrideAssertions ?? current.assertions,
   )
+  next.pre_steps = cloneValue(overridePreSteps ?? current.pre_steps ?? [])
+  next.post_steps = cloneValue(overridePostSteps ?? current.post_steps ?? [])
   const saved = requests.upsertRequest(next)
   if (saved) {
     tabs.syncTabFromRequest(saved.id, saved, workspace.activeWorkspaceId)
@@ -602,6 +654,28 @@ function handleUpdateAssertions(next: AssertionSpec[]): void {
   recordCurrentTabEdit('undo.editAssertions', { coalesceKey: 'assertions' })
 }
 
+function handleUpdatePreSteps(next: ScenarioStepSpec[]): void {
+  const tab = activeTab.value
+  if (!tab) return
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest(undefined, next, undefined)
+  } else {
+    quickPreStepsByTab[tab.id] = cloneValue(next)
+    tabs.markTabDirty(tab.id, true)
+  }
+}
+
+function handleUpdatePostSteps(next: ScenarioStepSpec[]): void {
+  const tab = activeTab.value
+  if (!tab) return
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest(undefined, undefined, next)
+  } else {
+    quickPostStepsByTab[tab.id] = cloneValue(next)
+    tabs.markTabDirty(tab.id, true)
+  }
+}
+
 async function handleSend(): Promise<void> {
   const tab = activeTab.value
   const state = debugState.value
@@ -646,6 +720,8 @@ function convertQuickToSavedRequest(): boolean {
     state,
     cloneValue(quickAssertionsByTab[tab.id] ?? []),
   )
+  savedSpec.pre_steps = cloneValue(quickPreStepsByTab[tab.id] ?? [])
+  savedSpec.post_steps = cloneValue(quickPostStepsByTab[tab.id] ?? [])
   if (tab.customTitle && tab.title.trim()) {
     savedSpec.name = tab.title.trim()
   } else if (!savedSpec.name.trim() || savedSpec.name.startsWith('New ')) {
@@ -662,6 +738,8 @@ function convertQuickToSavedRequest(): boolean {
   tabs.closeTab(oldQuickId)
   debug.disposeTabState(oldQuickId)
   delete quickAssertionsByTab[oldQuickId]
+  delete quickPreStepsByTab[oldQuickId]
+  delete quickPostStepsByTab[oldQuickId]
   return true
 }
 
@@ -671,7 +749,27 @@ async function handleSave(): Promise<void> {
   if (!tab || !state) return
 
   if (!workspace.activeWorkspaceId) {
-    showToast('danger', t('api.noWorkspaceToSave'))
+    const base = requests.createDefaultSavedRequest(state.protocol, '')
+    base.id = tab.requestId ?? base.id
+    const personalSpec = buildSavedRequestFromDebugState(
+      base,
+      state,
+      cloneValue(quickAssertionsByTab[tab.id] ?? []),
+    )
+    personalSpec.pre_steps = cloneValue(quickPreStepsByTab[tab.id] ?? [])
+    personalSpec.post_steps = cloneValue(quickPostStepsByTab[tab.id] ?? [])
+    if (tab.customTitle && tab.title.trim()) {
+      personalSpec.name = tab.title.trim()
+    } else if (!personalSpec.name.trim() || personalSpec.name.startsWith('New ')) {
+      personalSpec.name = personalSpec.url.trim() || personalSpec.name
+    }
+    const savedPersonal = await requests.savePersonalRequest(personalSpec)
+    if (savedPersonal) {
+      tabs.markTabDirty(tab.id, false)
+      showToast('success', t('api.savedRequests'))
+    } else if (requests.lastError) {
+      showToast('danger', formatHostError(requests.lastError, workbench.locale))
+    }
     return
   }
 
@@ -759,6 +857,8 @@ onMounted(() => {
   offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
     for (const tabId of closedTabIds) {
       delete quickAssertionsByTab[tabId]
+      delete quickPreStepsByTab[tabId]
+      delete quickPostStepsByTab[tabId]
     }
   })
 })
@@ -986,7 +1086,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           type="button"
           class="sm-btn save-btn"
           :class="{ 'save-btn--quick': activeTab.kind === 'quick_request' }"
-          :disabled="requests.saving"
+          :disabled="requests.saving || requests.personalSaving"
           :title="`${t('api.save')} (${saveShortcut})`"
           @click="handleSave"
         >
@@ -1102,6 +1202,17 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             <button
               type="button"
               class="sm-subtab"
+              :class="{ 'is-active': activeSubTab === 'steps' }"
+              data-testid="api-tab-steps"
+              @click="activeSubTab = 'steps'; if (!workspace.activeWorkspaceId && bank.personalSets.length === 0) void bank.refreshPersonalSets()"
+            >
+              <span>{{ t('api.tabSteps') }}</span>
+              <span v-if="stepsCount > 0" class="sm-subtab-count">{{ stepsCount }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="sm-subtab"
               :class="{ 'is-active': activeSubTab === 'settings' }"
               @click="activeSubTab = 'settings'"
             >
@@ -1211,6 +1322,29 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               :locale="workbench.locale"
               @update:model-value="handleExtractRulesUpdate"
             />
+
+            <div
+              v-else-if="activeSubTab === 'steps'"
+              class="assertions-wrap"
+              data-testid="api-steps-panel"
+            >
+              <StepPipelineEditor
+                :model-value="activePreSteps"
+                :title="t('api.preStepsTitle')"
+                :available-api-keys="availableApiKeys"
+                :available-bank-ops="availableBankOps"
+                :available-set-slugs="availableSetSlugs"
+                @update:model-value="handleUpdatePreSteps"
+              />
+              <StepPipelineEditor
+                :model-value="activePostSteps"
+                :title="t('api.postStepsTitle')"
+                :available-api-keys="availableApiKeys"
+                :available-bank-ops="availableBankOps"
+                :available-set-slugs="availableSetSlugs"
+                @update:model-value="handleUpdatePostSteps"
+              />
+            </div>
 
             <RequestSettingsEditor
               v-else-if="activeSubTab === 'settings'"

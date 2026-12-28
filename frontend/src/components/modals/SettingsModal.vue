@@ -25,7 +25,7 @@ import {
 } from 'lucide-vue-next'
 import SmSelect from '../common/SmSelect.vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
-import { hostClient } from '../../services/hostClient.ts'
+import { hostClient, openExternalUrl } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useStorageStore } from '../../stores/storage.ts'
@@ -222,11 +222,27 @@ function clearPkcePollTimer(): void {
   pkcePollInFlight = false
 }
 
+async function cancelAndClearPkceSession(notifyCancelled = false): Promise<void> {
+  const session = cloudPkceSession.value
+  clearPkcePollTimer()
+  cloudPkceSession.value = null
+  if (!session) return
+  try {
+    await hostClient.serverAuthCancelPkce(session.session_id)
+    if (notifyCancelled) {
+      statusMessage.value = t('settings.cloudPkceCancelledMsg')
+    }
+  } catch (err: unknown) {
+    if (notifyCancelled) {
+      errorMessage.value = formatHostError(err, workbench.locale)
+    }
+  }
+}
+
 function closeModal(): void {
   newSecretValue.value = ''
   wipeCloudSecrets()
-  clearPkcePollTimer()
-  cloudPkceSession.value = null
+  void cancelAndClearPkceSession(false)
   cloudPasswordChangeRequired.value = false
   workbench.setSettingsModalOpen(false)
 }
@@ -434,9 +450,9 @@ async function handleLogoutServerProfile(profile: ServerProfileSummary): Promise
 }
 
 function openAuthorizeUrl(url: string): void {
-  if (typeof window !== 'undefined' && typeof window.open === 'function') {
-    window.open(url, '_blank', 'noopener,noreferrer')
-  }
+  void openExternalUrl(url).catch((err: unknown) => {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  })
 }
 
 async function handleCopyAuthorizeUrl(url: string): Promise<void> {
@@ -520,16 +536,7 @@ async function handleStartPkceLogin(): Promise<void> {
 }
 
 async function handleCancelPkceLogin(): Promise<void> {
-  const session = cloudPkceSession.value
-  clearPkcePollTimer()
-  cloudPkceSession.value = null
-  if (!session) return
-  try {
-    await hostClient.serverAuthCancelPkce(session.session_id)
-    statusMessage.value = t('settings.cloudPkceCancelledMsg')
-  } catch (err: unknown) {
-    errorMessage.value = formatHostError(err, workbench.locale)
-  }
+  await cancelAndClearPkceSession(true)
 }
 
 async function handlePasswordLogin(): Promise<void> {
@@ -812,8 +819,7 @@ watch(
     } else {
       newSecretValue.value = ''
       wipeCloudSecrets()
-      clearPkcePollTimer()
-      cloudPkceSession.value = null
+      void cancelAndClearPkceSession(false)
       cloudPasswordChangeRequired.value = false
     }
   },
@@ -824,7 +830,7 @@ watch(
   (nextTab) => {
     if (nextTab !== 'cloud') {
       wipeCloudSecrets()
-      clearPkcePollTimer()
+      void cancelAndClearPkceSession(false)
       cloudPasswordChangeRequired.value = false
     }
     if (settingsBodyRef.value) {
@@ -852,7 +858,7 @@ onMounted(() => document.addEventListener('keydown', handleKeyDown))
 onBeforeUnmount(() => {
   newSecretValue.value = ''
   wipeCloudSecrets()
-  clearPkcePollTimer()
+  void cancelAndClearPkceSession(false)
   document.removeEventListener('keydown', handleKeyDown)
 })
 </script>
@@ -1237,7 +1243,7 @@ onBeforeUnmount(() => {
                       :class="{ 'is-active': cloudAuthMethod === 'password' }"
                       :aria-selected="cloudAuthMethod === 'password'"
                       data-testid="cloud-method-password"
-                      @click="cloudAuthMethod = 'password'; clearPkcePollTimer(); cloudPkceSession = null"
+                      @click="cloudAuthMethod = 'password'; void cancelAndClearPkceSession(false)"
                     >
                       {{ t('settings.cloudAuthMethodPassword') }}
                     </button>
@@ -1248,7 +1254,7 @@ onBeforeUnmount(() => {
                       :class="{ 'is-active': cloudAuthMethod === 'token' }"
                       :aria-selected="cloudAuthMethod === 'token'"
                       data-testid="cloud-method-token"
-                      @click="cloudAuthMethod = 'token'; clearPkcePollTimer(); cloudPkceSession = null; cloudPasswordChangeRequired = false"
+                      @click="cloudAuthMethod = 'token'; void cancelAndClearPkceSession(false); cloudPasswordChangeRequired = false"
                     >
                       {{ t('settings.cloudAuthMethodToken') }}
                     </button>

@@ -128,6 +128,12 @@ export function bankVarSecretScope(): string {
   return 'bank'
 }
 
+/** Matches `keyring::bank_set_slot` (`bank-set/<slug>`) on the Rust host. */
+export function bankSetSecretScope(setSlug: string): string {
+  const clean = setSlug.trim() || 'global'
+  return `bank-set/${clean}`
+}
+
 export function defaultDatasourceSecretRef(dsKey: string): string {
   const cleanKey = dsKey.trim() || 'default'
   return `keychain://simmock/bank/${cleanKey}/password`

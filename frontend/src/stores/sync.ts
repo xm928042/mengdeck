@@ -173,12 +173,33 @@ export const useSyncStore = defineStore('sync', () => {
         if (outcome.error) {
           personalError.value = outcome.error
         }
-        if (outcome.plan && personalPlan.value) {
-          personalPlan.value = {
-            ...personalPlan.value,
-            plan: outcome.plan,
+        if (outcome.plan) {
+          const emptySpace = {
+            requests: [],
+            environments: [],
+            bank: { datasources: [], sets: [] },
+            updated_at: '',
           }
-          const firstConflict = outcome.plan.items.find((item) => item.status === 'conflict')
+          personalPlan.value = personalPlan.value
+            ? {
+                ...personalPlan.value,
+                plan: outcome.plan,
+                remote_revision: outcome.revision ?? personalPlan.value.remote_revision,
+              }
+            : {
+                profile_id: '',
+                server_url: '',
+                plan: outcome.plan,
+                local_space: outcome.space ?? emptySpace,
+                remote_space: emptySpace,
+                base_hashes: outcome.base_hashes ?? {},
+                remote_base_hashes: {},
+                remote_revision: outcome.revision ?? '',
+              }
+          const firstConflict =
+            outcome.plan.items.find((item) => item.status === 'conflict') ??
+            outcome.plan.items[0] ??
+            null
           if (firstConflict) {
             personalSelectedKey.value = firstConflict.entity_key
           }
@@ -203,6 +224,9 @@ export const useSyncStore = defineStore('sync', () => {
               skipped_local_envs: [],
             },
           }
+        } else {
+          personalPlan.value = null
+          personalSelectedKey.value = null
         }
       }
       return outcome
