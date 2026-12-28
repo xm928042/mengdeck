@@ -85,6 +85,12 @@ pub struct MockProjectSummary {
     /// Non-fatal isolated error from the last mount/import attempt, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<DesktopHostError>,
+    /// Optional legacy bank migration summary returned by `mock_project_import_legacy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_report: Option<simmock_protocol::LegacyBankMigrationReport>,
+    /// External or broken symlinks skipped during legacy import copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_symlinks: Vec<String>,
 }
 
 pub(crate) struct UnifiedGatewayState {
@@ -154,25 +160,10 @@ pub(crate) fn validate_nonzero_port(
     Ok(())
 }
 
-/// Validates a project code used as a `/mock/{project_code}` gateway path segment.
+/// Validates a project code against the canonical `simmock-protocol` slug rules.
 pub(crate) fn validate_project_code(code: &str) -> Result<String, DesktopHostError> {
     let trimmed = code.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return Err(DesktopHostError::invalid_input(
-            format!("非法的项目编码 `{code}`：不能为空或包含路径分隔符/空白字符"),
-            format!(
-                "Invalid project code `{}`: must be non-empty without path separators or whitespace",
-                sanitize_ascii(code)
-            ),
-        ));
-    }
+    simmock_protocol::validate_project_code(trimmed).map_err(DesktopHostError::from)?;
     Ok(trimmed.to_string())
 }
 
@@ -235,14 +226,23 @@ pub(crate) fn resolve_project_root_dir(
 }
 
 /// Builds a [`ProjectRuntimeSnapshot`] strictly from a project's own directory envelope
-/// (never merging top-level personal domain variable sets).
+/// (never merging top-level personal domain variable sets), resolving project-domain secrets
+/// locally while keeping `allow_persistent_writeback = false`.
 pub(crate) fn build_project_runtime_snapshot(
     project_root: PathBuf,
     loaded: &crate::workspace_store::WorkspaceLoadResult,
+    active_env_slug: Option<String>,
+    secrets: Arc<dyn SecretProvider>,
 ) -> ProjectRuntimeSnapshot {
-    ProjectRuntimeSnapshot::new(loaded.project.clone())
+    let mut snap = ProjectRuntimeSnapshot::new(loaded.project.clone())
         .with_proto_sources(loaded.proto_sources.clone())
         .with_asset_root(project_root)
+        .with_secrets(secrets)
+        .with_resolve_mock_secrets(true);
+    if let Some(slug) = active_env_slug.filter(|s| !s.trim().is_empty()) {
+        snap = snap.with_active_env(slug);
+    }
+    snap
 }
 
 /// Starts a standalone listener for a single project on `127.0.0.1:<port>`.
@@ -265,12 +265,12 @@ pub(crate) async fn start_standalone_listener(
         let handle = MultiProjectMockGateway::start(
             bind_addr,
             policy as Arc<dyn OutboundPolicy>,
-            secrets,
+            Arc::clone(&secrets),
         )
         .await
         .map_err(|err| map_bind_error(err, port, bind_addr))?;
 
-        let snapshot = build_project_runtime_snapshot(project_root, loaded);
+        let snapshot = build_project_runtime_snapshot(project_root, loaded, None, Arc::clone(&secrets));
         let base_path = loaded.project.project.base_path.clone();
         if let Err(err) = handle
             .upsert_project(project_code.clone(), base_path, snapshot)
@@ -435,21 +435,37 @@ fn empty_full_body(bytes: Bytes) -> ProxyBody {
     Full::new(bytes).map_err(|never| match never {}).boxed()
 }
 
-fn error_json_response(status: StatusCode, code: &str, zh: &str, en: &str) -> Response<ProxyBody> {
-    let payload = serde_json::json!({
-        "error": {
-            "code": code,
-            "message": zh,
-            "message_zh": zh,
-            "message_en": en,
+fn header_map_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in headers {
+        if let Ok(val) = v.to_str() {
+            map.insert(k.as_str().to_ascii_lowercase(), val.to_string());
         }
-    });
-    let mut resp = Response::new(empty_full_body(Bytes::from(payload.to_string())));
+    }
+    map
+}
+
+fn error_json_response(
+    status: StatusCode,
+    semantic_code: &str,
+    zh: &str,
+    en: &str,
+    req_headers: &HeaderMap,
+) -> Response<ProxyBody> {
+    let locale = simmock_template::resolve_error_locale_from_headers(&header_map_to_btree(req_headers));
+    let body_str = simmock_template::mock_error_json_raw(status.as_u16(), zh, en, locale);
+    let mut resp = Response::new(empty_full_body(Bytes::from(body_str)));
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    if let Ok(hv) = http::HeaderValue::from_str(semantic_code) {
+        resp.headers_mut().insert(
+            HeaderName::from_static(simmock_template::SIMMOCK_ERROR_CODE_HEADER),
+            hv,
+        );
+    }
     resp
 }
 
@@ -531,7 +547,8 @@ async fn forward_stripped_request(
     drain_tx: mpsc::Sender<()>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
-    let hop = parse_incoming_hop_fail_closed(req.headers());
+    let orig_headers = req.headers().clone();
+    let hop = parse_incoming_hop_fail_closed(&orig_headers);
     if hop >= MAX_PROXY_HOPS {
         return error_json_response(
             StatusCode::FORBIDDEN,
@@ -542,6 +559,7 @@ async fn forward_stripped_request(
             &format!(
                 "Standalone port {standalone_port} passthrough hop count ({hop}) is invalid or reached max ({MAX_PROXY_HOPS}); loop blocked"
             ),
+            &orig_headers,
         );
     }
     let next_hop = hop.saturating_add(1);
@@ -576,6 +594,7 @@ async fn forward_stripped_request(
             "desktop.invalid_input",
             "无法构造转发请求路径",
             "Failed to build forwarded URI",
+            &orig_headers,
         );
     }
 
@@ -606,6 +625,7 @@ async fn forward_stripped_request(
                 "runner.connect_failed",
                 &format!("无法连接内部 Mock 后端：{err}"),
                 &format!("Failed to connect to internal Mock backend: {err}"),
+                &orig_headers,
             );
         }
         Err(_) => {
@@ -614,6 +634,7 @@ async fn forward_stripped_request(
                 "runner.connect_timeout",
                 "连接内部 Mock 后端超时",
                 "Timed out connecting to internal Mock backend",
+                &orig_headers,
             );
         }
     };
@@ -632,6 +653,7 @@ async fn forward_stripped_request(
                     "runner.connect_failed",
                     &format!("内部 Mock 后端 HTTP/2 握手失败：{err}"),
                     &format!("Internal Mock backend HTTP/2 handshake failed: {err}"),
+                    &orig_headers,
                 );
             }
             Err(_) => {
@@ -640,6 +662,7 @@ async fn forward_stripped_request(
                     "runner.connect_timeout",
                     "内部 Mock 后端 HTTP/2 握手超时",
                     "Internal Mock backend HTTP/2 handshake timed out",
+                    &orig_headers,
                 );
             }
         };
@@ -660,6 +683,7 @@ async fn forward_stripped_request(
                     "runner.connect_failed",
                     &format!("内部 Mock 后端 HTTP/2 请求失败：{err}"),
                     &format!("Internal Mock backend HTTP/2 request failed: {err}"),
+                    &orig_headers,
                 );
             }
         };
@@ -681,6 +705,7 @@ async fn forward_stripped_request(
                 "runner.connect_failed",
                 &format!("内部 Mock 后端握手失败：{err}"),
                 &format!("Internal Mock backend handshake failed: {err}"),
+                &orig_headers,
             );
         }
         Err(_) => {
@@ -689,6 +714,7 @@ async fn forward_stripped_request(
                 "runner.connect_timeout",
                 "内部 Mock 后端握手超时",
                 "Internal Mock backend handshake timed out",
+                &orig_headers,
             );
         }
     };
@@ -714,6 +740,7 @@ async fn forward_stripped_request(
                 "runner.connect_failed",
                 &format!("内部 Mock 后端请求失败：{err}"),
                 &format!("Internal Mock backend request failed: {err}"),
+                &orig_headers,
             );
         }
     };

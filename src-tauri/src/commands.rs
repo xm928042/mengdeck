@@ -67,6 +67,8 @@ const STREAM_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub struct PlatformInfo {
     pub os: String,
     pub keyring_fallback_active: bool,
+    pub keyring_backend: String,
+    pub keychain_locked: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -801,10 +803,16 @@ pub async fn debug_apply_extracted_vars(
     runtime: State<'_, DesktopHostRuntime>,
     workspace_id: Option<String>,
     env_slug: Option<String>,
+    domain: Option<String>,
     items: Vec<ExtractedVarApplyItem>,
 ) -> Result<Vec<ExtractedVarOutcome>, DesktopHostError> {
     runtime
-        .apply_extracted_vars(workspace_id.as_deref(), env_slug.as_deref(), items)
+        .apply_extracted_vars_for_domain(
+            domain.as_deref(),
+            workspace_id.as_deref(),
+            env_slug.as_deref(),
+            items,
+        )
         .await
 }
 
@@ -1202,6 +1210,13 @@ pub async fn secret_set(
     key: String,
     value: String,
 ) -> Result<bool, DesktopHostError> {
+    if crate::keyring::is_reserved_server_profile_scope(&scope) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过通用凭据接口写入 `server-profile` 作用域，请使用团队服务端登录流程",
+            "Writing to the reserved `server-profile` scope via generic secret_set is forbidden",
+        ));
+    }
     run_secret_set(vault.inner().clone(), scope, key, value).await
 }
 
@@ -1211,6 +1226,58 @@ pub async fn secret_delete(
     scope: String,
     key: String,
 ) -> Result<(), DesktopHostError> {
+    if crate::keyring::is_reserved_server_profile_scope(&scope) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过通用凭据接口删除 `server-profile` 作用域，请使用退出登录流程",
+            "Deleting from the reserved `server-profile` scope via generic secret_delete is forbidden",
+        ));
+    }
+    run_secret_delete(vault.inner().clone(), scope, key).await
+}
+
+/// Writes a secret into a structured canonical Keychain slot (blocks `server_profile`).
+#[tauri::command]
+pub async fn secret_set_slot(
+    vault: State<'_, KeyringVault>,
+    slot: crate::keyring::SecretSlotDescriptor,
+    value: String,
+) -> Result<bool, DesktopHostError> {
+    if matches!(slot, crate::keyring::SecretSlotDescriptor::ServerProfile { .. }) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过 `secret_set_slot` 写入 `server_profile` 槽位，请使用登录流程",
+            "Writing to `server_profile` slot via secret_set_slot is forbidden",
+        ));
+    }
+    let (scope, key) = slot.to_slot()?;
+    run_secret_set(vault.inner().clone(), scope, key, value).await
+}
+
+/// Checks whether a secret exists in a structured canonical Keychain slot (never returns plaintext).
+#[tauri::command]
+pub async fn secret_has_slot(
+    vault: State<'_, KeyringVault>,
+    slot: crate::keyring::SecretSlotDescriptor,
+) -> Result<bool, DesktopHostError> {
+    let (scope, key) = slot.to_slot()?;
+    run_secret_has(vault.inner().clone(), scope, key).await
+}
+
+/// Deletes a secret from a structured canonical Keychain slot (blocks `server_profile`).
+#[tauri::command]
+pub async fn secret_delete_slot(
+    vault: State<'_, KeyringVault>,
+    slot: crate::keyring::SecretSlotDescriptor,
+) -> Result<(), DesktopHostError> {
+    if matches!(slot, crate::keyring::SecretSlotDescriptor::ServerProfile { .. }) {
+        return Err(DesktopHostError::new(
+            "desktop.forbidden_secret_scope",
+            "禁止通过 `secret_delete_slot` 删除 `server_profile` 槽位，请使用退出登录流程",
+            "Deleting `server_profile` slot via secret_delete_slot is forbidden",
+        ));
+    }
+    let (scope, key) = slot.to_slot()?;
     run_secret_delete(vault.inner().clone(), scope, key).await
 }
 
@@ -1237,10 +1304,47 @@ pub async fn secret_has(
 
 #[tauri::command]
 pub fn get_platform_info(vault: State<'_, KeyringVault>) -> Result<PlatformInfo, DesktopHostError> {
+    let status = vault.status();
     Ok(PlatformInfo {
         os: current_os_name().to_string(),
-        keyring_fallback_active: vault.is_fallback_active(),
+        keyring_fallback_active: status.fallback_active,
+        keyring_backend: status.backend,
+        keychain_locked: status.keychain_locked,
     })
+}
+
+/// Returns read-only Keychain backend diagnostics (active backend, lock state, fallback count).
+#[tauri::command]
+pub fn keyring_get_status(
+    vault: State<'_, KeyringVault>,
+) -> Result<crate::keyring::KeyringStatus, DesktopHostError> {
+    Ok(vault.status())
+}
+
+/// Attempts to migrate encrypted-file fallback secrets back into the OS Keychain.
+#[tauri::command]
+pub async fn keyring_migrate_fallback_to_os(
+    vault: State<'_, KeyringVault>,
+) -> Result<crate::keyring::VaultMigrationReport, DesktopHostError> {
+    let vault_owned = vault.inner().clone();
+    tokio::task::spawn_blocking(move || vault_owned.migrate_fallback_to_os_keyring())
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("迁移凭据回 OS 钥匙串任务异常中断：{err}"),
+                format!("Fallback-to-OS keyring migration task panicked: {err}"),
+            )
+        })?
+}
+
+/// Atomically stores an auth secret in OS Keychain under canonical `env_secret_ref` and appends
+/// the placeholder entry to the target environment JSON.
+#[tauri::command]
+pub async fn auth_secret_store_and_bind(
+    runtime: State<'_, DesktopHostRuntime>,
+    input: crate::host_runtime::AuthSecretStoreAndBindRequest,
+) -> Result<crate::host_runtime::AuthSecretStoreAndBindResponse, DesktopHostError> {
+    runtime.auth_secret_store_and_bind(input).await
 }
 
 #[tauri::command]
@@ -1803,6 +1907,14 @@ pub async fn storage_change_root(
     runtime.storage_change_root(Path::new(trimmed), migrate).await
 }
 
+/// Resets `storage_root` back to the platform default (`Documents/MengDeck`, fallback `Home/MengDeck`).
+#[tauri::command]
+pub async fn storage_reset_to_default(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<StorageStatus, DesktopHostError> {
+    runtime.storage_reset_to_default().await
+}
+
 /// Starts the unified multi-project Mock gateway (defaulting to `app_settings.unified_gateway_port`).
 #[tauri::command]
 pub async fn gateway_start(
@@ -1903,6 +2015,34 @@ pub async fn mock_project_import_legacy(
     runtime.mock_project_import_legacy(Path::new(trimmed)).await
 }
 
+/// Deletes a Mock project record (unmounting gateway/standalone listeners) and optionally removes
+/// its project directory under `<storage_root>/projects/`.
+#[tauri::command]
+pub async fn mock_project_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    project_record_id: String,
+    delete_files: bool,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&project_record_id, "项目记录 ID", "project_record_id")?;
+    runtime.mock_project_delete(trimmed, delete_files).await
+}
+
+/// Probes and returns an available localhost TCP port starting near `preferred`.
+#[tauri::command]
+pub async fn suggest_available_port(
+    preferred: Option<u16>,
+) -> Result<u16, DesktopHostError> {
+    crate::host_runtime::suggest_available_port_local(preferred)
+}
+
+/// Returns lightweight cloud-binding and dirty status summaries for active-root Mock projects.
+#[tauri::command]
+pub async fn mock_project_sync_statuses(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<crate::host_runtime::MockProjectSyncStatus>, DesktopHostError> {
+    runtime.mock_project_sync_statuses().await
+}
+
 /// Lists Personal Domain environments from `<storage_root>/environments/`.
 #[tauri::command]
 pub async fn personal_env_list(
@@ -1916,8 +2056,12 @@ pub async fn personal_env_list(
 pub async fn personal_env_save(
     runtime: State<'_, DesktopHostRuntime>,
     env: EnvironmentSpec,
+    previous_slug: Option<String>,
+    renamed_keys: Option<BTreeMap<String, String>>,
 ) -> Result<EnvironmentSpec, DesktopHostError> {
-    runtime.personal_env_save(env).await
+    runtime
+        .personal_env_save_with_migration(env, previous_slug, renamed_keys)
+        .await
 }
 
 /// Deletes a Personal Domain environment by slug.
@@ -1943,8 +2087,12 @@ pub async fn personal_bank_set_list(
 pub async fn personal_bank_set_save(
     runtime: State<'_, DesktopHostRuntime>,
     set: BankVariableSetSpec,
+    previous_slug: Option<String>,
+    renamed_keys: Option<BTreeMap<String, String>>,
 ) -> Result<BankVariableSetSpec, DesktopHostError> {
-    runtime.personal_bank_set_save(set).await
+    runtime
+        .personal_bank_set_save_with_migration(set, previous_slug, renamed_keys)
+        .await
 }
 
 /// Deletes a Personal Domain Data Bank variable set (forbidding deletion of `global`).
@@ -2004,6 +2152,66 @@ pub async fn personal_request_delete(
 ) -> Result<bool, DesktopHostError> {
     let trimmed = require_non_empty_arg(&id, "个人请求 ID", "id")?;
     runtime.personal_request_delete(trimmed).await
+}
+
+/// Validates and persists Personal Domain request directories (`requests/collection.json`).
+#[tauri::command]
+pub async fn personal_request_save_directories(
+    runtime: State<'_, DesktopHostRuntime>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime.personal_request_save_directories(directories).await
+}
+
+/// Batch-saves Personal Domain requests (updating `sort_order` / `directory_path`) and
+/// `directories` without deleting unlisted or corrupted `.req.json` files.
+#[tauri::command]
+pub async fn personal_request_save_batch(
+    runtime: State<'_, DesktopHostRuntime>,
+    requests: Vec<SavedRequestSpec>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime
+        .personal_request_save_batch(requests, directories)
+        .await
+}
+
+/// Creates a Personal Domain request directory under `<storage_root>/requests/`.
+#[tauri::command]
+pub async fn personal_request_directory_create(
+    runtime: State<'_, DesktopHostRuntime>,
+    path: String,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&path, "请求目录路径", "path")?;
+    runtime.personal_request_directory_create(trimmed).await
+}
+
+/// Renames a Personal Domain request directory and rewrites `directory_path` on its requests.
+#[tauri::command]
+pub async fn personal_request_directory_rename(
+    runtime: State<'_, DesktopHostRuntime>,
+    old_path: String,
+    new_path: String,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let old_trimmed = require_non_empty_arg(&old_path, "原目录路径", "old_path")?;
+    let new_trimmed = require_non_empty_arg(&new_path, "新目录路径", "new_path")?;
+    runtime
+        .personal_request_directory_rename(old_trimmed, new_trimmed)
+        .await
+}
+
+/// Deletes a Personal Domain request directory (moves requests to parent when `delete_requests` is
+/// omitted/`false`; deletes only managed `.req.json` files strictly inside `requests/` when `true`).
+#[tauri::command]
+pub async fn personal_request_directory_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    path: String,
+    delete_requests: Option<bool>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&path, "请求目录路径", "path")?;
+    runtime
+        .personal_request_directory_delete(trimmed, delete_requests.unwrap_or(false))
+        .await
 }
 
 /// Lists all saved Team Server profiles (zero plaintext tokens).
@@ -2106,6 +2314,14 @@ pub async fn local_project_publish(
 ) -> Result<MockProjectSummary, DesktopHostError> {
     let trimmed = require_non_empty_arg(&project_id, "Mock 项目 ID", "project_id")?;
     runtime.local_project_publish(trimmed).await
+}
+
+/// Pulls remote Personal Space and applies conflict-free 3-way merge to disk.
+#[tauri::command]
+pub async fn personal_sync_apply_pull(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<crate::server_auth::PersonalSyncApplyPullResponse, DesktopHostError> {
+    runtime.personal_sync_apply_pull().await
 }
 
 /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against disk.

@@ -8,6 +8,7 @@ pub mod host_runtime;
 pub mod keyring;
 pub mod load_worker;
 pub mod menu;
+pub mod personal_commands;
 pub mod personal_domain;
 pub mod process_util;
 pub mod runtime_db;
@@ -42,6 +43,9 @@ pub const EVENT_MOCK_TRAFFIC: &str = "mock:traffic";
 
 /// Event name emitted to frontend listeners when external disk changes trigger workspace reload.
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace:changed";
+
+/// Event name emitted to frontend listeners when the unified storage root changes.
+pub const EVENT_STORAGE_ROOT_CHANGED: &str = "storage:root-changed";
 
 const EVENT_FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -437,8 +441,8 @@ fn spawn_host_event_forwarders(
 
     let mut reload_rx = runtime.subscribe_workspace_reloads();
     let mut reload_shutdown_rx = shutdown_guard.subscribe_events_shutdown();
-    let app_reload = app;
-    let runtime_reload = runtime;
+    let app_reload = app.clone();
+    let runtime_reload = runtime.clone();
     let tray_reload = tray;
     let guard_reload = shutdown_guard.clone();
 
@@ -472,6 +476,31 @@ fn spawn_host_event_forwarders(
         }
     });
     shutdown_guard.register_forwarder_task(reload_task);
+
+    let mut storage_rx = runtime.subscribe_storage_root_changes();
+    let mut storage_shutdown_rx = shutdown_guard.subscribe_events_shutdown();
+    let storage_task = tauri::async_runtime::handle().inner().spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = storage_shutdown_rx.changed() => {
+                    if changed.is_err() || *storage_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                recv = storage_rx.recv() => {
+                    match recv {
+                        Ok(status) => {
+                            let _ = app.emit(EVENT_STORAGE_ROOT_CHANGED, &status);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    shutdown_guard.register_forwarder_task(storage_task);
 }
 
 pub fn run() {
@@ -533,7 +562,20 @@ pub fn run() {
             let (keyring_vault, host_runtime, load_worker, capture_manager) =
                 tauri::async_runtime::block_on(async {
                     let vault = KeyringVault::with_data_dir(data_dir.clone());
+                    let vault_probe = vault.clone();
+                    let _ = tokio::task::spawn_blocking(move || vault_probe.probe_os_backend()).await;
                     let db = RuntimeDb::open(&data_dir.join("runtime.db")).await?;
+                    if let Ok(profiles) = db.list_server_profiles().await {
+                        let profile_ids: Vec<String> =
+                            profiles.into_iter().map(|p| p.id).collect();
+                        if !profile_ids.is_empty() {
+                            let vault_mig = vault.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                vault_mig.migrate_legacy_server_profiles(&profile_ids)
+                            })
+                            .await;
+                        }
+                    }
                     let capture_store = CaptureStore::init(db.pool().clone()).await?;
                     let ca = Arc::new(MitmCaManager::with_data_dir(&data_dir));
                     let capture_mgr = CaptureManager::new(
@@ -632,6 +674,12 @@ pub fn run() {
             commands::secret_delete,
             commands::secret_list_keys,
             commands::secret_has,
+            commands::secret_set_slot,
+            commands::secret_has_slot,
+            commands::secret_delete_slot,
+            commands::keyring_get_status,
+            commands::keyring_migrate_fallback_to_os,
+            commands::auth_secret_store_and_bind,
             // Platform, Window, Dialog & Tray
             commands::get_platform_info,
             commands::set_window_theme_bg,
@@ -691,6 +739,7 @@ pub fn run() {
             // Storage Root, Unified Multi-Project Gateway & Personal Domain
             commands::storage_get_status,
             commands::storage_change_root,
+            commands::storage_reset_to_default,
             commands::gateway_start,
             commands::gateway_stop,
             commands::gateway_status,
@@ -700,6 +749,9 @@ pub fn run() {
             commands::mock_project_toggle_gateway,
             commands::mock_project_set_standalone,
             commands::mock_project_import_legacy,
+            commands::mock_project_delete,
+            commands::suggest_available_port,
+            commands::mock_project_sync_statuses,
             commands::personal_env_list,
             commands::personal_env_save,
             commands::personal_env_delete,
@@ -707,9 +759,18 @@ pub fn run() {
             commands::personal_bank_set_save,
             commands::personal_bank_set_delete,
             commands::personal_bank_op_run,
+            personal_commands::personal_bank_datasource_list,
+            personal_commands::personal_bank_datasource_save,
+            personal_commands::personal_bank_datasource_delete,
+            personal_commands::personal_bank_datasource_test,
             commands::personal_request_list,
             commands::personal_request_save,
             commands::personal_request_delete,
+            commands::personal_request_save_directories,
+            commands::personal_request_save_batch,
+            commands::personal_request_directory_create,
+            commands::personal_request_directory_rename,
+            commands::personal_request_directory_delete,
             // Team Server Auth, Multi-Server Profiles, Cloud Projects & Personal Sync
             commands::server_profile_list,
             commands::server_profile_activate,
@@ -723,6 +784,7 @@ pub fn run() {
             commands::cloud_project_pull,
             commands::local_project_publish,
             commands::personal_sync_pull_plan,
+            commands::personal_sync_apply_pull,
             commands::personal_sync_commit_push,
         ])
         .build(tauri::generate_context!())

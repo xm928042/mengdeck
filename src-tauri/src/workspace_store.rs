@@ -403,6 +403,34 @@ impl SavedRequestSpec {
             body_mode,
             body: opt_non_empty(&self.body_text),
             binary_file_path: opt_non_empty(&self.binary_file_path),
+            graphql_query: opt_non_empty(&self.graphql_query),
+            graphql_variables: opt_non_empty(&self.graphql_variables)
+                .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
+            grpc_message_json: opt_non_empty(&self.grpc_message_json),
+            grpc_metadata: self
+                .grpc_metadata
+                .iter()
+                .filter(|kv| kv.enabled)
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect(),
+            ws_send_text: opt_non_empty(&self.ws_send_text),
+            multipart_fields: self
+                .multipart_fields
+                .iter()
+                .filter_map(|f| serde_json::to_value(f).ok())
+                .collect(),
+            path_params: self
+                .path_params
+                .iter()
+                .filter(|kv| kv.enabled)
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect(),
+            extract_rules: self
+                .extract_rules
+                .iter()
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect(),
+            settings: serde_json::to_value(&self.settings).ok(),
             auth: ProtocolRequestAuthSpec {
                 kind: auth_kind,
                 token: opt_non_empty(&self.auth.token),
@@ -1108,14 +1136,7 @@ pub fn ensure_workspace_gitignore(
 /// Returns the built-in `"global"` Data Bank variable set (`is_builtin: true`).
 #[must_use]
 pub fn default_global_bank_set() -> BankVariableSetSpec {
-    BankVariableSetSpec {
-        slug: "global".to_string(),
-        name: "Global".to_string(),
-        description: String::new(),
-        is_builtin: true,
-        variables: Vec::new(),
-        operations: Vec::new(),
-    }
+    simmock_protocol::builtin_global_set_spec()
 }
 
 /// Ensures `bank/sets/global.set.json` exists inside `root` without overwriting an existing file.
@@ -1470,6 +1491,18 @@ pub fn save_workspace_with_options(
         let _ = sanitize_logical_directory_segments(dir)?;
     }
     for api in &project.apis {
+        let trimmed_path = api.path.trim();
+        if trimmed_path == "/mock" || trimmed_path.starts_with("/mock/") {
+            return Err(DesktopHostError::new(
+                "desktop.reserved_mock_prefix",
+                format!(
+                    "接口路径 `{trimmed_path}` 不能以系统保留前缀 `/mock/` 开头（统一网关会自动挂载 `/mock/{{slug}}`）"
+                ),
+                format!(
+                    "API path `{trimmed_path}` cannot start with reserved prefix `/mock/` (unified gateway prepends `/mock/{{slug}}`)"
+                ),
+            ));
+        }
         planned_api_dirs.push(sanitize_logical_directory_segments(&api.directory_path)?);
     }
     for asset in &project.assets_manifest {
@@ -1856,6 +1889,71 @@ pub fn save_workspace_requests(
 
     if allow_delete_unlisted {
         cleanup_stale_request_tree(&requests_dir, &written_files, tracker)?;
+    }
+    Ok(())
+}
+
+/// Validates, deduplicates, and atomically writes `requests/collection.json`.
+pub(crate) fn save_request_directories_manifest(
+    root: &Path,
+    directories: &[String],
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<Vec<String>, DesktopHostError> {
+    let mut normalized_dirs = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    for dir in directories {
+        let segs = sanitize_logical_directory_segments(dir)?;
+        if segs.is_empty() {
+            continue;
+        }
+        let joined = segs.join("/");
+        if seen_dirs.insert(joined.clone()) {
+            normalized_dirs.push(joined);
+        }
+    }
+    ensure_dir_all_tracked(root, tracker)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+    let requests_dir = resolve_safe_workspace_path(&canonical_root, "requests")?;
+    ensure_dir_all_tracked(&requests_dir, tracker)?;
+    let manifest_path = resolve_safe_workspace_path(&canonical_root, "requests/collection.json")?;
+    let collection_manifest = RequestCollectionManifest {
+        directories: normalized_dirs.clone(),
+    };
+    atomic_write_bytes(
+        &manifest_path,
+        to_pretty_json_deterministic(&collection_manifest)?.as_bytes(),
+        tracker,
+    )?;
+    Ok(normalized_dirs)
+}
+
+/// Validates a batch of saved requests (unique non-empty IDs, safe directory paths, zero plaintext
+/// secrets) before any disk mutation occurs.
+pub(crate) fn validate_saved_request_batch(
+    requests: &[SavedRequestSpec],
+) -> Result<(), DesktopHostError> {
+    let mut seen_ids = HashSet::new();
+    for (idx, req) in requests.iter().enumerate() {
+        let trimmed_id = req.id.trim();
+        if trimmed_id.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                format!("第 {} 条 API 请求缺少有效的 id", idx + 1),
+                format!("Saved request at index {idx} is missing a non-empty id"),
+            ));
+        }
+        if !seen_ids.insert(trimmed_id.to_string()) {
+            return Err(DesktopHostError::invalid_input(
+                format!("检测到重复的请求 id `{trimmed_id}`"),
+                format!("Duplicate saved request id `{trimmed_id}`"),
+            ));
+        }
+        let _ = sanitize_logical_directory_segments(&req.directory_path)?;
+        let display_rel = if req.name.trim().is_empty() {
+            format!("requests/{trimmed_id}.req.json")
+        } else {
+            format!("requests/{} ({trimmed_id})", req.name.trim())
+        };
+        validate_saved_request_secrets(req, &display_rel)?;
     }
     Ok(())
 }
@@ -3554,8 +3652,47 @@ pub fn validate_saved_request_secrets(
     Ok(())
 }
 
+/// Detects raw `smp_`/`smu_` token literals of length >= 14 (prefix + >=10 token chars containing
+/// at least one digit) in addition to `simmock-protocol`'s `>= 44` check so pasted or truncated
+/// tokens never hit plain-text disk without false-positiving on prose identifiers.
+fn contains_desktop_prefixed_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_tok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let prefix_ok =
+            (&bytes[i..i + 4] == b"smp_" || &bytes[i..i + 4] == b"smu_")
+                && (i == 0 || !is_tok(bytes[i - 1]));
+        if prefix_ok {
+            let mut end = i + 4;
+            while end < bytes.len() && is_tok(bytes[end]) {
+                end += 1;
+            }
+            let body = &bytes[i + 4..end];
+            if body.len() >= 10 && body.iter().any(u8::is_ascii_digit) {
+                return true;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn contains_desktop_prefixed_token_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(s) => contains_desktop_prefixed_token(s),
+        Value::Array(items) => items.iter().any(contains_desktop_prefixed_token_in_json),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            contains_desktop_prefixed_token(k) || contains_desktop_prefixed_token_in_json(v)
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -> Result<(), DesktopHostError> {
-    if contains_smp_or_smu_token_in_json(value) {
+    if contains_smp_or_smu_token_in_json(value) || contains_desktop_prefixed_token_in_json(value) {
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
             format!(
@@ -3570,7 +3707,7 @@ pub(crate) fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -
 }
 
 fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), DesktopHostError> {
-    if contains_smp_or_smu_token_in_str(text) {
+    if contains_smp_or_smu_token_in_str(text) || contains_desktop_prefixed_token(text) {
         return Err(DesktopHostError::new(
             "protocol.secret_plaintext_forbidden",
             format!(
@@ -3584,7 +3721,7 @@ fn validate_no_smp_tokens_in_str(text: &str, display_rel: &str) -> Result<(), De
     Ok(())
 }
 
-fn sanitize_logical_directory_segments(directory_path: &str) -> Result<Vec<String>, DesktopHostError> {
+pub(crate) fn sanitize_logical_directory_segments(directory_path: &str) -> Result<Vec<String>, DesktopHostError> {
     if directory_path.contains('\0') || directory_path.contains('\\') {
         return Err(invalid_workspace_path_error(
             format!("非法的接口目录路径 `{directory_path}`：禁止反斜杠或 NUL 字符"),
@@ -4173,6 +4310,7 @@ mod tests {
                         extract: Vec::new(),
                         assertions: Vec::new(),
                         target_set_slug: None,
+                        operation_set_slug: None,
                     }],
                     post_steps: Vec::new(),
                     grpc: None,
@@ -4467,6 +4605,7 @@ mod tests {
                             value: Some("CNY".to_string()),
                             is_secret: false,
                             source: "manual".to_string(),
+                            description: None,
                         },
                         BankVariableSpec {
                             key: "signing_secret".to_string(),
@@ -4474,6 +4613,7 @@ mod tests {
                             value: None,
                             is_secret: true,
                             source: "manual".to_string(),
+                            description: None,
                         },
                     ],
                     operations: vec![BankOperationSpec {
@@ -4514,6 +4654,7 @@ mod tests {
                     extract: Vec::new(),
                     assertions: Vec::new(),
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
                 main_steps: vec![ScenarioStepSpec {
                     id: "main-create".to_string(),
@@ -4536,6 +4677,7 @@ mod tests {
                         expected: Some(json!(201)),
                     }],
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
                 teardown_steps: vec![ScenarioStepSpec {
                     id: "teardown-wait".to_string(),
@@ -4549,6 +4691,7 @@ mod tests {
                     extract: Vec::new(),
                     assertions: Vec::new(),
                     target_set_slug: None,
+                    operation_set_slug: None,
                 }],
             }],
             load_plans: vec![LoadPlanSpec {
@@ -5376,7 +5519,7 @@ mod tests {
         }];
         let err = save_workspace_requests(&root, &[bad_auth], &[], None, false)
             .expect_err("must reject raw Bearer token");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 2. Raw X-Api-Key literal.
         let mut bad_apikey = make_saved_request("req-bad-key", "Bad Key", ProtocolKind::Http);
@@ -5388,14 +5531,14 @@ mod tests {
         }];
         let err = save_workspace_requests(&root, &[bad_apikey], &[], None, false)
             .expect_err("must reject raw X-Api-Key");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 3. Raw smp_ token in body.
         let mut bad_smp = make_saved_request("req-bad-smp", "Bad SMP", ProtocolKind::Http);
         bad_smp.body_text = r#"{"token":"smp_live_123456"}"#.to_string();
         let err = save_workspace_requests(&root, &[bad_smp], &[], None, false)
             .expect_err("must reject raw smp_ token");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 4. PEM private key in body.
         let mut bad_pem = make_saved_request("req-bad-pem", "Bad PEM", ProtocolKind::Http);
@@ -5403,7 +5546,7 @@ mod tests {
             .to_string();
         let err = save_workspace_requests(&root, &[bad_pem], &[], None, false)
             .expect_err("must reject PEM private key");
-        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
 
         // 5. Templated placeholders (${vars.*} and {{ vars.* }}) are allowed.
         let clean = make_saved_request("req-clean", "Clean Templated", ProtocolKind::Http);
@@ -5864,6 +6007,7 @@ mod tests {
                 value: Some("plaintext-secret".to_string()),
                 is_secret: true,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: Vec::new(),
         };
@@ -5895,6 +6039,7 @@ mod tests {
                 value: Some("ORD-100".to_string()),
                 is_secret: false,
                 source: "manual".to_string(),
+                description: None,
             }],
             operations: Vec::new(),
         };
@@ -5991,6 +6136,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: Some("global".to_string()),
+            operation_set_slug: None,
         }];
         req.post_steps = vec![ScenarioStepSpec {
             id: "post-step".to_string(),
@@ -6004,6 +6150,7 @@ mod tests {
             extract: Vec::new(),
             assertions: Vec::new(),
             target_set_slug: None,
+            operation_set_slug: None,
         }];
         save_workspace_requests(&root, &[req.clone()], &[], None, false).expect("save request with steps");
         let with_req = load_workspace(&root).expect("load with request");
