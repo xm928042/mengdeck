@@ -6,11 +6,8 @@ import {
   Copy,
   Layers,
   Plus,
-  Radar,
   RefreshCw,
   Send,
-  Server,
-  Zap,
 } from 'lucide-vue-next'
 import CaptureCertGuideModal from './components/capture/CaptureCertGuideModal.vue'
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
@@ -31,6 +28,7 @@ import SettingsModal from './components/modals/SettingsModal.vue'
 import ScenarioWorkbenchPane from './components/scenarios/ScenarioWorkbenchPane.vue'
 import SyncWorkbenchPane from './components/sync/SyncWorkbenchPane.vue'
 import ActivityRail from './components/workbench/ActivityRail.vue'
+import HomeWelcomePane from './components/workbench/HomeWelcomePane.vue'
 import DesktopWindowBar from './components/workbench/DesktopWindowBar.vue'
 import RequestCollectionSidebar from './components/workbench/RequestCollectionSidebar.vue'
 import StatusBar from './components/workbench/StatusBar.vue'
@@ -128,7 +126,6 @@ watch(
   },
 )
 
-const welcomeError = ref('')
 const reloadingExternal = ref(false)
 const clientPlatform = ref<PlatformOS>(detectClientPlatform())
 
@@ -397,14 +394,25 @@ function handleCopyFromMockInEmptyState(): void {
 }
 
 async function handleOpenLocalFolder(): Promise<void> {
-  welcomeError.value = ''
   if (!isTauriRuntime()) {
-    welcomeError.value = t('workbench.browserPreviewPickFolderHint')
+    undoHistory.showUndoToast('danger', t('workbench.browserPreviewPickFolderHint'), 4000)
     return
   }
   try {
     const picked = await hostClient.pickFolder()
     if (!picked) return
+    if (
+      workspace.hasUnsavedChanges &&
+      !(await workbench.requestConfirm({
+        title: t('workbench.workspaceSelect'),
+        message: t('workbench.confirmDiscardUnsavedSwitch'),
+        detail: picked,
+        confirmText: t('confirm.confirmAction'),
+        tone: 'warning',
+      }))
+    ) {
+      return
+    }
     const prevWorkspaceId = workspace.activeWorkspaceId
     const snap = await workspace.openWorkspace(picked)
     if (snap) {
@@ -413,10 +421,10 @@ async function handleOpenLocalFolder(): Promise<void> {
       }
       workbench.setActiveModule('api_caller')
     } else if (workspace.lastError) {
-      welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
+      undoHistory.showUndoToast('danger', formatHostError(workspace.lastError, workbench.locale), 4000)
     }
   } catch (err: unknown) {
-    welcomeError.value = formatHostError(err, workbench.locale)
+    undoHistory.showUndoToast('danger', formatHostError(err, workbench.locale), 4000)
   }
 }
 
@@ -1014,54 +1022,7 @@ function badgeForRequest(req: SavedRequestSpec) {
 
       <main class="sm-workbench-main" data-testid="workbench-main">
         <!-- Home / Welcome Screen (explicit home view, or cold start with no active workspace & tabs) -->
-        <section
-          v-if="workbench.homePageOpen || showWelcome"
-          class="welcome-pane sm-scroll"
-          data-testid="welcome-pane"
-        >
-          <div class="welcome-card">
-            <div class="welcome-badge">
-              <Layers :size="24" />
-            </div>
-            <h1 class="welcome-title">{{ t('workbench.workspaceEmptyTitle') }}</h1>
-            <p class="welcome-desc">{{ t('workbench.workspaceEmptyDesc') }}</p>
-
-            <div v-if="welcomeError" class="sm-alert sm-alert--danger welcome-error">
-              <AlertTriangle :size="14" />
-              <span>{{ welcomeError }}</span>
-            </div>
-
-            <div class="welcome-actions">
-              <button
-                type="button"
-                class="sm-btn sm-btn--primary"
-                data-testid="welcome-quick-request"
-                @click="workbench.setActiveModule('api_caller'); tabs.openQuickRequestTab('http')"
-              >
-                <Zap :size="14" />
-                <span>{{ t('workbench.welcomeQuickRequestBtn') }}</span>
-              </button>
-              <button
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-open-mock-hub"
-                @click="mockProjects.backToHub(); workbench.setActiveModule('mock_service')"
-              >
-                <Server :size="14" />
-                <span>{{ t('workbench.welcomeOpenMockBtn') }}</span>
-              </button>
-              <button
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-traffic-capture"
-                @click="workbench.setActiveModule('traffic_capture')"
-              >
-                <Radar :size="14" />
-                <span>{{ t('workbench.welcomeTrafficCaptureBtn') }}</span>
-              </button>
-            </div>
-          </div>
-        </section>
+        <HomeWelcomePane v-if="workbench.homePageOpen || showWelcome" />
 
         <!-- Three-Way Sync & Conflict Diff Workbench -->
         <SyncWorkbenchPane v-else-if="workbench.activeModule === 'sync'" />
@@ -1257,7 +1218,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   flex-shrink: 0;
 }
 
-.welcome-pane,
 .workspace-empty-pane {
   flex: 1 1 auto;
   min-height: 0;
@@ -1268,7 +1228,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   background: var(--sm-wb-bg);
 }
 
-.welcome-card,
 .workspace-empty-card {
   width: 100%;
   max-width: 620px;
@@ -1283,19 +1242,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   gap: 12px;
 }
 
-.welcome-badge {
-  width: 48px;
-  height: 48px;
-  border-radius: var(--sm-wb-radius-lg);
-  background: var(--sm-wb-accent-soft);
-  border: 1px solid var(--sm-wb-accent-border);
-  color: var(--sm-wb-accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.welcome-title,
 .empty-title {
   margin: 0;
   font-size: 18px;
@@ -1303,7 +1249,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   color: var(--sm-wb-text);
 }
 
-.welcome-desc,
 .empty-desc {
   margin: 0;
   max-width: 480px;
@@ -1312,12 +1257,6 @@ function badgeForRequest(req: SavedRequestSpec) {
   color: var(--sm-wb-text-secondary);
 }
 
-.welcome-error {
-  width: 100%;
-  text-align: left;
-}
-
-.welcome-actions,
 .empty-secondary-actions {
   display: flex;
   flex-wrap: wrap;
