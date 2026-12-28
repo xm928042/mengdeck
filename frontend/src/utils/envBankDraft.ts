@@ -174,11 +174,6 @@ export function buildDatasourceSecretSlot(params: {
   }
 }
 
-/** @deprecated Legacy flat `bank` slot — use `buildBankSetSecretSlot` + `secret_set_slot`. */
-export function bankVarSecretScope(): string {
-  return 'bank'
-}
-
 /** Matches `keyring::bank_set_slot` (`bank-set/<slug>`) on the Rust host. */
 export function bankSetSecretScope(setSlug: string): string {
   const clean = setSlug.trim() || 'global'

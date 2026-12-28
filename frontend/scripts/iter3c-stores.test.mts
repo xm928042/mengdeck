@@ -27,7 +27,9 @@ import type {
 } from '../src/types/host.ts'
 import { createDefaultApiSpec, createDefaultScenarioStep } from '../src/utils/apiDraft.ts'
 import {
-  bankVarSecretScope,
+  bankSetSecretScope,
+  buildBankSetSecretSlot,
+  buildEnvSecretSlot,
   createDefaultBankOperation,
   createDefaultBankVariable,
   createDefaultDataSource,
@@ -248,7 +250,16 @@ test('envBankDraft validates slugs/keys, ports, defaults, and Keyring scope/ref 
   assert.equal(redisOp.redis_command, 'GET')
 
   assert.equal(envSecretScope('team-staging'), 'env/team-staging')
-  assert.equal(bankVarSecretScope(), 'bank')
+  assert.equal(bankSetSecretScope('checkout'), 'bank-set/checkout')
+  assert.equal(bankSetSecretScope(''), 'bank-set/global')
+  assert.deepEqual(
+    buildBankSetSecretSlot({ domain: 'personal', setSlug: 'checkout', varKey: 'API_TOKEN' }),
+    { kind: 'bank_set', domain: 'personal', set_slug: 'checkout', var_key: 'API_TOKEN' },
+  )
+  assert.deepEqual(
+    buildEnvSecretSlot({ domain: 'project', projectCode: 'orders', envSlug: 'staging', varKey: 'SECRET_KEY' }),
+    { kind: 'env', domain: 'project', project_code: 'orders', env_slug: 'staging', var_key: 'SECRET_KEY' },
+  )
   assert.equal(defaultDatasourceSecretRef('pg_main'), 'keychain://simmock/bank/pg_main/password')
   assert.equal(defaultSyncTokenSecretRef('payments'), 'keychain://simmock/server-sync/payments')
   assert.equal(defaultSyncTokenSecretRef(''), 'keychain://simmock/server-sync/default')

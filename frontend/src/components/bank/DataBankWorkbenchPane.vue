@@ -134,8 +134,6 @@ const opTypeOptions = computed<SmSelectOption[]>(() => [
 // Active Sets & Datasources
 // =============================================================================
 
-type BankVariableWithDesc = BankVariableSpec & { description?: string | null }
-
 const datasources = computed<DataSourceSpec[]>(() =>
   isPersonalMode.value ? bank.personalDatasources : workspace.activeBank.datasources,
 )
@@ -801,8 +799,8 @@ const draftVarSymbolError = computed<string>(() => {
   return isValidBankVarSymbol(trimmed) ? '' : t('bank.varSymbolInvalid')
 })
 
-const selectedVariable = computed<BankVariableWithDesc | null>(() => {
-  const list = selectedSetVariables.value as BankVariableWithDesc[]
+const selectedVariable = computed<BankVariableSpec | null>(() => {
+  const list = selectedSetVariables.value
   if (list.length === 0) return null
   if (selectedVarKey.value) {
     const found = list.find((v) => v.key === selectedVarKey.value)
@@ -846,7 +844,7 @@ function wipeVarSecretBuffer(): void {
   varSecretInput.value = ''
 }
 
-function loadVariableIntoEditor(v: BankVariableWithDesc | null): void {
+function loadVariableIntoEditor(v: BankVariableSpec | null): void {
   wipeVarSecretBuffer()
   varNotice.value = ''
   varError.value = ''
@@ -929,7 +927,7 @@ async function handleSaveVariable(): Promise<void> {
   }
 
   // Strictly normalize secrets: never write value: "" for an existing or newly flagged secret.
-  const normalized: BankVariableWithDesc = {
+  const normalized: BankVariableSpec = {
     ...normalizeBankVariableForSave(existingByKey, {
       key: cleanKey,
       name: draftVarName.value.trim() || cleanKey,
