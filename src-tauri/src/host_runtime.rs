@@ -5036,6 +5036,7 @@ impl DesktopHostRuntime {
         &self,
         code: &str,
         name: &str,
+        description: Option<String>,
         base_path: Option<String>,
         default_port: Option<u16>,
         standalone_port: Option<u16>,
@@ -5083,6 +5084,7 @@ impl DesktopHostRuntime {
             default_port.unwrap_or(DEFAULT_UNIFIED_GATEWAY_PORT),
         );
         project.project.code = valid_code.clone();
+        project.project.description = description.unwrap_or_default().trim().to_string();
         if let Some(bp) = base_path.map(|s| s.trim().to_string()) {
             project.project.base_path = bp;
         }
@@ -12672,11 +12674,11 @@ service Greeter {
         let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
 
         let proj_a = runtime
-            .mock_project_create("proj_a", "Project A", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_a", "Project A", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_a");
         let proj_b = runtime
-            .mock_project_create("proj_b", "Project B", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_b", "Project B", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_b");
 
@@ -12830,11 +12832,11 @@ service Greeter {
         let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
 
         let proj_a = runtime
-            .mock_project_create("proj_a", "Project A", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_a", "Project A", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_a");
         let proj_b = runtime
-            .mock_project_create("proj_b", "Project B", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_b", "Project B", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_b");
 
@@ -13137,7 +13139,7 @@ service Greeter {
 
         // Mock project rule referencing ${vars.personal_only.secret_name} cannot read personal set.
         let proj_iso = runtime
-            .mock_project_create("proj_iso", "Iso", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_iso", "Iso", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_iso");
         write_simple_http_mock_project(
@@ -13317,7 +13319,7 @@ service Greeter {
 
         // 2. Mock gateway requests strictly run with allow_persistent_writeback = false.
         let proj_mock = runtime
-            .mock_project_create("proj_mem", "Mem", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_mem", "Mem", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_mem");
         let proj_root = storage_root.join(&proj_mock.record.relative_path);
@@ -13494,7 +13496,7 @@ service Greeter {
         let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
 
         let proj = runtime
-            .mock_project_create("proj_h2", "H2 gRPC", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_h2", "H2 gRPC", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_h2");
         let proj_root = storage_root.join(&proj.record.relative_path);
@@ -13659,7 +13661,7 @@ service Greeter {
         let (dir, runtime, storage_root) = setup_runtime_with_storage().await;
 
         let proj = runtime
-            .mock_project_create("proj_mv", "Move", Some("/api".to_string()), None, None, None)
+            .mock_project_create("proj_mv", "Move", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create proj_mv");
         write_simple_http_mock_project(
@@ -14339,7 +14341,7 @@ service Greeter {
 
         // Seed project and personal sync baseline in root_a.
         runtime
-            .mock_project_create("alpha_a", "Alpha A", Some("/api".to_string()), None, None, None)
+            .mock_project_create("alpha_a", "Alpha A", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create alpha_a");
         runtime
@@ -14797,13 +14799,42 @@ service Greeter {
 
         // Create two projects with identical project_code -> distinct local_route_slugs!
         let p1 = runtime
-            .mock_project_create("dup-code", "Dup One", Some("/api".to_string()), None, None, None)
+            .mock_project_create(
+                "dup-code",
+                "Dup One",
+                Some("  Order mock service  ".to_string()),
+                Some("/api".to_string()),
+                None,
+                None,
+                None,
+            )
             .await
             .expect("create p1");
         let p2 = runtime
-            .mock_project_create("dup-code", "Dup Two", Some("/api".to_string()), None, None, None)
+            .mock_project_create("dup-code", "Dup Two", None, Some("/api".to_string()), None, None, None)
             .await
             .expect("create p2");
+        let p1_manifest_raw = std::fs::read_to_string(
+            storage_root
+                .join(&p1.record.relative_path)
+                .join("simmock.project.json"),
+        )
+        .expect("read p1 manifest");
+        let p1_manifest: serde_json::Value =
+            serde_json::from_str(&p1_manifest_raw).expect("parse p1 manifest");
+        assert_eq!(
+            p1_manifest["project"]["description"].as_str(),
+            Some("Order mock service")
+        );
+        let p2_manifest_raw = std::fs::read_to_string(
+            storage_root
+                .join(&p2.record.relative_path)
+                .join("simmock.project.json"),
+        )
+        .expect("read p2 manifest");
+        let p2_manifest: serde_json::Value =
+            serde_json::from_str(&p2_manifest_raw).expect("parse p2 manifest");
+        assert_eq!(p2_manifest["project"]["description"].as_str(), Some(""));
         assert_eq!(p1.record.local_route_slug, "dup-code");
         assert!(p2.record.local_route_slug.starts_with("dup-code-"));
         assert_ne!(p1.record.local_route_slug, p2.record.local_route_slug);
@@ -14858,7 +14889,7 @@ service Greeter {
         let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("occupy port");
         let busy_port = occupied.local_addr().unwrap().port();
         let conflict = runtime
-            .mock_project_create("kept-dir", "Kept", None, None, Some(busy_port), Some(false))
+            .mock_project_create("kept-dir", "Kept", None, None, None, Some(busy_port), Some(false))
             .await
             .expect_err("busy port returns conflict error");
         assert_eq!(conflict.code, "desktop.port_in_use");

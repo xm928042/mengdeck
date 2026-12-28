@@ -4328,6 +4328,8 @@ export function createBrowserDemoTransport(): HostTransport {
         const project = buildDemoProject()
         project.project.code = code
         project.project.name = name
+        project.project.description =
+          typeof args.description === 'string' ? args.description.trim() : ''
         project.project.base_path = typeof args.basePath === 'string' ? args.basePath.trim() : ''
         project.apis = []
         const now = nowUtcIso()
@@ -5840,6 +5842,7 @@ export class HostClient {
     return this.invoke<MockProjectSummary>(HOST_IPC_COMMANDS.mockProjectCreate, {
       code: params.code,
       name: params.name,
+      description: params.description?.trim() || null,
       basePath: params.basePath ?? null,
       defaultPort: params.defaultPort ?? null,
       standalonePort: params.standalonePort ?? null,

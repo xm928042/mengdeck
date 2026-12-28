@@ -1510,6 +1510,7 @@ export interface PersonalDatasourcesSnapshot {
 export interface MockProjectCreateParams {
   code: string
   name: string
+  description?: string | null
   basePath?: string | null
   defaultPort?: number | null
   standalonePort?: number | null

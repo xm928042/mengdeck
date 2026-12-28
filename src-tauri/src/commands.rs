@@ -1959,10 +1959,12 @@ pub async fn mock_project_list(
 
 /// Creates a new isolated Mock project under `<storage_root>/projects/`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn mock_project_create(
     runtime: State<'_, DesktopHostRuntime>,
     code: String,
     name: String,
+    description: Option<String>,
     base_path: Option<String>,
     default_port: Option<u16>,
     standalone_port: Option<u16>,
@@ -1972,6 +1974,7 @@ pub async fn mock_project_create(
         .mock_project_create(
             &code,
             &name,
+            description,
             base_path,
             default_port,
             standalone_port,

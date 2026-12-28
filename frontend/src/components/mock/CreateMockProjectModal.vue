@@ -94,6 +94,7 @@ async function handleSubmit(): Promise<void> {
     const created = await mockProjects.createProject({
       code: trimmedCode,
       name: name.value.trim() || trimmedCode,
+      description: description.value.trim() || null,
       basePath: basePath.value.trim() || null,
       standalonePort: portCheck.port,
       standaloneKeepPrefix: standaloneKeepPrefix.value,
