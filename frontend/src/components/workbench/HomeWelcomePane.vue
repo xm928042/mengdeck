@@ -3,13 +3,13 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   ChevronRight,
-  FolderGit2,
   FolderOpen,
-  Layers,
-  Plus,
-  Radar,
+  Package,
+  Play,
+  Radio,
+  Send,
   Server,
-  Zap,
+  Square,
 } from 'lucide-vue-next'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
@@ -35,11 +35,8 @@ const tabs = useTabsStore()
 const undoHistory = useUndoHistoryStore()
 
 const shortcutNew = computed(() => formatShortcut('N'))
-const shortcutPalette = computed(() => formatShortcut('K'))
-const shortcutOpen = computed(() => formatShortcut('O'))
-const shortcutSettings = computed(() => formatShortcut(','))
 
-const recentWorkspaces = computed(() => workspace.workspaces.slice(0, 5))
+const recentWorkspaces = computed(() => workspace.workspaces.slice(0, 4))
 const recentProjects = computed(() => mockProjects.projects.slice(0, 4))
 
 function reportError(err: unknown): void {
@@ -175,254 +172,238 @@ async function handleOpenProject(project: MockProjectSummary): Promise<void> {
   }
 }
 
-function projectMeta(project: MockProjectSummary): string {
-  if (project.standalone_bound_port) return `:${project.standalone_bound_port}`
-  if (project.mounted_on_gateway) return t('workbench.homeGatewayMounted')
-  return t('workbench.homeStatusStopped')
+function projectPort(project: MockProjectSummary): string {
+  const port = project.standalone_bound_port ?? (project.mounted_on_gateway ? project.gateway_port : null)
+  return port ? `:${port}` : ''
+}
+
+function projectRunning(project: MockProjectSummary): boolean {
+  return Boolean(project.standalone_bound_port || project.mounted_on_gateway)
 }
 </script>
 
 <template>
-  <section class="home-pane sm-scroll" data-testid="welcome-pane" aria-labelledby="home-title">
-    <div class="home-shell">
-      <header class="home-header">
-        <div class="home-brand-icon" aria-hidden="true">
-          <Layers :size="22" :stroke-width="1.75" />
-        </div>
-        <div class="home-brand-text">
-          <h1 id="home-title" class="home-title">{{ t('workbench.workspaceEmptyTitle') }}</h1>
-          <p class="home-subtitle">{{ t('workbench.workspaceEmptyDesc') }}</p>
-        </div>
-      </header>
-
-      <!-- Unified Core Modules (3 sibling rows, identical structure) -->
-      <section class="home-section" aria-labelledby="home-modules">
-        <h2 id="home-modules" class="home-section-title">{{ t('workbench.homeModulesTitle') }}</h2>
-        <div class="home-list-box">
-          <div class="home-row">
-            <button
-              type="button"
-              class="home-row-main"
-              data-testid="welcome-quick-request"
-              @click="openQuickRequest"
-            >
-              <span class="home-row-icon" aria-hidden="true">
-                <Zap :size="17" :stroke-width="1.75" />
-              </span>
-              <span class="home-row-text">
-                <span class="home-row-title">{{ t('workbench.homeQuickTitle') }}</span>
-                <span class="home-row-desc">{{ t('workbench.homeQuickDesc') }}</span>
-              </span>
-            </button>
-            <div class="home-row-side">
-              <span class="home-proto-hint sm-mono">HTTP · GraphQL · SSE · WS · gRPC</span>
-              <kbd class="sm-kbd">{{ shortcutNew }}</kbd>
-              <ChevronRight class="home-row-chevron" :size="14" aria-hidden="true" />
-            </div>
+  <section class="home-pane sm-scroll" data-testid="welcome-pane" aria-labelledby="brand-wordmark">
+    <div class="home-inner">
+      <!-- Brand Lockup: official MengDeck mark + wordmark (no "welcome" slogan) -->
+      <section class="hero" aria-label="MengDeck">
+        <div class="brand-lockup">
+          <img src="/favicon.svg" alt="MengDeck" class="brand-mark" />
+          <div class="brand-copy">
+            <h1 id="brand-wordmark" class="brand-title">MengDeck</h1>
+            <p class="brand-tagline">{{ t('workbench.homeBrandTagline') }}</p>
           </div>
+        </div>
+        <div class="hero-meta">
+          <div class="hero-meta-top sm-mono">MengDeck Desktop</div>
+          <div class="hero-meta-sub">{{ t('workbench.homeBrandMetaSub') }}</div>
+        </div>
+      </section>
 
-          <div class="home-row">
+      <!-- Three Equal Sibling Capabilities -->
+      <section class="cap-section" aria-labelledby="cap-section-label">
+        <div class="section-bar">
+          <h2 id="cap-section-label" class="section-label">{{ t('workbench.homeModulesTitle') }}</h2>
+          <span class="section-hint">{{ t('workbench.homeModulesHint') }}</span>
+        </div>
+
+        <div class="cap-grid">
+          <!-- 1. Quick Request -->
+          <button
+            type="button"
+            class="cap-card"
+            data-testid="welcome-quick-request"
+            @click="openQuickRequest"
+          >
+            <span class="cap-top">
+              <Send class="cap-icon" :size="22" :stroke-width="1.75" aria-hidden="true" />
+              <ChevronRight class="cap-chevron" :size="16" aria-hidden="true" />
+            </span>
+            <span class="cap-title">{{ t('workbench.homeQuickTitle') }}</span>
+            <span class="cap-desc">{{ t('workbench.homeQuickDesc') }}</span>
+            <span class="cap-foot">
+              <span class="proto-line sm-mono">HTTP · GraphQL · SSE · WS · gRPC</span>
+              <kbd class="keycap">{{ shortcutNew }}</kbd>
+            </span>
+          </button>
+
+          <!-- 2. Mock Hub (card navigation + independent inline gateway toggle) -->
+          <div class="cap-card cap-card--split">
             <button
               type="button"
-              class="home-row-main"
+              class="cap-main"
               data-testid="welcome-open-mock-hub"
               @click="openMockHub"
             >
-              <span class="home-row-icon" aria-hidden="true">
-                <Server :size="17" :stroke-width="1.75" />
+              <span class="cap-top">
+                <Server class="cap-icon" :size="22" :stroke-width="1.75" aria-hidden="true" />
+                <ChevronRight class="cap-chevron" :size="16" aria-hidden="true" />
               </span>
-              <span class="home-row-text">
-                <span class="home-row-title">{{ t('workbench.homeMockTitle') }}</span>
-                <span class="home-row-desc">{{ t('workbench.homeMockShortDesc') }}</span>
-              </span>
+              <span class="cap-title">{{ t('workbench.homeMockTitle') }}</span>
+              <span class="cap-desc">{{ t('workbench.homeMockShortDesc') }}</span>
             </button>
-            <div class="home-row-side">
-              <span class="home-status">
-                <span
-                  class="home-status-dot"
-                  :class="{ 'is-on': storage.isGatewayRunning }"
-                  aria-hidden="true"
-                />
-                <span>
-                  {{
-                    storage.isGatewayRunning
-                      ? `${t('workbench.homeStatusRunning')} :${storage.gatewayPort}`
-                      : t('workbench.homeStatusStopped')
-                  }}
+            <div class="cap-foot">
+              <span class="foot-label">{{ t('workbench.homeGatewayLabel') }}</span>
+              <div class="status-cluster">
+                <span class="status-inline" :class="{ 'is-on': storage.isGatewayRunning }">
+                  <span class="dot" aria-hidden="true" />
+                  <span>
+                    {{ storage.isGatewayRunning ? t('workbench.homeStatusRunning') : t('workbench.homeStatusStopped') }}
+                  </span>
+                  <span v-if="storage.isGatewayRunning" class="st-port sm-mono">:{{ storage.gatewayPort }}</span>
                 </span>
-              </span>
-              <button
-                type="button"
-                class="home-action-link"
-                :disabled="storage.gatewayBusy"
-                data-testid="welcome-toggle-gateway"
-                @click="handleToggleGateway"
-              >
-                {{
-                  storage.gatewayBusy
-                    ? t('workbench.homeStarting')
-                    : storage.isGatewayRunning
-                      ? t('workbench.homeStop')
-                      : t('workbench.homeStart')
-                }}
-              </button>
-              <button
-                type="button"
-                class="home-go-btn"
-                :aria-label="t('workbench.homeMockTitle')"
-                @click="openMockHub"
-              >
-                <ChevronRight :size="14" aria-hidden="true" />
-              </button>
+                <button
+                  type="button"
+                  class="inline-btn"
+                  :disabled="storage.gatewayBusy"
+                  :aria-pressed="storage.isGatewayRunning"
+                  data-testid="welcome-toggle-gateway"
+                  @click="handleToggleGateway"
+                >
+                  <Square v-if="storage.isGatewayRunning" :size="11" fill="currentColor" aria-hidden="true" />
+                  <Play v-else :size="11" fill="currentColor" aria-hidden="true" />
+                  <span>
+                    {{
+                      storage.gatewayBusy
+                        ? t('workbench.homeStarting')
+                        : storage.isGatewayRunning
+                          ? t('workbench.homeStop')
+                          : t('workbench.homeStart')
+                    }}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div class="home-row">
+          <!-- 3. Traffic Capture (card navigation + independent inline proxy toggle) -->
+          <div class="cap-card cap-card--split">
             <button
               type="button"
-              class="home-row-main"
+              class="cap-main"
               data-testid="welcome-traffic-capture"
               @click="openTrafficCapture"
             >
-              <span class="home-row-icon" aria-hidden="true">
-                <Radar :size="17" :stroke-width="1.75" />
+              <span class="cap-top">
+                <Radio class="cap-icon" :size="22" :stroke-width="1.75" aria-hidden="true" />
+                <ChevronRight class="cap-chevron" :size="16" aria-hidden="true" />
               </span>
-              <span class="home-row-text">
-                <span class="home-row-title">{{ t('workbench.homeCaptureTitle') }}</span>
-                <span class="home-row-desc">{{ t('workbench.homeCaptureShortDesc') }}</span>
-              </span>
+              <span class="cap-title">{{ t('workbench.homeCaptureTitle') }}</span>
+              <span class="cap-desc">{{ t('workbench.homeCaptureShortDesc') }}</span>
             </button>
-            <div class="home-row-side">
-              <span class="home-status">
-                <span
-                  class="home-status-dot"
-                  :class="{ 'is-on': capture.status.running }"
-                  aria-hidden="true"
-                />
-                <span>
-                  {{
-                    capture.status.running
-                      ? `${t('workbench.homeStatusRunning')} :${capture.status.port}`
-                      : t('workbench.homeStatusStopped')
-                  }}
+            <div class="cap-foot">
+              <span class="foot-label">{{ t('workbench.homeProxyLabel') }}</span>
+              <div class="status-cluster">
+                <span class="status-inline" :class="{ 'is-on': capture.status.running }">
+                  <span class="dot" aria-hidden="true" />
+                  <span>
+                    {{ capture.status.running ? t('workbench.homeStatusRunning') : t('workbench.homeStatusStopped') }}
+                  </span>
+                  <span v-if="capture.status.running" class="st-port sm-mono">:{{ capture.status.port }}</span>
                 </span>
-              </span>
-              <button
-                type="button"
-                class="home-action-link"
-                :disabled="capture.busy"
-                data-testid="welcome-toggle-capture"
-                @click="handleToggleCapture"
-              >
-                {{
-                  capture.busy
-                    ? t('workbench.homeStarting')
-                    : capture.status.running
-                      ? t('workbench.homeStop')
-                      : t('workbench.homeStart')
-                }}
-              </button>
-              <button
-                type="button"
-                class="home-go-btn"
-                :aria-label="t('workbench.homeCaptureTitle')"
-                @click="openTrafficCapture"
-              >
-                <ChevronRight :size="14" aria-hidden="true" />
-              </button>
+                <button
+                  type="button"
+                  class="inline-btn"
+                  :disabled="capture.busy"
+                  :aria-pressed="capture.status.running"
+                  data-testid="welcome-toggle-capture"
+                  @click="handleToggleCapture"
+                >
+                  <Square v-if="capture.status.running" :size="11" fill="currentColor" aria-hidden="true" />
+                  <Play v-else :size="11" fill="currentColor" aria-hidden="true" />
+                  <span>
+                    {{
+                      capture.busy
+                        ? t('workbench.homeStarting')
+                        : capture.status.running
+                          ? t('workbench.homeStop')
+                          : t('workbench.homeStart')
+                    }}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </section>
 
       <!-- Recent Workspaces & Mock Projects -->
-      <div class="home-bottom-grid">
-        <section class="home-section" aria-labelledby="home-recent-ws">
-          <div class="home-section-head">
-            <h2 id="home-recent-ws" class="home-section-title home-section-title--with-icon">
-              <FolderGit2 :size="13" :stroke-width="1.75" aria-hidden="true" />
-              <span>{{ t('workbench.homeRecentWorkspaces') }}</span>
-            </h2>
-            <button type="button" class="home-action-link" data-testid="welcome-open-folder" @click="handleOpenFolder">
-              <FolderOpen :size="12" :stroke-width="1.75" aria-hidden="true" />
-              <span>{{ t('workbench.homeOpenFolderEllipsis') }}</span>
+      <div class="bottom-grid">
+        <section class="panel" aria-labelledby="panel-ws-title">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <FolderOpen :size="15" aria-hidden="true" />
+              <h2 id="panel-ws-title" class="panel-title">{{ t('workbench.homeRecentWorkspaces') }}</h2>
+              <span class="count-chip">{{ workspace.workspaces.length }}</span>
+            </div>
+            <button type="button" class="quiet-link" data-testid="welcome-open-folder" @click="handleOpenFolder">
+              {{ t('workbench.homeOpenFolderEllipsis') }}
             </button>
           </div>
-          <div class="home-list-box">
-            <ul v-if="recentWorkspaces.length > 0" class="home-ul">
-              <li v-for="item in recentWorkspaces" :key="item.record.id">
-                <button
-                  type="button"
-                  class="home-item"
-                  :title="item.record.root_path"
-                  @click="handleOpenWorkspace(item.record.id, item.record.name || item.record.project_code)"
-                >
-                  <FolderGit2 class="home-item-icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
-                  <span class="home-item-text">
-                    <span class="home-item-name">{{ item.record.name || item.record.project_code }}</span>
-                    <span class="home-item-sub sm-mono">{{ formatDisplayPath(item.record.root_path) }}</span>
-                  </span>
-                  <ChevronRight class="home-row-chevron" :size="14" aria-hidden="true" />
-                </button>
-              </li>
-            </ul>
-            <p v-else class="home-empty">{{ t('workbench.homeEmptyWorkspaces') }}</p>
+
+          <div v-if="recentWorkspaces.length > 0" class="row-list">
+            <button
+              v-for="item in recentWorkspaces"
+              :key="item.record.id"
+              type="button"
+              class="row-item"
+              :title="item.record.root_path"
+              @click="handleOpenWorkspace(item.record.id, item.record.name || item.record.project_code)"
+            >
+              <span class="row-tile" aria-hidden="true">
+                <FolderOpen :size="17" :stroke-width="1.75" />
+              </span>
+              <span class="row-body">
+                <span class="row-name">{{ item.record.name || item.record.project_code }}</span>
+                <span class="row-sub">{{ formatDisplayPath(item.record.root_path) }}</span>
+              </span>
+              <ChevronRight class="row-chevron" :size="14" aria-hidden="true" />
+            </button>
           </div>
+          <p v-else class="empty-note">{{ t('workbench.homeEmptyWorkspaces') }}</p>
         </section>
 
-        <section class="home-section" aria-labelledby="home-mock-projects">
-          <div class="home-section-head">
-            <h2 id="home-mock-projects" class="home-section-title home-section-title--with-icon">
-              <Server :size="13" :stroke-width="1.75" aria-hidden="true" />
-              <span>{{ t('workbench.homeRecentMockProjects') }}</span>
-            </h2>
-            <button type="button" class="home-action-link" data-testid="welcome-new-mock-project" @click="openNewMockProject">
-              <Plus :size="13" :stroke-width="1.75" aria-hidden="true" />
-              <span>{{ t('workbench.homeNewProject') }}</span>
+        <section class="panel" aria-labelledby="panel-proj-title">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <Package :size="15" aria-hidden="true" />
+              <h2 id="panel-proj-title" class="panel-title">{{ t('workbench.homeRecentMockProjects') }}</h2>
+              <span class="count-chip">{{ mockProjects.projects.length }}</span>
+            </div>
+            <button type="button" class="quiet-link" data-testid="welcome-new-mock-project" @click="openNewMockProject">
+              <span>+ {{ t('workbench.homeNewProject') }}</span>
             </button>
           </div>
-          <div class="home-list-box">
-            <ul v-if="recentProjects.length > 0" class="home-ul">
-              <li v-for="p in recentProjects" :key="p.record.id">
-                <button
-                  type="button"
-                  class="home-item"
-                  :title="projectMeta(p)"
-                  @click="handleOpenProject(p)"
-                >
-                  <Server class="home-item-icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
-                  <span class="home-item-text">
-                    <span class="home-item-name">{{ p.record.name || p.record.project_code }}</span>
-                    <span class="home-item-sub sm-mono">{{ p.record.project_code }}</span>
-                  </span>
-                  <span class="home-item-meta sm-mono">{{ projectMeta(p) }}</span>
-                  <ChevronRight class="home-row-chevron" :size="14" aria-hidden="true" />
-                </button>
-              </li>
-            </ul>
-            <p v-else class="home-empty">{{ t('workbench.homeEmptyProjects') }}</p>
+
+          <div v-if="recentProjects.length > 0" class="row-list">
+            <button
+              v-for="p in recentProjects"
+              :key="p.record.id"
+              type="button"
+              class="row-item"
+              @click="handleOpenProject(p)"
+            >
+              <span class="row-tile" aria-hidden="true">
+                <Package :size="17" :stroke-width="1.75" />
+              </span>
+              <span class="row-body">
+                <span class="row-name">{{ p.record.name || p.record.project_code }}</span>
+                <span class="row-sub">{{ p.record.project_code }}</span>
+              </span>
+              <span class="row-end">
+                <span class="row-status" :class="{ 'is-on': projectRunning(p) }">
+                  <span class="dot" aria-hidden="true" />
+                  <span class="sm-mono">{{ projectPort(p) }}</span>
+                  <span v-if="projectPort(p)">{{ t('workbench.homeStatusRunning') }}</span>
+                  <span v-else>{{ t('workbench.homeStatusStopped') }}</span>
+                </span>
+              </span>
+              <ChevronRight class="row-chevron" :size="14" aria-hidden="true" />
+            </button>
           </div>
+          <p v-else class="empty-note">{{ t('workbench.homeEmptyProjects') }}</p>
         </section>
       </div>
-
-      <!-- Informational keyboard hints (static, non-duplicating) -->
-      <footer class="home-footer">
-        <div class="home-footer-hints">
-          <span class="home-hint-item">
-            <kbd class="sm-kbd">{{ shortcutPalette }}</kbd>
-            <span>{{ t('workbench.homeFooterPalette') }}</span>
-          </span>
-          <span class="home-hint-item">
-            <kbd class="sm-kbd">{{ shortcutOpen }}</kbd>
-            <span>{{ t('workbench.homeFooterOpen') }}</span>
-          </span>
-          <span class="home-hint-item">
-            <kbd class="sm-kbd">{{ shortcutSettings }}</kbd>
-            <span>{{ t('workbench.homeFooterSettings') }}</span>
-          </span>
-        </div>
-        <span class="home-footer-right">Git-friendly workspace · Local-first</span>
-      </footer>
     </div>
   </section>
 </template>
@@ -432,432 +413,566 @@ function projectMeta(project: MockProjectSummary): string {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
-  justify-content: center;
-  align-items: flex-start;
-  padding: 40px 40px 32px;
-  background: var(--sm-wb-bg);
-  overflow-y: auto;
-}
-
-.home-shell {
-  width: 100%;
-  max-width: 920px;
-  display: flex;
   flex-direction: column;
-  gap: 24px;
+  overflow-y: auto;
+  background: var(--sm-wb-bg);
 }
 
-.home-header {
+.home-inner {
+  width: 100%;
+  max-width: 1072px;
+  margin: auto;
+  padding: 28px 40px 40px;
+}
+
+.hero {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+  margin-bottom: 24px;
+}
+
+.brand-lockup {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 52px;
+  height: 52px;
+  display: block;
+  flex-shrink: 0;
+  border-radius: var(--sm-wb-radius-lg);
+  box-shadow: 0 0 0 1px var(--sm-wb-border);
+}
+
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--sm-wb-text);
+}
+
+.brand-tagline {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--sm-wb-text-secondary);
+  letter-spacing: 0.04em;
+}
+
+.hero-meta {
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--sm-wb-text-muted);
+}
+
+.hero-meta-top {
+  font-size: 11px;
+  color: var(--sm-wb-text-secondary);
+}
+
+.section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.section-label {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sm-wb-text-muted);
+  letter-spacing: 0.06em;
+}
+
+.section-hint {
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+}
+
+.cap-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
 }
 
-.home-brand-icon {
-  width: 42px;
-  height: 42px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--sm-wb-radius-md);
+.cap-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  font-family: inherit;
   background: var(--sm-wb-panel);
   border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-md);
+  padding: 18px 18px 14px;
+  min-height: 186px;
+  color: var(--sm-wb-text);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--sm-wb-ease), border-color var(--sm-wb-ease), transform 100ms ease;
+}
+
+.cap-card:hover {
+  background: var(--sm-wb-hover);
+  border-color: var(--sm-wb-accent-border);
+}
+
+.cap-card:focus-visible {
+  outline: 2px solid var(--sm-wb-accent);
+  outline-offset: 2px;
+}
+
+.cap-card:hover .cap-chevron {
   color: var(--sm-wb-accent);
 }
 
-.home-brand-text {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.home-title {
-  margin: 0;
-  font-size: 20px;
-  line-height: 1.3;
-  font-weight: 600;
-  color: var(--sm-wb-text);
-}
-
-.home-subtitle {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--sm-wb-text-secondary);
-}
-
-.home-section {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.home-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.home-section-title {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--sm-wb-text-secondary);
-}
-
-.home-section-title--with-icon {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.home-list-box {
-  border-radius: var(--sm-wb-radius-md);
-  border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-panel);
+.cap-card--split {
+  cursor: default;
+  padding: 0;
   overflow: hidden;
 }
 
-.home-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--sm-wb-border-subtle);
-  transition: background-color var(--sm-wb-ease);
-}
-
-.home-row:last-child {
-  border-bottom: 0;
-}
-
-.home-row:hover {
-  background: var(--sm-wb-hover);
-}
-
-.home-row-main {
+.cap-main {
   appearance: none;
   flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  text-align: left;
-  font-family: inherit;
-  color: inherit;
-  cursor: pointer;
-  border-radius: var(--sm-wb-radius-xs);
-}
-
-.home-row-main:focus-visible {
-  outline: 2px solid var(--sm-wb-accent);
-  outline-offset: 4px;
-}
-
-.home-row-icon {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--sm-wb-radius-sm);
-  background: var(--sm-wb-panel-alt);
-  border: 1px solid var(--sm-wb-border);
-  color: var(--sm-wb-text-secondary);
-  transition: color var(--sm-wb-ease), border-color var(--sm-wb-ease), background-color var(--sm-wb-ease);
-}
-
-.home-row:hover .home-row-icon {
-  color: var(--sm-wb-accent);
-  border-color: var(--sm-wb-accent-border);
-  background: var(--sm-wb-accent-soft);
-}
-
-.home-row-text {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.home-row-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--sm-wb-text);
-}
-
-.home-row-desc {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--sm-wb-text-secondary);
-}
-
-.home-row-side {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.home-proto-hint {
-  font-size: 11px;
-  color: var(--sm-wb-text-muted);
-  letter-spacing: 0.01em;
-}
-
-.home-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--sm-wb-text-secondary);
-  white-space: nowrap;
-}
-
-.home-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--sm-wb-text-muted);
-  opacity: 0.55;
-}
-
-.home-status-dot.is-on {
-  background: var(--sm-wb-success);
-  opacity: 1;
-}
-
-.home-action-link {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  margin: -2px 0;
-  border: 0;
-  border-radius: var(--sm-wb-radius-sm);
-  background: transparent;
-  color: var(--sm-wb-accent);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color var(--sm-wb-ease), color var(--sm-wb-ease);
-}
-
-.home-action-link:hover:not(:disabled) {
-  background: var(--sm-wb-accent-soft);
-  color: var(--sm-wb-accent-hover);
-}
-
-.home-action-link:focus-visible,
-.home-go-btn:focus-visible {
-  outline: 2px solid var(--sm-wb-accent);
-  outline-offset: 1px;
-}
-
-.home-action-link:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.home-section-head .home-action-link {
-  color: var(--sm-wb-text-secondary);
-  padding: 2px 6px;
-}
-
-.home-section-head .home-action-link:hover {
-  background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
-}
-
-.home-go-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  margin: 0 -6px 0 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--sm-wb-radius-xs);
-  background: transparent;
-  color: var(--sm-wb-text-muted);
-  cursor: pointer;
-  transition: color var(--sm-wb-ease), background-color var(--sm-wb-ease);
-}
-
-.home-go-btn:hover {
-  color: var(--sm-wb-accent);
-  background: var(--sm-wb-accent-soft);
-}
-
-.home-row:hover .home-row-chevron,
-.home-item:hover .home-row-chevron {
-  opacity: 0.9;
-}
-
-.home-row-chevron {
-  flex-shrink: 0;
-  color: var(--sm-wb-text-muted);
-  opacity: 0.45;
-}
-
-.home-bottom-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px;
-  align-items: start;
-}
-
-.home-ul {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.home-ul > li {
-  border-bottom: 1px solid var(--sm-wb-border-subtle);
-}
-
-.home-ul > li:last-child {
-  border-bottom: 0;
-}
-
-.home-item {
-  appearance: none;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border: 0;
-  background: transparent;
+  align-items: stretch;
   text-align: left;
   font-family: inherit;
+  background: transparent;
+  border: 0;
+  padding: 18px 18px 14px;
   color: var(--sm-wb-text);
   cursor: pointer;
-  transition: background-color var(--sm-wb-ease);
+  border-radius: 0;
 }
 
-.home-item:hover {
-  background: var(--sm-wb-hover);
-}
-
-.home-item:focus-visible {
+.cap-main:focus-visible {
   outline: 2px solid var(--sm-wb-accent);
   outline-offset: -2px;
 }
 
-.home-item-icon {
-  flex-shrink: 0;
-  color: var(--sm-wb-text-muted);
+.cap-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
 }
 
-.home-item-text {
+.cap-icon {
+  color: var(--sm-wb-accent);
+  flex-shrink: 0;
+}
+
+.cap-chevron {
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+  transition: color var(--sm-wb-ease), transform var(--sm-wb-ease);
+}
+
+.cap-card:hover .cap-chevron {
+  transform: translateX(2px);
+}
+
+.cap-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--sm-wb-text);
+}
+
+.cap-desc {
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 19px;
+  color: var(--sm-wb-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cap-foot {
+  margin-top: auto;
+  padding-top: 11px;
+  border-top: 1px solid var(--sm-wb-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 38px;
+}
+
+.cap-card:hover .cap-foot {
+  border-top-color: var(--sm-wb-border);
+}
+
+.cap-card--split .cap-foot {
+  margin: 0 18px;
+  margin-top: auto;
+  margin-bottom: 12px;
+}
+
+.foot-label {
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+  white-space: nowrap;
+}
+
+.proto-line {
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  min-width: 22px;
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-secondary);
+  font-family: var(--sm-font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.status-cluster {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--sm-wb-text-secondary);
+  white-space: nowrap;
+}
+
+.st-port {
+  font-size: 10.5px;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-text-muted);
+  opacity: 0.5;
+  flex-shrink: 0;
+}
+
+.status-inline.is-on {
+  color: var(--sm-wb-success);
+}
+
+.status-inline.is-on .dot,
+.row-status.is-on .dot {
+  background: var(--sm-wb-success);
+  opacity: 1;
+}
+
+.inline-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--sm-wb-radius-xs);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-regular);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color var(--sm-wb-ease), border-color var(--sm-wb-ease), color var(--sm-wb-ease);
+}
+
+.inline-btn:hover:not(:disabled) {
+  border-color: var(--sm-wb-accent-border);
+  color: var(--sm-wb-accent);
+}
+
+.inline-btn:focus-visible {
+  outline: 2px solid var(--sm-wb-accent);
+  outline-offset: 2px;
+}
+
+.inline-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.bottom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 24px;
+}
+
+.panel {
+  min-width: 0;
+  background: var(--sm-wb-panel);
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-md);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+  min-height: 46px;
+}
+
+.panel-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--sm-wb-text-muted);
+  min-width: 0;
+}
+
+.panel-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.count-chip {
+  font-family: var(--sm-font-mono);
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+  background: var(--sm-wb-panel-alt);
+  border: 1px solid var(--sm-wb-border-subtle);
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  line-height: 16px;
+}
+
+.quiet-link {
+  appearance: none;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--sm-wb-ease), background-color var(--sm-wb-ease);
+}
+
+.quiet-link:hover {
+  color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+}
+
+.quiet-link:focus-visible {
+  outline: 2px solid var(--sm-wb-accent);
+  outline-offset: 1px;
+}
+
+.row-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.row-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 11px 16px;
+  text-align: left;
+  font-family: inherit;
+  color: var(--sm-wb-text);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+  cursor: pointer;
+  transition: background-color var(--sm-wb-ease);
+}
+
+.row-item:last-child {
+  border-bottom: 0;
+}
+
+.row-item:hover {
+  background: var(--sm-wb-hover);
+}
+
+.row-item:focus-visible {
+  outline: 2px solid var(--sm-wb-accent);
+  outline-offset: -2px;
+}
+
+.row-tile {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: var(--sm-wb-radius-xs);
+  background: var(--sm-wb-panel-alt);
+  border: 1px solid var(--sm-wb-border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--sm-wb-text-secondary);
+}
+
+.row-item:hover .row-tile {
+  color: var(--sm-wb-accent);
+  border-color: var(--sm-wb-accent-border);
+}
+
+.row-body {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
-.home-item-name {
+.row-name {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--sm-wb-text);
+  line-height: 17px;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.home-item-sub {
-  font-size: 11px;
+.row-sub {
+  font-family: var(--sm-font-mono);
+  font-size: 10.5px;
   color: var(--sm-wb-text-muted);
+  line-height: 15px;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  display: block;
 }
 
-.home-item-meta {
+.row-end {
   flex-shrink: 0;
+}
+
+.row-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   color: var(--sm-wb-text-muted);
 }
 
-.home-empty {
+.row-status.is-on {
+  color: var(--sm-wb-success);
+}
+
+.row-chevron {
+  flex-shrink: 0;
+  color: var(--sm-wb-text-muted);
+  transition: color var(--sm-wb-ease), transform var(--sm-wb-ease);
+}
+
+.row-item:hover .row-chevron {
+  color: var(--sm-wb-accent);
+  transform: translateX(2px);
+}
+
+.empty-note {
   margin: 0;
-  padding: 20px 14px;
+  padding: 20px 16px;
   font-size: 12px;
   line-height: 1.6;
   color: var(--sm-wb-text-muted);
 }
 
-.home-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding-top: 16px;
-  border-top: 1px solid var(--sm-wb-border-subtle);
-}
-
-.home-footer-hints {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-}
-
-.home-hint-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--sm-wb-text-muted);
-}
-
-.home-footer-right {
-  font-size: 11px;
-  color: var(--sm-wb-text-muted);
-  opacity: 0.8;
-}
-
-@media (max-width: 880px) {
-  .home-pane {
-    padding: 24px 20px;
-  }
-
-  .home-bottom-grid {
+@media (max-width: 980px) {
+  .cap-grid {
     grid-template-columns: 1fr;
   }
 
-  .home-proto-hint,
-  .home-footer-right {
+  .proto-line {
+    white-space: normal;
+  }
+}
+
+@media (max-width: 760px) {
+  .home-inner {
+    padding: 20px 20px 28px;
+  }
+
+  .hero-meta,
+  .section-hint {
     display: none;
+  }
+
+  .bottom-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .proto-line {
+    white-space: nowrap;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home-row,
-  .home-row-icon,
-  .home-item,
-  .home-action-link {
+  .cap-card,
+  .cap-chevron,
+  .row-item,
+  .row-chevron,
+  .inline-btn,
+  .quiet-link {
     transition: none;
+  }
+
+  .cap-card:hover .cap-chevron,
+  .row-item:hover .row-chevron {
+    transform: none;
   }
 }
 </style>
