@@ -152,7 +152,6 @@ const extractVarNames = computed<string[]>(() => {
 const quickAssertionsByTab = reactive<Record<string, AssertionSpec[]>>({})
 const quickPreStepsByTab = reactive<Record<string, ScenarioStepSpec[]>>({})
 const quickPostStepsByTab = reactive<Record<string, ScenarioStepSpec[]>>({})
-const personalRequestIdByTab = reactive<Record<string, string>>({})
 
 const PROTOCOLS: Array<{ value: ProtocolKind; labelKey: string }> = [
   { value: 'http', labelKey: 'api.protocolHttp' },
@@ -741,7 +740,7 @@ function convertQuickToSavedRequest(): boolean {
   delete quickAssertionsByTab[oldQuickId]
   delete quickPreStepsByTab[oldQuickId]
   delete quickPostStepsByTab[oldQuickId]
-  delete personalRequestIdByTab[oldQuickId]
+  tabs.clearPersonalRequestId(oldQuickId)
   return true
 }
 
@@ -752,7 +751,7 @@ async function handleSave(): Promise<void> {
 
   if (!workspace.activeWorkspaceId) {
     const base = requests.createDefaultSavedRequest(state.protocol, '')
-    base.id = personalRequestIdByTab[tab.id] ?? tab.requestId ?? base.id
+    base.id = tabs.getPersonalRequestId(tab.id) ?? tab.requestId ?? base.id
     const personalSpec = buildSavedRequestFromDebugState(
       base,
       state,
@@ -767,7 +766,7 @@ async function handleSave(): Promise<void> {
     }
     const savedPersonal = await requests.savePersonalRequest(personalSpec)
     if (savedPersonal) {
-      personalRequestIdByTab[tab.id] = savedPersonal.id
+      tabs.setPersonalRequestId(tab.id, savedPersonal.id)
       tabs.markTabDirty(tab.id, false)
       showToast('success', t('api.savedRequests'))
     } else if (requests.lastError) {
@@ -862,7 +861,6 @@ onMounted(() => {
       delete quickAssertionsByTab[tabId]
       delete quickPreStepsByTab[tabId]
       delete quickPostStepsByTab[tabId]
-      delete personalRequestIdByTab[tabId]
     }
   })
 })

@@ -14,6 +14,7 @@ import {
 import { useBankStore } from '../src/stores/bank.ts'
 import { useRequestsStore } from '../src/stores/requests.ts'
 import { useSyncStore } from '../src/stores/sync.ts'
+import { useTabsStore } from '../src/stores/tabs.ts'
 import type {
   BankVariableSetSpec,
   PersonalSyncPlanResponse,
@@ -564,9 +565,10 @@ test('Round 1 Important 4 & Minor 2: push-before-pull 409 populates personalPlan
   assert.equal(sync.personalSelectedKey, null)
 })
 
-test('Round 2 Important: repeated personal request Save reuses saved id without duplicating entries and preserves updated steps', async () => {
+test('Round 3 Important: useTabsStore persists saved personal request id across remounts and blocks closed-tab race', async () => {
   setActivePinia(createPinia())
   const requests = useRequestsStore()
+  const tabs = useTabsStore()
   const storeById = new Map<string, SavedRequestSpec>()
   const transport: HostTransport = {
     async invoke(cmd, args) {
@@ -583,22 +585,24 @@ test('Round 2 Important: repeated personal request Save reuses saved id without 
   }
   requests.setClient(new HostClient(transport))
 
-  // Simulate ApiWorkbenchPane tab-scoped ID binding across repeated Save / Cmd+S calls
-  const tabId = 'tab-quick-1'
-  const personalIdMap: Record<string, string> = {}
+  const quickTab = tabs.openQuickRequestTab('http')
+  assert.equal(tabs.getPersonalRequestId(quickTab.id), null)
 
+  // First save binds the personal request ID onto useTabsStore (survives ApiWorkbenchPane unmount/remount)
   const firstBase = requests.createDefaultSavedRequest('http', '')
-  firstBase.id = personalIdMap[tabId] ?? firstBase.id
+  firstBase.id = tabs.getPersonalRequestId(quickTab.id) ?? firstBase.id
   firstBase.pre_steps = [
     { id: 'pre-1', kind: 'set_var', var_name: 'tok', value: 'v1', target_set_slug: 'global', assertions: [] },
   ]
   const firstSaved = await requests.savePersonalRequest(firstBase)
   assert.ok(firstSaved)
-  personalIdMap[tabId] = firstSaved.id
+  tabs.setPersonalRequestId(quickTab.id, firstSaved.id)
+  assert.equal(tabs.getPersonalRequestId(quickTab.id), firstSaved.id)
   assert.equal(requests.personalRequests.length, 1)
 
+  // Second save after simulated remount reuses exact same ID and preserves updated steps
   const secondBase = requests.createDefaultSavedRequest('http', '')
-  secondBase.id = personalIdMap[tabId] ?? secondBase.id
+  secondBase.id = tabs.getPersonalRequestId(quickTab.id) ?? secondBase.id
   secondBase.url = 'http://127.0.0.1:9000/api/updated'
   secondBase.pre_steps = [
     { id: 'pre-1', kind: 'set_var', var_name: 'tok', value: 'v2', target_set_slug: 'checkout_ctx', assertions: [] },
@@ -615,10 +619,20 @@ test('Round 2 Important: repeated personal request Save reuses saved id without 
   assert.equal(requests.personalRequests[0]?.pre_steps?.[0]?.value, 'v2')
   assert.equal(requests.personalRequests[0]?.post_steps?.[0]?.delay_ms, 25)
 
+  // clearPersonalRequestId clears mapping cleanly
+  tabs.clearPersonalRequestId(quickTab.id)
+  assert.equal(tabs.getPersonalRequestId(quickTab.id), null)
+
+  // Re-bind, close tab, verify cleanup AND verify post-await setPersonalRequestId does NOT re-insert stale ID
+  tabs.setPersonalRequestId(quickTab.id, firstSaved.id)
+  tabs.closeTab(quickTab.id)
+  assert.equal(tabs.getPersonalRequestId(quickTab.id), null)
+  tabs.setPersonalRequestId(quickTab.id, 'req-stale-after-close')
+  assert.equal(tabs.getPersonalRequestId(quickTab.id), null)
+
   const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
-  assert.ok(apiSrc.includes('const personalRequestIdByTab = reactive<Record<string, string>>({})'))
-  assert.ok(apiSrc.includes('base.id = personalRequestIdByTab[tab.id] ?? tab.requestId ?? base.id'))
-  assert.ok(apiSrc.includes('personalRequestIdByTab[tab.id] = savedPersonal.id'))
-  assert.ok(apiSrc.includes('delete personalRequestIdByTab[oldQuickId]'))
-  assert.ok(apiSrc.includes('delete personalRequestIdByTab[tabId]'))
+  assert.equal(apiSrc.includes('const personalRequestIdByTab'), false)
+  assert.ok(apiSrc.includes('tabs.getPersonalRequestId(tab.id)'))
+  assert.ok(apiSrc.includes('tabs.setPersonalRequestId(tab.id, savedPersonal.id)'))
+  assert.ok(apiSrc.includes('tabs.clearPersonalRequestId(oldQuickId)'))
 })

@@ -43,11 +43,34 @@ let tabSeq = 1
 export const useTabsStore = defineStore('tabs', () => {
   const tabs = ref<WorkbenchTab[]>([])
   const activeTabId = ref<string | null>(null)
+  const personalRequestIdsByTab = ref<Record<string, string>>({})
   const closedListeners = new Set<TabsClosedListener>()
 
   const activeTab = computed<WorkbenchTab | null>(
     () => tabs.value.find((t) => t.id === activeTabId.value) ?? null,
   )
+
+  function getPersonalRequestId(tabId: string): string | null {
+    return personalRequestIdsByTab.value[tabId] ?? null
+  }
+
+  function setPersonalRequestId(tabId: string, requestId: string): void {
+    const cleanId = requestId.trim()
+    if (!cleanId) return
+    // Guard against post-await race if tab was closed while save was in flight.
+    if (!tabs.value.some((t) => t.id === tabId)) return
+    personalRequestIdsByTab.value = {
+      ...personalRequestIdsByTab.value,
+      [tabId]: cleanId,
+    }
+  }
+
+  function clearPersonalRequestId(tabId: string): void {
+    if (!(tabId in personalRequestIdsByTab.value)) return
+    const next = { ...personalRequestIdsByTab.value }
+    delete next[tabId]
+    personalRequestIdsByTab.value = next
+  }
 
   function onTabsClosed(listener: TabsClosedListener): () => void {
     closedListeners.add(listener)
@@ -58,6 +81,13 @@ export const useTabsStore = defineStore('tabs', () => {
 
   function emitTabsClosed(closedTabIds: string[]): void {
     if (closedTabIds.length === 0) return
+    if (closedTabIds.some((id) => id in personalRequestIdsByTab.value)) {
+      const next = { ...personalRequestIdsByTab.value }
+      for (const id of closedTabIds) {
+        delete next[id]
+      }
+      personalRequestIdsByTab.value = next
+    }
     const snapshotIds = [...closedTabIds]
     for (const listener of Array.from(closedListeners)) {
       try {
@@ -469,6 +499,9 @@ export const useTabsStore = defineStore('tabs', () => {
     openApiTab,
     openQuickRequestTab,
     openHistoryTab,
+    getPersonalRequestId,
+    setPersonalRequestId,
+    clearPersonalRequestId,
     setActiveTab,
     closeTab,
     closeOtherTabs,
