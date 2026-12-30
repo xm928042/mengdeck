@@ -88,4 +88,3 @@ cd src-tauri && cargo check --all-targets --locked && cargo clippy --all-targets
 
 - 英文 README：[README.en.md](README.en.md)
 - 用户手册：[docs/USER_MANUAL.md](docs/USER_MANUAL.md)
-- 设计系统规范：[design-system/mengdeck/MASTER.md](design-system/mengdeck/MASTER.md)

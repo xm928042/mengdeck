@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * MengDeck 统一版本控制与 CHANGELOG 生成工具（零外部依赖，Node 22+）。
+ * MengDeck 统一版本控制与基于 Git 提交历史的 Release 说明生成工具（零外部依赖，Node 22+）。
  *
  * 约定：
- * - 版本号只维护在清单文件与 CHANGELOG.md 中；README 保持极简且使用无版本号 `releases/latest/download/...` 永久链接。
+ * - 版本号只维护在 5 份清单文件中（不依赖仓库内 CHANGELOG.md）。
+ * - README 保持极简且使用无版本号 `releases/latest/download/...` 永久链接。
+ * - Release 说明与桌面端 `latest.json` 更新日志由 CI 在 `release.yml`（`fetch-depth: 0`）中基于 Git 提交记录动态生成。
  *
  * 用法：
  *   node scripts/release.mjs --check [--tag vX.Y.Z]
@@ -11,7 +13,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -34,15 +36,9 @@ export function parseSemver(raw) {
 
 export function bumpVersion(current, target) {
   const cur = parseSemver(current)
-  if (target === 'patch') {
-    return `${cur.major}.${cur.minor}.${cur.patch + 1}`
-  }
-  if (target === 'minor') {
-    return `${cur.major}.${cur.minor + 1}.0`
-  }
-  if (target === 'major') {
-    return `${cur.major + 1}.0.0`
-  }
+  if (target === 'patch') return `${cur.major}.${cur.minor}.${cur.patch + 1}`
+  if (target === 'minor') return `${cur.major}.${cur.minor + 1}.0`
+  if (target === 'major') return `${cur.major + 1}.0.0`
   return parseSemver(target).raw
 }
 
@@ -111,19 +107,49 @@ export function updatePackageLockVersion(content, nextVersion) {
   return `${JSON.stringify(data, null, 2)}\n`
 }
 
-export function hasChangelogSection(changelog, version) {
-  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`^##\\s+\\[${escaped}\\]`, 'm').test(changelog)
+export function findPreviousReleaseTag(tags, currentTag = '') {
+  const normalizedCurrent = String(currentTag ?? '').trim()
+  for (const raw of tags) {
+    const tag = String(raw ?? '').trim()
+    if (!tag || !tag.startsWith('v')) continue
+    if (normalizedCurrent && tag === normalizedCurrent) continue
+    return tag
+  }
+  return null
 }
 
-export function extractChangelogSection(changelog, version) {
-  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re = new RegExp(`^##\\s+\\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^##\\s+\\[|(?![\\s\\S]))`, 'm')
-  const m = re.exec(changelog)
-  return m ? m[1].trim() : ''
+export function collectCommitsForRelease(rootDir, currentTag = '') {
+  let prevTag = null
+  try {
+    const rawTags = execFileSync('git', ['tag', '--list', 'v*', '--sort=-v:refname'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    prevTag = findPreviousReleaseTag(rawTags.split('\n'), currentTag)
+  } catch {
+    prevTag = null
+  }
+
+  try {
+    const args = prevTag
+      ? ['log', `${prevTag}..HEAD`, '--pretty=format:%s', '--no-merges']
+      : ['log', '-n', '50', '--pretty=format:%s', '--no-merges']
+    const out = execFileSync('git', args, {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return {
+      prevTag,
+      commits: out.split('\n').map((s) => s.trim()).filter(Boolean),
+    }
+  } catch {
+    return { prevTag, commits: [] }
+  }
 }
 
-export function groupCommitsForChangelog(commits) {
+export function groupCommitsForReleaseNotes(commits) {
   const groups = {
     feat: [],
     fix: [],
@@ -133,9 +159,9 @@ export function groupCommitsForChangelog(commits) {
     other: [],
   }
   for (const raw of commits) {
-    const line = raw.trim()
+    const line = String(raw ?? '').trim()
     if (!line || line.includes('[skip ci]') || /^chore\(release\):/i.test(line)) continue
-    const m = /^(feat|fix|perf|sec|security|docs|refactor|chore|test|ci)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i.exec(line)
+    const m = /^(feat|fix|perf|sec|security|docs|refactor|chore|test|ci|build)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i.exec(line)
     if (!m) {
       groups.other.push(line)
       continue
@@ -167,53 +193,12 @@ export function groupCommitsForChangelog(commits) {
   return sections.length > 0 ? sections.join('\n\n') : '### 其他维护 / Maintenance\n\n- 常规版本维护与依赖更新。'
 }
 
-export function prependChangelogSection(changelog, version, date, body) {
-  if (hasChangelogSection(changelog, version)) {
-    return changelog
-  }
-  const section = `## [${version}] - ${date}\n\n${body.trim()}\n`
-  const firstHeaderIdx = changelog.search(/^##\s+\[/m)
-  if (firstHeaderIdx >= 0) {
-    return `${changelog.slice(0, firstHeaderIdx)}${section}\n${changelog.slice(firstHeaderIdx)}`
-  }
-  return `${changelog.trimEnd()}\n\n${section}`
-}
-
-function todayIsoDate() {
-  return new Date().toISOString().slice(0, 10)
-}
-
-function collectCommitsSinceLastTag(rootDir) {
-  let lastTag = ''
-  try {
-    lastTag = execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v*'], {
-      cwd: rootDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
-  } catch {
-    lastTag = ''
-  }
-  const range = lastTag ? `${lastTag}..HEAD` : 'HEAD'
-  try {
-    const out = execFileSync('git', ['log', range, '--pretty=format:%s', '--no-merges'], {
-      cwd: rootDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-    return out.split('\n').filter(Boolean)
-  } catch {
-    return []
-  }
-}
-
 export function checkConsistency(rootDir, expectedTag = null) {
   const tauriConfPath = path.join(rootDir, 'src-tauri/tauri.conf.json')
   const cargoTomlPath = path.join(rootDir, 'src-tauri/Cargo.toml')
   const cargoLockPath = path.join(rootDir, 'src-tauri/Cargo.lock')
   const pkgJsonPath = path.join(rootDir, 'frontend/package.json')
   const pkgLockPath = path.join(rootDir, 'frontend/package-lock.json')
-  const changelogPath = path.join(rootDir, 'CHANGELOG.md')
 
   const versions = {
     'src-tauri/tauri.conf.json': String(JSON.parse(readFileSync(tauriConfPath, 'utf8')).version ?? ''),
@@ -244,15 +229,6 @@ export function checkConsistency(rootDir, expectedTag = null) {
     }
   }
 
-  if (!existsSync(changelogPath)) {
-    errors.push('缺少 CHANGELOG.md')
-  } else {
-    const changelog = readFileSync(changelogPath, 'utf8')
-    if (!hasChangelogSection(changelog, baseVersion)) {
-      errors.push(`CHANGELOG.md 缺少 [${baseVersion}] 章节`)
-    }
-  }
-
   return { ok: errors.length === 0, version: baseVersion, versions, errors }
 }
 
@@ -264,7 +240,6 @@ function parseArgs(argv) {
     noTag: false,
     noCommit: false,
     tag: null,
-    date: null,
     target: null,
   }
   for (let i = 0; i < argv.length; i++) {
@@ -275,7 +250,6 @@ function parseArgs(argv) {
     else if (arg === '--no-tag') opts.noTag = true
     else if (arg === '--no-commit') opts.noCommit = true
     else if (arg === '--tag') opts.tag = argv[++i] ?? ''
-    else if (arg === '--date') opts.date = argv[++i] ?? ''
     else if (!arg.startsWith('-') && !opts.target) opts.target = arg
     else throw new Error(`未知参数: ${arg}`)
   }
@@ -294,7 +268,7 @@ function main() {
       for (const e of res.errors) console.error(`  - ${e}`)
       process.exit(1)
     }
-    console.log(`OK: 所有清单与 CHANGELOG 均已锁定至 ${res.version}`)
+    console.log(`OK: 所有 5 份版本清单均已锁定至 ${res.version}`)
     return
   }
 
@@ -316,18 +290,17 @@ function main() {
   const cargoLockPath = path.join(rootDir, 'src-tauri/Cargo.lock')
   const pkgJsonPath = path.join(rootDir, 'frontend/package.json')
   const pkgLockPath = path.join(rootDir, 'frontend/package-lock.json')
-  const changelogPath = path.join(rootDir, 'CHANGELOG.md')
 
   const tauriConf = JSON.parse(readFileSync(tauriConfPath, 'utf8'))
   const nextVersion = bumpVersion(tauriConf.version, opts.target)
-  const date = opts.date || todayIsoDate()
-  const commits = collectCommitsSinceLastTag(rootDir)
-  const changelogBody = groupCommitsForChangelog(commits)
+  const tag = `v${nextVersion}`
+  const { prevTag, commits } = collectCommitsForRelease(rootDir, tag)
+  const previewNotes = groupCommitsForReleaseNotes(commits)
 
   if (opts.dryRun) {
-    console.log(`[dry-run] 当前版本: ${tauriConf.version} -> 目标版本: ${nextVersion} (${date})`)
-    console.log(`[dry-run] 将生成 CHANGELOG.md 章节 (${commits.length} 条提交):\n`)
-    console.log(`## [${nextVersion}] - ${date}\n\n${changelogBody}`)
+    console.log(`[dry-run] 当前版本: ${tauriConf.version} -> 目标版本: ${nextVersion}（对比基线: ${prevTag ?? '最近 50 条提交'}）`)
+    console.log(`[dry-run] Release 说明预览 (${commits.length} 条提交):\n`)
+    console.log(previewNotes)
     return
   }
 
@@ -341,17 +314,13 @@ function main() {
   writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`, 'utf8')
   writeFileSync(pkgLockPath, updatePackageLockVersion(readFileSync(pkgLockPath, 'utf8'), nextVersion), 'utf8')
 
-  const curChangelog = existsSync(changelogPath) ? readFileSync(changelogPath, 'utf8') : '# Changelog\n'
-  writeFileSync(changelogPath, prependChangelogSection(curChangelog, nextVersion, date, changelogBody), 'utf8')
-
-  const check = checkConsistency(rootDir, `v${nextVersion}`)
+  const check = checkConsistency(rootDir, tag)
   if (!check.ok) {
     console.error('写入后校验失败：')
     for (const e of check.errors) console.error(`  - ${e}`)
     process.exit(1)
   }
 
-  const tag = `v${nextVersion}`
   if (!opts.noCommit) {
     execFileSync(
       'git',
@@ -362,7 +331,6 @@ function main() {
         'src-tauri/Cargo.lock',
         'frontend/package.json',
         'frontend/package-lock.json',
-        'CHANGELOG.md',
       ],
       { cwd: rootDir, stdio: 'inherit' },
     )

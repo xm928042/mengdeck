@@ -7,10 +7,9 @@ import test from 'node:test'
 import {
   bumpVersion,
   checkConsistency,
-  extractChangelogSection,
-  groupCommitsForChangelog,
+  findPreviousReleaseTag,
+  groupCommitsForReleaseNotes,
   parseSemver,
-  prependChangelogSection,
   readCargoLockMengdeckVersion,
   updateCargoLockMengdeckVersion,
   updateCargoTomlVersion,
@@ -18,7 +17,7 @@ import {
 } from './release.mjs'
 import { buildReleaseNotes, buildUpdaterManifest } from './generate-updater-manifest.mjs'
 
-test('parseSemver and bumpVersion handle patch, minor, major, and prerelease', () => {
+test('parseSemver, bumpVersion, and findPreviousReleaseTag work accurately', () => {
   assert.deepEqual(parseSemver('v1.2.3-beta.1'), {
     raw: '1.2.3-beta.1',
     major: 1,
@@ -31,6 +30,10 @@ test('parseSemver and bumpVersion handle patch, minor, major, and prerelease', (
   assert.equal(bumpVersion('1.2.3', 'major'), '2.0.0')
   assert.equal(bumpVersion('1.0.0', 'v2.0.0-rc.1'), '2.0.0-rc.1')
   assert.throws(() => parseSemver('invalid'))
+
+  assert.equal(findPreviousReleaseTag(['v1.2.0', 'v1.1.0', 'v1.0.0'], 'v1.2.0'), 'v1.1.0')
+  assert.equal(findPreviousReleaseTag(['v1.0.0'], 'v1.0.0'), null)
+  assert.equal(findPreviousReleaseTag([], 'v1.0.0'), null)
 })
 
 test('updateCargoTomlVersion and updateCargoLockMengdeckVersion only mutate mengdeck version', () => {
@@ -53,33 +56,26 @@ test('updateCargoTomlVersion and updateCargoLockMengdeckVersion only mutate meng
   assert.equal(JSON.parse(pkgLock).packages[''].version, '1.1.0')
 })
 
-test('CHANGELOG grouping, prepending, and extraction are idempotent', () => {
-  const grouped = groupCommitsForChangelog([
+test('groupCommitsForReleaseNotes categorizes commits and drops release/skip-ci noise', () => {
+  const grouped = groupCommitsForReleaseNotes([
     'feat(updater): add signed auto-update',
     'fix(capture): prevent replay deadlock',
     'chore(release): release v1.0.0',
-    'docs(readme): sync download links [skip ci]',
+    'docs(readme): sync links [skip ci]',
   ])
   assert.ok(grouped.includes('新增功能 / Features'))
   assert.ok(grouped.includes('问题修复 / Bug Fixes'))
   assert.equal(grouped.includes('chore(release)'), false)
   assert.equal(grouped.includes('[skip ci]'), false)
-
-  const base = '# Changelog\n\n## [1.0.0] - 2026-12-30\n\nInitial release.\n'
-  const updated = prependChangelogSection(base, '1.1.0', '2026-12-31', grouped)
-  assert.equal(prependChangelogSection(updated, '1.1.0', '2026-12-31', grouped), updated)
-  assert.ok(extractChangelogSection(updated, '1.1.0').includes('add signed auto-update'))
-  assert.equal(extractChangelogSection(updated, '1.0.0'), 'Initial release.')
 })
 
-test('checkConsistency catches drift and passes when aligned without touching README', () => {
+test('checkConsistency catches drift and passes without CHANGELOG.md', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mengdeck-release-check-'))
   try {
     const tauriDir = path.join(dir, 'src-tauri')
     const feDir = path.join(dir, 'frontend')
     mkdirSync(tauriDir, { recursive: true })
     mkdirSync(feDir, { recursive: true })
-    writeFileSync(path.join(dir, 'CHANGELOG.md'), '# Changelog\n\n## [1.0.0] - 2026-12-30\n\nInit.\n')
     writeFileSync(path.join(tauriDir, 'tauri.conf.json'), JSON.stringify({ version: '1.0.0' }))
     writeFileSync(path.join(tauriDir, 'Cargo.toml'), '[package]\nname = "mengdeck"\nversion = "1.0.0"\n')
     writeFileSync(path.join(tauriDir, 'Cargo.lock'), '[[package]]\nname = "mengdeck"\nversion = "1.0.0"\n')
@@ -98,7 +94,7 @@ test('checkConsistency catches drift and passes when aligned without touching RE
   }
 })
 
-test('buildUpdaterManifest maps versionless multi-platform signed assets and tolerates missing platforms', () => {
+test('buildUpdaterManifest maps versionless assets and builds release notes from dynamic notesBody', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mengdeck-manifest-'))
   try {
     writeFileSync(path.join(dir, 'MengDeck-macos-arm64.app.tar.gz'), 'mac-arm')
@@ -107,16 +103,18 @@ test('buildUpdaterManifest maps versionless multi-platform signed assets and tol
     writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe.sig'), 'sig-win-x64\n')
     writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage'), 'linux-unsigned')
 
+    const notesBody = groupCommitsForReleaseNotes(['feat(app): initial release'])
     const manifest = buildUpdaterManifest({
       version: '1.0.0',
       tag: 'v1.0.0',
       repo: 'xm928042/mengdeck',
       assetsDir: dir,
-      notes: 'Release notes',
+      notes: notesBody,
       pubDate: '2026-12-30T00:00:00Z',
     })
 
     assert.equal(manifest.version, '1.0.0')
+    assert.ok(manifest.notes.includes('initial release'))
     assert.deepEqual(Object.keys(manifest.platforms).sort(), ['darwin-aarch64', 'windows-x86_64'])
     assert.equal(manifest.platforms['darwin-aarch64'].signature, 'sig-mac-arm')
     assert.ok(manifest.platforms['windows-x86_64'].url.endsWith('/v1.0.0/MengDeck-windows-x64-setup.exe'))
@@ -126,10 +124,12 @@ test('buildUpdaterManifest maps versionless multi-platform signed assets and tol
       tag: 'v1.0.0',
       repo: 'xm928042/mengdeck',
       assetsDir: dir,
-      changelogContent: '# Changelog\n\n## [1.0.0] - 2026-12-30\n\n### 新增功能\n- 首版上线\n',
+      notesBody,
+      prevTag: 'v0.9.0',
       hasManifest: true,
     })
-    assert.ok(notes.includes('首版上线'))
+    assert.ok(notes.includes('initial release'))
+    assert.ok(notes.includes('compare/v0.9.0...v1.0.0'))
     assert.ok(notes.includes('latest.json'))
     assert.ok(notes.includes('SHA256SUMS.txt'))
   } finally {

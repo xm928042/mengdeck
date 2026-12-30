@@ -1,21 +1,25 @@
 #!/usr/bin/env node
 /**
- * 扫描无版本号命名的多平台签名打包产物，生成 Tauri Updater 标准 `latest.json` 与 GitHub Release `release-notes.md`。
- * 零外部依赖（Node 22+）。
+ * 扫描无版本号命名的多平台签名打包产物，直接基于 Git 提交历史生成
+ * Tauri Updater 标准 `latest.json` 与 GitHub Release `release-notes.md`（零 CHANGELOG.md 依赖）。
  */
 
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { extractChangelogSection, parseSemver } from './release.mjs'
+import {
+  collectCommitsForRelease,
+  groupCommitsForReleaseNotes,
+  parseSemver,
+} from './release.mjs'
 
 const PLATFORM_MATCHERS = [
-  { key: 'darwin-aarch64', match: (name) => /^MengDeck-macos-arm64\.app\.tar\.gz$/i.test(name), label: 'macOS Apple Silicon (arm64)' },
-  { key: 'darwin-x86_64', match: (name) => /^MengDeck-macos-x64\.app\.tar\.gz$/i.test(name), label: 'macOS Intel (x64)' },
-  { key: 'windows-x86_64', match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name), label: 'Windows x64 (NSIS)' },
-  { key: 'windows-aarch64', match: (name) => /^MengDeck-windows-arm64-setup\.exe$/i.test(name), label: 'Windows ARM64 (NSIS)' },
-  { key: 'linux-x86_64', match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name), label: 'Linux x64 (AppImage)' },
+  { key: 'darwin-aarch64', match: (name) => /^MengDeck-macos-arm64\.app\.tar\.gz$/i.test(name) },
+  { key: 'darwin-x86_64', match: (name) => /^MengDeck-macos-x64\.app\.tar\.gz$/i.test(name) },
+  { key: 'windows-x86_64', match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name) },
+  { key: 'windows-aarch64', match: (name) => /^MengDeck-windows-arm64-setup\.exe$/i.test(name) },
+  { key: 'linux-x86_64', match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name) },
 ]
 
 export function buildUpdaterManifest({ version, tag, repo, assetsDir, notes = '', pubDate = null }) {
@@ -46,20 +50,24 @@ export function buildUpdaterManifest({ version, tag, repo, assetsDir, notes = ''
   }
 }
 
-export function buildReleaseNotes({ version, tag, repo, assetsDir, changelogContent = '', hasManifest = false }) {
+export function buildReleaseNotes({ version, tag, repo, assetsDir, notesBody = '', prevTag = null, hasManifest = false }) {
   const cleanVersion = parseSemver(version).raw
   const cleanTag = tag || `v${cleanVersion}`
   const baseUrl = `https://github.com/${repo}/releases/download/${cleanTag}`
-  const changelogSection = extractChangelogSection(changelogContent, cleanVersion)
   const files = existsSync(assetsDir)
     ? readdirSync(assetsDir).filter((f) => !f.endsWith('.sig') && f !== 'SHA256SUMS.txt' && f !== 'latest.json').sort()
     : []
 
   const lines = [`# MengDeck ${cleanTag}`, '']
-  if (changelogSection) {
-    lines.push(changelogSection, '')
+  const body = String(notesBody ?? '').trim()
+  if (body) {
+    lines.push(body, '')
   } else {
-    lines.push(`发布版本 \`${cleanTag}\`。请查看下方安装包与提交记录。`, '')
+    lines.push(`发布版本 \`${cleanTag}\`。`, '')
+  }
+
+  if (prevTag) {
+    lines.push(`**Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${cleanTag}`, '')
   }
 
   lines.push('## 下载与安装包 / Downloads', '')
@@ -88,8 +96,9 @@ function parseArgs(argv) {
     version: '',
     tag: '',
     repo: 'xm928042/mengdeck',
+    repoDir: process.cwd(),
     assetsDir: 'release-assets',
-    changelog: 'CHANGELOG.md',
+    notes: '',
     outManifest: 'release-assets/latest.json',
     outNotes: 'release-notes.md',
   }
@@ -98,8 +107,9 @@ function parseArgs(argv) {
     if (arg === '--version') opts.version = argv[++i] ?? ''
     else if (arg === '--tag') opts.tag = argv[++i] ?? ''
     else if (arg === '--repo') opts.repo = argv[++i] ?? ''
+    else if (arg === '--repo-dir') opts.repoDir = argv[++i] ?? process.cwd()
     else if (arg === '--assets-dir') opts.assetsDir = argv[++i] ?? ''
-    else if (arg === '--changelog') opts.changelog = argv[++i] ?? ''
+    else if (arg === '--notes') opts.notes = argv[++i] ?? ''
     else if (arg === '--out-manifest') opts.outManifest = argv[++i] ?? ''
     else if (arg === '--out-notes') opts.outNotes = argv[++i] ?? ''
     else throw new Error(`未知参数: ${arg}`)
@@ -114,8 +124,14 @@ function main() {
   }
   const cleanVersion = parseSemver(opts.version).raw
   const tag = opts.tag || `v${cleanVersion}`
-  const changelogContent = existsSync(opts.changelog) ? readFileSync(opts.changelog, 'utf8') : ''
-  const notesBody = extractChangelogSection(changelogContent, cleanVersion)
+
+  let prevTag = null
+  let notesBody = opts.notes.trim()
+  if (!notesBody) {
+    const collected = collectCommitsForRelease(opts.repoDir, tag)
+    prevTag = collected.prevTag
+    notesBody = groupCommitsForReleaseNotes(collected.commits)
+  }
 
   const manifest = buildUpdaterManifest({
     version: cleanVersion,
@@ -137,7 +153,8 @@ function main() {
     tag,
     repo: opts.repo,
     assetsDir: opts.assetsDir,
-    changelogContent,
+    notesBody,
+    prevTag,
     hasManifest: platformCount > 0,
   })
   writeFileSync(opts.outNotes, releaseNotes, 'utf8')

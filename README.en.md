@@ -88,4 +88,3 @@ cd src-tauri && cargo check --all-targets --locked && cargo clippy --all-targets
 
 - Simplified Chinese README: [README.md](README.md)
 - User Manual: [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
-- Design System Specification: [design-system/mengdeck/MASTER.md](design-system/mengdeck/MASTER.md)

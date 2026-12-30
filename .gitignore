@@ -36,4 +36,10 @@ Thumbs.db
 # Local dev data
 .dev-data/
 
+# Internal agent rules, design specs, PRDs, and local changelogs (local-only)
+AGENTS.md
+CHANGELOG.md
+design-system/
+docs/prd/
+
 graphify-out

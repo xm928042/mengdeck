@@ -457,6 +457,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -480,7 +482,6 @@ jobs:
             --tag "$RELEASE_TAG" \
             --repo "$REPO" \
             --assets-dir release-assets \
-            --changelog CHANGELOG.md \
             --out-manifest release-assets/latest.json \
             --out-notes release-notes.md
 
