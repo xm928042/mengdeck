@@ -15,13 +15,6 @@ on:
           - windows
           - macos
           - linux
-      windows_bundle_mode:
-        description: Windows output mode (portable skips NSIS/MSI installers for faster builds)
-        type: choice
-        default: all
-        options:
-          - all
-          - portable
       publish_as_draft:
         description: Create a Draft Release instead of publishing immediately (workflow_dispatch only)
         type: boolean
@@ -118,14 +111,6 @@ jobs:
               platform: "windows",
               target: "x86_64-pc-windows-msvc",
               arch: "x64",
-              ext: ".exe",
-              run_tests: true,
-            },
-            {
-              os: "windows-11-arm",
-              platform: "windows",
-              target: "aarch64-pc-windows-msvc",
-              arch: "arm64",
               ext: ".exe",
               run_tests: true,
             },
@@ -274,8 +259,13 @@ jobs:
           else
             printf '%s\n' '{"build":{"beforeBuildCommand":""}}' > "$override"
           fi
+          bundles="appimage,deb"
+          if [[ "${{ matrix.target }}" == *apple-darwin ]]; then
+            bundles="dmg,app"
+          fi
           ./frontend/node_modules/.bin/tauri build \
             --ci \
+            --bundles "$bundles" \
             --target "${{ matrix.target }}" \
             --config src-tauri/tauri.release.conf.json \
             --config "$override"
@@ -283,8 +273,6 @@ jobs:
       - name: Build Tauri app (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
         run: |
           foreach ($v in @("TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")) {
             $cur = [System.Environment]::GetEnvironmentVariable($v, "Process")
@@ -301,81 +289,35 @@ jobs:
           $tauriArgs = @(
             "build",
             "--ci",
+            "--bundles", "nsis",
             "--target", "${{ matrix.target }}",
             "--config", "src-tauri/tauri.release.conf.json",
             "--config", $overridePath
           )
-          if ($env:WINDOWS_BUNDLE_MODE -eq "portable") {
-            $tauriArgs += "--no-bundle"
-          }
           Write-Host "Running tauri $($tauriArgs -join ' ')"
           & .\frontend\node_modules\.bin\tauri.cmd @tauriArgs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
 
-      - name: Package Windows versionless portable archive & collect installers
+      - name: Collect Windows versionless installer
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
         run: |
           $ErrorActionPreference = "Stop"
           $releaseDir = "src-tauri/target/${{ matrix.target }}/release"
-          $appExe = Join-Path $releaseDir "MengDeck.exe"
-          if (-not (Test-Path $appExe)) {
-            throw "Built Windows executable not found in $releaseDir"
-          }
-          $cliExe = "src-tauri/binaries/simmock-cli-${{ matrix.target }}.exe"
-          if (-not (Test-Path $cliExe)) {
-            throw "Staged simmock-cli binary not found at $cliExe"
-          }
-
-          $winArch = if ("${{ matrix.target }}" -like "aarch64-*") { "arm64" } else { "x64" }
-          $portableName = "MengDeck-windows-$winArch-portable"
-          $portableDir = Join-Path "dist" $portableName
-          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          $nsisDir = Join-Path $releaseDir "bundle/nsis"
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
-          Copy-Item -Path $appExe -Destination (Join-Path $portableDir "MengDeck.exe") -Force
-          Copy-Item -Path $cliExe -Destination (Join-Path $portableDir "simmock-cli.exe") -Force
-
-          $readmeLines = @(
-            "MengDeck (Windows $winArch 绿色免安装版 / Portable)",
-            "",
-            "使用说明 / Usage:",
-            "1. 解压整个压缩包到任意可写目录后，直接双击 MengDeck.exe 启动。",
-            "2. 请务必保持 MengDeck.exe 与 simmock-cli.exe 位于同一目录（性能压测功能依赖该独立子进程）。",
-            "3. 本应用依赖 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装；如缺失请从微软官网安装 Evergreen WebView2 Runtime）。",
-            "4. 若首次启动出现 Windows SmartScreen 未签名提示，请点击「更多信息」 -> 「仍要运行」。",
-            "5. 敏感凭据通过 Windows Credential Manager 安全保存，不会明文写入项目目录。"
-          )
-          Set-Content -Path (Join-Path $portableDir "README.txt") -Value $readmeLines -Encoding UTF8
-
-          $zipPath = Join-Path "release-assets" "$portableName.zip"
-          Compress-Archive -Path $portableDir -DestinationPath $zipPath -Force
-
-          if ($env:WINDOWS_BUNDLE_MODE -ne "portable") {
-            $nsisDir = Join-Path $releaseDir "bundle/nsis"
-            $msiDir = Join-Path $releaseDir "bundle/msi"
-            if (Test-Path $nsisDir) {
-              $setupExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Select-Object -First 1
-              if ($setupExe) {
-                $destExe = Join-Path "release-assets" "MengDeck-windows-$winArch-setup.exe"
-                Copy-Item -Path $setupExe.FullName -Destination $destExe -Force
-                $sigPath = "$($setupExe.FullName).sig"
-                if (Test-Path $sigPath) {
-                  Copy-Item -Path $sigPath -Destination "$destExe.sig" -Force
-                }
-              }
-            }
-            if (Test-Path $msiDir) {
-              $msiFile = Get-ChildItem -Path $msiDir -Filter "*.msi" -File | Select-Object -First 1
-              if ($msiFile) {
-                $destMsi = Join-Path "release-assets" "MengDeck-windows-$winArch.msi"
-                Copy-Item -Path $msiFile.FullName -Destination $destMsi -Force
-              }
-            }
+          $setupExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Select-Object -First 1
+          if (-not $setupExe) {
+            throw "Built Windows NSIS installer not found in $nsisDir"
+          }
+          $destExe = Join-Path "release-assets" "MengDeck-windows-x64-setup.exe"
+          Copy-Item -Path $setupExe.FullName -Destination $destExe -Force
+          $sigPath = "$($setupExe.FullName).sig"
+          if (Test-Path $sigPath) {
+            Copy-Item -Path $sigPath -Destination "$destExe.sig" -Force
           }
 
           Get-ChildItem -Path "release-assets" | Format-Table Name, Length
@@ -433,13 +375,6 @@ jobs:
               break
             done
           fi
-          if [[ -d "$bundle_root/rpm" ]]; then
-            for rpm_file in "$bundle_root/rpm"/*.rpm; do
-              [[ -f "$rpm_file" ]] || continue
-              cp -f "$rpm_file" "release-assets/MengDeck-linux-x64.rpm"
-              break
-            done
-          fi
           ls -lh release-assets/
 
       - name: Upload built artifacts
@@ -484,6 +419,8 @@ jobs:
             --assets-dir release-assets \
             --out-manifest release-assets/latest.json \
             --out-notes release-notes.md
+          # Signatures are already embedded inside latest.json; do not publish raw .sig files.
+          rm -f release-assets/*.sig
 
       - name: Generate SHA256SUMS.txt
         shell: bash
@@ -492,6 +429,7 @@ jobs:
           cd release-assets
           rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
+          ls -lh .
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release

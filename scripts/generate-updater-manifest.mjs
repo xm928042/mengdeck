@@ -18,8 +18,15 @@ const PLATFORM_MATCHERS = [
   { key: 'darwin-aarch64', match: (name) => /^MengDeck-macos-arm64\.app\.tar\.gz$/i.test(name) },
   { key: 'darwin-x86_64', match: (name) => /^MengDeck-macos-x64\.app\.tar\.gz$/i.test(name) },
   { key: 'windows-x86_64', match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name) },
-  { key: 'windows-aarch64', match: (name) => /^MengDeck-windows-arm64-setup\.exe$/i.test(name) },
   { key: 'linux-x86_64', match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name) },
+]
+
+const INSTALLER_LABELS = [
+  { match: (name) => /^MengDeck-macos-arm64\.dmg$/i.test(name), zh: 'macOS Apple Silicon（M1 / M2 / M3 / M4）', en: 'macOS Apple Silicon (M1 / M2 / M3 / M4)' },
+  { match: (name) => /^MengDeck-macos-x64\.dmg$/i.test(name), zh: 'macOS Intel 芯片', en: 'macOS Intel' },
+  { match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name), zh: 'Windows x64 安装版（支持应用内自动更新）', en: 'Windows x64 installer (supports in-app auto-update)' },
+  { match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name), zh: 'Linux x64 AppImage（支持应用内自动更新）', en: 'Linux x64 AppImage (supports in-app auto-update)' },
+  { match: (name) => /^MengDeck-linux-x64\.deb$/i.test(name), zh: 'Linux x64 DEB（Debian / Ubuntu）', en: 'Linux x64 DEB (Debian / Ubuntu)' },
 ]
 
 export function buildUpdaterManifest({ version, tag, repo, assetsDir, notes = '', pubDate = null }) {
@@ -54,9 +61,21 @@ export function buildReleaseNotes({ version, tag, repo, assetsDir, notesBody = '
   const cleanVersion = parseSemver(version).raw
   const cleanTag = tag || `v${cleanVersion}`
   const baseUrl = `https://github.com/${repo}/releases/download/${cleanTag}`
-  const files = existsSync(assetsDir)
-    ? readdirSync(assetsDir).filter((f) => !f.endsWith('.sig') && f !== 'SHA256SUMS.txt' && f !== 'latest.json').sort()
-    : []
+  const allFiles = existsSync(assetsDir) ? readdirSync(assetsDir) : []
+  const userInstallers = allFiles
+    .filter(
+      (f) =>
+        !f.endsWith('.sig') &&
+        !f.endsWith('.app.tar.gz') &&
+        f !== 'SHA256SUMS.txt' &&
+        f !== 'latest.json',
+    )
+    .sort()
+
+  const labelFor = (file, lang) => {
+    const found = INSTALLER_LABELS.find((item) => item.match(file))
+    return found ? found[lang] : ''
+  }
 
   const lines = [`# MengDeck ${cleanTag}`, '']
   const body = String(notesBody ?? '').trim()
@@ -67,27 +86,59 @@ export function buildReleaseNotes({ version, tag, repo, assetsDir, notesBody = '
   }
 
   if (prevTag) {
-    lines.push(`**Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${cleanTag}`, '')
+    lines.push(`**完整变更对比**：https://github.com/${repo}/compare/${prevTag}...${cleanTag}`, '')
   }
 
-  lines.push('## 下载与安装包 / Downloads', '')
-  if (files.length > 0) {
-    for (const file of files) {
-      lines.push(`- [\`${file}\`](${baseUrl}/${encodeURIComponent(file)})`)
+  lines.push('## 下载安装包', '')
+  if (userInstallers.length > 0) {
+    for (const file of userInstallers) {
+      const desc = labelFor(file, 'zh')
+      lines.push(
+        desc
+          ? `- ${desc}：[\`${file}\`](${baseUrl}/${encodeURIComponent(file)})`
+          : `- [\`${file}\`](${baseUrl}/${encodeURIComponent(file)})`,
+      )
     }
   } else {
     lines.push('- （未检测到可列出的安装包资产）')
   }
   lines.push('')
 
-  lines.push('## 校验与自动更新 / Verification & Auto-Update', '')
-  lines.push(`- 文件完整性校验：[\`SHA256SUMS.txt\`](${baseUrl}/SHA256SUMS.txt)`)
+  lines.push('## 首次启动与自动更新', '')
+  lines.push(`- 完整性校验：[\`SHA256SUMS.txt\`](${baseUrl}/SHA256SUMS.txt)`)
   if (hasManifest) {
-    lines.push(`- Ed25519 签名更新清单：[\`latest.json\`](${baseUrl}/latest.json)（已安装旧版本可通过应用内「关于 MengDeck → 检查更新」或菜单栏「检查更新…」自动升级）`)
+    lines.push(`- 应用内自动更新：已嵌入 Ed25519 签名的 [\`latest.json\`](${baseUrl}/latest.json)（已安装旧版本可在菜单栏「检查更新…」或「关于 MengDeck」中一键升级）`)
   }
-  lines.push('- **macOS 首次打开提示**：若安装包尚未经 Apple 公证导致系统拦截，请右键应用图标选择「打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/MengDeck.app`。')
-  lines.push('- **Windows SmartScreen 提示**：若提示未识别发布者，请点击「更多信息」→「仍要运行」。')
+  lines.push('- **macOS 首次打开**：若系统提示未识别开发者，请右键 `MengDeck.app` 选择「打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/MengDeck.app`。')
+  lines.push('- **Windows SmartScreen 提示**：点击「更多信息」→「仍要运行」。')
   lines.push('')
+
+  lines.push('<details>', '<summary>English Release Notes</summary>', '')
+  lines.push('### Downloads', '')
+  if (userInstallers.length > 0) {
+    for (const file of userInstallers) {
+      const desc = labelFor(file, 'en')
+      lines.push(
+        desc
+          ? `- ${desc}: [\`${file}\`](${baseUrl}/${encodeURIComponent(file)})`
+          : `- [\`${file}\`](${baseUrl}/${encodeURIComponent(file)})`,
+      )
+    }
+  } else {
+    lines.push('- (No installer assets found)')
+  }
+  lines.push('')
+  lines.push('### Verification & First Launch', '')
+  lines.push(`- Checksums: [\`SHA256SUMS.txt\`](${baseUrl}/SHA256SUMS.txt)`)
+  if (hasManifest) {
+    lines.push(`- In-app auto-update manifest (Ed25519 signed): [\`latest.json\`](${baseUrl}/latest.json)`)
+  }
+  lines.push('- **macOS**: If blocked as unnotarized, right-click `MengDeck.app` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/MengDeck.app`.')
+  lines.push('- **Windows**: Click **More info** → **Run anyway** if SmartScreen prompts.')
+  if (prevTag) {
+    lines.push(`- **Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${cleanTag}`)
+  }
+  lines.push('', '</details>', '')
   return lines.join('\n')
 }
 

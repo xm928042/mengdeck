@@ -63,8 +63,8 @@ test('groupCommitsForReleaseNotes categorizes commits and drops release/skip-ci 
     'chore(release): release v1.0.0',
     'docs(readme): sync links [skip ci]',
   ])
-  assert.ok(grouped.includes('新增功能 / Features'))
-  assert.ok(grouped.includes('问题修复 / Bug Fixes'))
+  assert.ok(grouped.includes('### 新增功能'))
+  assert.ok(grouped.includes('### 问题修复'))
   assert.equal(grouped.includes('chore(release)'), false)
   assert.equal(grouped.includes('[skip ci]'), false)
 })
@@ -97,11 +97,16 @@ test('checkConsistency catches drift and passes without CHANGELOG.md', () => {
 test('buildUpdaterManifest maps versionless assets and builds release notes from dynamic notesBody', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mengdeck-manifest-'))
   try {
+    writeFileSync(path.join(dir, 'MengDeck-macos-arm64.dmg'), 'mac-arm-dmg')
     writeFileSync(path.join(dir, 'MengDeck-macos-arm64.app.tar.gz'), 'mac-arm')
     writeFileSync(path.join(dir, 'MengDeck-macos-arm64.app.tar.gz.sig'), 'sig-mac-arm\n')
+    writeFileSync(path.join(dir, 'MengDeck-macos-x64.app.tar.gz'), 'mac-x64')
+    writeFileSync(path.join(dir, 'MengDeck-macos-x64.app.tar.gz.sig'), 'sig-mac-x64\n')
     writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe'), 'win-x64')
     writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe.sig'), 'sig-win-x64\n')
-    writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage'), 'linux-unsigned')
+    writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage'), 'linux-appimage')
+    writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage.sig'), 'sig-linux-x64\n')
+    writeFileSync(path.join(dir, 'MengDeck-linux-x64.deb'), 'linux-deb')
 
     const notesBody = groupCommitsForReleaseNotes(['feat(app): initial release'])
     const manifest = buildUpdaterManifest({
@@ -115,7 +120,12 @@ test('buildUpdaterManifest maps versionless assets and builds release notes from
 
     assert.equal(manifest.version, '1.0.0')
     assert.ok(manifest.notes.includes('initial release'))
-    assert.deepEqual(Object.keys(manifest.platforms).sort(), ['darwin-aarch64', 'windows-x86_64'])
+    assert.deepEqual(Object.keys(manifest.platforms).sort(), [
+      'darwin-aarch64',
+      'darwin-x86_64',
+      'linux-x86_64',
+      'windows-x86_64',
+    ])
     assert.equal(manifest.platforms['darwin-aarch64'].signature, 'sig-mac-arm')
     assert.ok(manifest.platforms['windows-x86_64'].url.endsWith('/v1.0.0/MengDeck-windows-x64-setup.exe'))
 
@@ -130,6 +140,13 @@ test('buildUpdaterManifest maps versionless assets and builds release notes from
     })
     assert.ok(notes.includes('initial release'))
     assert.ok(notes.includes('compare/v0.9.0...v1.0.0'))
+    assert.ok(notes.includes('MengDeck-macos-arm64.dmg'))
+    assert.ok(notes.includes('MengDeck-windows-x64-setup.exe'))
+    assert.ok(notes.includes('MengDeck-linux-x64.AppImage'))
+    assert.ok(notes.includes('MengDeck-linux-x64.deb'))
+    assert.equal(notes.includes('.app.tar.gz'), false)
+    assert.equal(notes.includes('.sig'), false)
+    assert.ok(notes.includes('<summary>English Release Notes</summary>'))
     assert.ok(notes.includes('latest.json'))
     assert.ok(notes.includes('SHA256SUMS.txt'))
   } finally {
