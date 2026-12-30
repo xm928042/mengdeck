@@ -54,7 +54,7 @@
 - **原生进程内 `simmock-core` 内核**：`src-tauri/` 直接内嵌上游纯 Rust `simmock-core`（`simmock-faker` / `simmock-template` / `simmock-matcher` / `simmock-protocol` / `simmock-runner`），无任何外部脚本解释器双轨。
 - **纯文本真源 + SQLite WAL 运行缓存**：项目与个人请求以纯文本 JSON / `.proto` 落盘，天然适合 Git 版本控制；应用私有 SQLite（WAL）仅保存搜索索引、实时流量日志、快照历史、同步基线与非敏感应用设置。
 - **单主密钥 OS 钥匙串信封**：环境变量密钥、数据源密码与同步令牌统一加密保存于应用私有 `0600` 信封文件 `vault-os.enc`（AES-256-GCM），操作系统钥匙串仅保存单个主密钥并支持会话内缓存与非交互读取。
-- **零 JS 沙箱 & 零 Secret 泄露**：严禁嵌入任何 JS 引擎（无 `pm.*` / `eval()` / `new Function()`），前后置逻辑统一基于 `minijinja` 沙箱与结构化步骤；桌面出站策略默认放行本地联调地址并防透传代理自循环。
+- **原生表达式沙箱 & 零明文密钥**：前后置逻辑与断言统一基于 `minijinja` 沙箱与结构化步骤执行；桌面出站策略默认放行本地联调地址并防透传代理自循环。
 
 ```text
 ~/Documents/MengDeck/             # 唯一本地存储根目录（可在设置中迁移）

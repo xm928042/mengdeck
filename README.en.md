@@ -54,7 +54,7 @@ English | [简体中文](README.md) · [Downloads](#downloads--installation) · 
 - **In-Process `simmock-core` Kernel**: `src-tauri/` embeds the upstream pure Rust `simmock-core` crates directly—zero Node/Python sidecar runtime.
 - **Plain-Text Source of Truth + SQLite WAL**: Workspace definitions live as plain-text JSON / `.proto` files for clean Git review; app-private SQLite (`WAL`) caches indexes, traffic logs, snapshots, sync baselines, and non-sensitive settings.
 - **Single-Master-Key OS Keychain Envelope**: Secrets are AES-256-GCM encrypted in `vault-os.enc` (`0600`), while the OS keychain stores only a single master key with in-memory session caching and non-interactive reads.
-- **Zero JS Sandbox & Zero Plaintext Secrets**: No embedded JS engine (`pm.*`, `eval()`, `new Function()`); all expressions run in a sandboxed `minijinja` runtime. Desktop outbound policy permits local targets while blocking mock passthrough self-loops.
+- **Native Sandboxed Expressions & Zero Plaintext Secrets**: Pre/post steps and assertions run in a sandboxed `minijinja` runtime with structured pipelines. Desktop outbound policy permits local targets while blocking mock passthrough self-loops.
 
 ```text
 ~/Documents/MengDeck/             # Single local storage root (movable in Settings)
