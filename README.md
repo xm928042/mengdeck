@@ -4,7 +4,7 @@
 
 # MengDeck
 
-**新一代开源跨平台 API 调试 · 本地 Mock 服务 · HTTP/HTTPS 抓包一体化桌面工作台**
+** API 调试 · 本地 Mock 服务 · HTTP/HTTPS 抓包一体化桌面工作台**
 
 [![Latest Release](https://img.shields.io/github/v/release/xm928042/mengdeck?label=Release&color=2563eb)](https://github.com/xm928042/mengdeck/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/xm928042/mengdeck/ci.yml?label=CI)](https://github.com/xm928042/mengdeck/actions/workflows/ci.yml)
