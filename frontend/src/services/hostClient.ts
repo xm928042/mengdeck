@@ -24,6 +24,7 @@ import { parseDemoPostmanCollectionToRequests } from '../utils/postmanRequestImp
 import {
   EVENT_CAPTURE_ENTRY_BATCH,
   EVENT_CAPTURE_INTERCEPT_PENDING,
+  EVENT_CAPTURE_REPLAY_PROGRESS,
   EVENT_CAPTURE_STATUS_CHANGED,
   EVENT_MENU_ACTION,
   EVENT_MOCK_TRAFFIC,
@@ -51,6 +52,7 @@ import {
   type PendingIntercept,
   type ReplayAdvancedReport,
   type ReplayAdvancedRequest,
+  type ReplayProgressEvent,
   type SysProxySnapshot,
   type UpstreamProxyProbeResult,
   type ActiveLoadRunSummary,
@@ -279,6 +281,7 @@ export const HOST_IPC_COMMANDS = {
   captureRedoEntries: 'capture_redo_entries',
   captureReplayEntry: 'capture_replay_entry',
   captureReplayAdvanced: 'capture_replay_advanced',
+  captureCancelReplayAdvanced: 'capture_cancel_replay_advanced',
   captureExportHar: 'capture_export_har',
   captureImportHar: 'capture_import_har',
   captureLaunchBrowser: 'capture_launch_browser',
@@ -4127,6 +4130,16 @@ export function createBrowserDemoTransport(): HostTransport {
       case HOST_IPC_COMMANDS.captureReplayAdvanced: {
         const req = args.req as ReplayAdvancedRequest
         const total = req.per_worker ? req.count * req.concurrency : req.count
+        emitDemo(EVENT_CAPTURE_REPLAY_PROGRESS, {
+          run_id: 'demo-run',
+          entry_id: req.entry_id,
+          total,
+          completed: 0,
+          succeeded: 0,
+          failed: 0,
+          running: true,
+          cancelled: false,
+        } satisfies ReplayProgressEvent)
         const report: ReplayAdvancedReport = {
           total,
           succeeded: total,
@@ -4136,9 +4149,22 @@ export function createBrowserDemoTransport(): HostTransport {
           p95_ms: 24,
           max_ms: 25,
           entry_ids: [],
+          cancelled: false,
         }
+        emitDemo(EVENT_CAPTURE_REPLAY_PROGRESS, {
+          run_id: 'demo-run',
+          entry_id: req.entry_id,
+          total,
+          completed: total,
+          succeeded: total,
+          failed: 0,
+          running: false,
+          cancelled: false,
+        } satisfies ReplayProgressEvent)
         return report
       }
+      case HOST_IPC_COMMANDS.captureCancelReplayAdvanced:
+        return false
       case HOST_IPC_COMMANDS.captureExportHar:
         return JSON.stringify(
           {
@@ -5888,6 +5914,10 @@ export class HostClient {
     return this.invoke<ReplayAdvancedReport>(HOST_IPC_COMMANDS.captureReplayAdvanced, { req })
   }
 
+  captureCancelReplayAdvanced(): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.captureCancelReplayAdvanced)
+  }
+
   captureExportHar(
     ids: string[] | null,
     filter: CaptureListFilter | null,
@@ -5956,6 +5986,16 @@ export class HostClient {
       return () => {}
     }
     return transport.listen<InterceptPendingEvent>(EVENT_CAPTURE_INTERCEPT_PENDING, handler)
+  }
+
+  async onCaptureReplayProgress(
+    handler: (event: ReplayProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<ReplayProgressEvent>(EVENT_CAPTURE_REPLAY_PROGRESS, handler)
   }
 
   // ---------------------------------------------------------------------------

@@ -20,6 +20,8 @@ use uuid::Uuid;
 use crate::error::DesktopHostError;
 
 pub const SERVICE_PREFIX: &str = "dev.mengdeck.desktop";
+/// Account name for the single OS keychain master key encrypting `vault-os.enc`.
+pub const OS_MASTER_KEY_ACCOUNT: &str = "vault-master-key";
 
 /// Structured Keychain slot descriptor used by `secret_set_slot` / `secret_has_slot` /
 /// `secret_delete_slot` to avoid ad-hoc caller-constructed scope strings.
@@ -218,6 +220,7 @@ fn validate_slot_segment(label: &str, raw: &str) -> Result<String, DesktopHostEr
 }
 const VAULT_CIPHER: &str = "aes-256-gcm";
 const VAULT_FILE_NAME: &str = "vault.enc";
+const OS_VAULT_FILE_NAME: &str = "vault-os.enc";
 const VAULT_KEY_NAME: &str = "vault.key";
 const VAULT_INDEX_NAME: &str = "vault-index.json";
 const VAULT_META_NAME: &str = "vault-meta.json";
@@ -281,21 +284,98 @@ struct VaultState {
     fallback_active: bool,
     keychain_locked: bool,
     last_os_error: Option<String>,
+    os_master_key: Option<[u8; MASTER_KEY_LEN]>,
+    os_store_cache: Option<SecretStoreMap>,
     index: VaultKeyIndex,
     meta: VaultMeta,
 }
 
+impl Drop for VaultState {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.os_master_key {
+            key.fill(0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+#[cfg(target_os = "macos")]
+const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+const INTERACTION_NOT_ALLOWED_MSG: &str = "User interaction is not allowed";
+
+#[cfg(target_os = "macos")]
+static MACOS_KEYCHAIN_INTERACTION_LOCK: Mutex<()> = Mutex::new(());
+
 /// Abstraction over the OS native keychain so fallback lifecycles can be tested deterministically.
 pub(crate) trait OsKeyringBackend: Send + Sync {
-    fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error>;
+    fn get_password(
+        &self,
+        service: &str,
+        key: &str,
+        allow_interaction: bool,
+    ) -> Result<String, keyring::Error>;
     fn set_password(&self, service: &str, key: &str, value: &str) -> Result<(), keyring::Error>;
     fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error>;
 }
 
 struct NativeOsKeyringBackend;
 
+#[cfg(target_os = "macos")]
+fn map_macos_sec_error(err: security_framework::base::Error) -> keyring::Error {
+    match err.code() {
+        ERR_SEC_ITEM_NOT_FOUND => keyring::Error::NoEntry,
+        ERR_SEC_INTERACTION_NOT_ALLOWED => {
+            keyring::Error::PlatformFailure(INTERACTION_NOT_ALLOWED_MSG.into())
+        }
+        _ => {
+            let msg = err
+                .message()
+                .unwrap_or_else(|| format!("OSStatus {}", err.code()));
+            keyring::Error::PlatformFailure(msg.into())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl OsKeyringBackend for NativeOsKeyringBackend {
-    fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error> {
+    fn get_password(
+        &self,
+        service: &str,
+        key: &str,
+        allow_interaction: bool,
+    ) -> Result<String, keyring::Error> {
+        let _serial = MACOS_KEYCHAIN_INTERACTION_LOCK.lock().ok();
+        let _no_ui = if !allow_interaction {
+            security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().ok()
+        } else {
+            None
+        };
+        let bytes = security_framework::passwords::get_generic_password(service, key)
+            .map_err(map_macos_sec_error)?;
+        String::from_utf8(bytes)
+            .map_err(|err| keyring::Error::BadEncoding(err.into_bytes()))
+    }
+
+    fn set_password(&self, service: &str, key: &str, value: &str) -> Result<(), keyring::Error> {
+        security_framework::passwords::set_generic_password(service, key, value.as_bytes())
+            .map_err(map_macos_sec_error)
+    }
+
+    fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error> {
+        security_framework::passwords::delete_generic_password(service, key)
+            .map_err(map_macos_sec_error)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl OsKeyringBackend for NativeOsKeyringBackend {
+    fn get_password(
+        &self,
+        service: &str,
+        key: &str,
+        _allow_interaction: bool,
+    ) -> Result<String, keyring::Error> {
         keyring::Entry::new(service, key)?.get_password()
     }
 
@@ -349,6 +429,8 @@ impl KeyringVault {
                 fallback_active,
                 keychain_locked: false,
                 last_os_error: meta.last_os_error.clone(),
+                os_master_key: None,
+                os_store_cache: None,
                 index,
                 meta,
             })),
@@ -389,10 +471,18 @@ impl KeyringVault {
         }
         let probe_res = self
             .os_backend
-            .get_password(&format!("{SERVICE_PREFIX}:__probe__"), "status");
+            .get_password(SERVICE_PREFIX, OS_MASTER_KEY_ACCOUNT, false);
         if let Ok(mut guard) = self.inner.lock() {
             match probe_res {
-                Ok(_) | Err(keyring::Error::NoEntry) => {
+                Ok(b64) => {
+                    if let Ok(key) = decode_master_key_b64(&b64) {
+                        guard.os_master_key = Some(key);
+                    }
+                    guard.keychain_locked = false;
+                    guard.last_os_error = None;
+                    guard.fallback_active = self.vault_file_path().exists();
+                }
+                Err(keyring::Error::NoEntry) => {
                     guard.keychain_locked = false;
                     guard.last_os_error = None;
                     guard.fallback_active = self.vault_file_path().exists();
@@ -483,26 +573,16 @@ impl KeyringVault {
         let mut stored_in_os = false;
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
-            let service = format!("{SERVICE_PREFIX}:{scope}");
-            match self.os_backend.set_password(&service, key, value) {
-                Ok(()) => {
-                    stored_in_os = true;
-                    guard.keychain_locked = false;
-                    guard.last_os_error = None;
+            if let Some(master_key) = self.load_or_init_os_master_key(&mut guard, true, true)? {
+                self.ensure_os_store_loaded(&mut guard, &master_key)?;
+                if let Some(ref mut os_store) = guard.os_store_cache {
+                    os_store
+                        .entry(scope.to_string())
+                        .or_default()
+                        .insert(key.to_string(), value.to_string());
+                    encrypt_store_file(&self.os_vault_file_path(), &master_key, os_store)?;
                 }
-                Err(err) => {
-                    let msg = err.to_string();
-                    if !fallback_policy_allows(self.is_linux_platform, &msg) {
-                        guard.keychain_locked = true;
-                        guard.last_os_error = Some(msg.clone());
-                        guard.meta.last_os_error = Some(msg.clone());
-                        guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                        let _ = self.save_vault_meta(&guard.meta);
-                        return Err(keychain_locked_error(&msg));
-                    }
-                    guard.fallback_active = true;
-                    guard.last_os_error = Some(msg);
-                }
+                stored_in_os = true;
             }
         }
 
@@ -514,6 +594,7 @@ impl KeyringVault {
                 if remove_from_store(&mut store, scope, key) {
                     if store.is_empty() {
                         remove_file_if_exists(&self.vault_file_path())?;
+                        remove_file_if_exists(&self.vault_key_path())?;
                         guard.fallback_active = false;
                     } else {
                         self.save_encrypted_store(&store)?;
@@ -524,6 +605,9 @@ impl KeyringVault {
             }
             remove_from_meta(&mut next_meta, scope, key);
             next_meta.last_os_error = None;
+            // Clean up any legacy per-entry OS keychain item for this slot best-effort.
+            let legacy_service = format!("{SERVICE_PREFIX}:{scope}");
+            let _ = self.os_backend.delete_credential(&legacy_service, key);
         } else {
             guard.fallback_active = true;
             let mut store = self.load_encrypted_store()?;
@@ -554,7 +638,8 @@ impl KeyringVault {
         Ok(stored_in_os)
     }
 
-    /// Migrates all secrets stored in `vault.enc` back into the OS keychain once available.
+    /// Migrates all secrets stored in `vault.enc` back into the single-master-key `vault-os.enc`
+    /// once the OS keychain is available.
     pub fn migrate_fallback_to_os_keyring(&self) -> Result<VaultMigrationReport, DesktopHostError> {
         if self.mode == KeyringBackendMode::EncryptedFileOnly {
             return Ok(VaultMigrationReport::default());
@@ -565,59 +650,59 @@ impl KeyringVault {
             return Ok(VaultMigrationReport::default());
         }
         let mut store = self.load_encrypted_store()?;
-        let mut next_meta = guard.meta.clone();
-        let mut report = VaultMigrationReport::default();
-        let mut to_remove: Vec<(String, String)> = Vec::new();
-        let mut first_locked_err: Option<String> = None;
+        let total_entries: usize = store.values().map(BTreeMap::len).sum();
+        if total_entries == 0 {
+            remove_file_if_exists(&self.vault_file_path())?;
+            remove_file_if_exists(&self.vault_key_path())?;
+            guard.fallback_active = false;
+            return Ok(VaultMigrationReport::default());
+        }
 
-        for (scope, bucket) in &store {
-            let service = format!("{SERVICE_PREFIX}:{scope}");
-            for (key, value) in bucket {
-                match self.os_backend.set_password(&service, key, value) {
-                    Ok(()) => {
-                        to_remove.push((scope.clone(), key.clone()));
-                        report.migrated_count += 1;
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        if first_locked_err.is_none()
-                            && !fallback_policy_allows(self.is_linux_platform, &msg)
-                        {
-                            first_locked_err = Some(msg.clone());
-                        }
-                        report.warnings.push(format!("{scope}/{key}: {msg}"));
-                    }
+        let Some(master_key) = self.load_or_init_os_master_key(&mut guard, true, true)? else {
+            let mut report = VaultMigrationReport {
+                remaining_fallback_count: total_entries,
+                ..Default::default()
+            };
+            let reason = guard
+                .last_os_error
+                .clone()
+                .unwrap_or_else(|| "OS keyring unavailable".to_string());
+            report.warnings.push(reason);
+            return Ok(report);
+        };
+        self.ensure_os_store_loaded(&mut guard, &master_key)?;
+
+        let mut next_meta = guard.meta.clone();
+        let mut next_index = guard.index.clone();
+        let mut report = VaultMigrationReport::default();
+
+        if let Some(ref mut os_store) = guard.os_store_cache {
+            for (scope, bucket) in &store {
+                let target = os_store.entry(scope.clone()).or_default();
+                let idx_keys = next_index.scopes.entry(scope.clone()).or_default();
+                for (key, value) in bucket {
+                    target.insert(key.clone(), value.clone());
+                    idx_keys.insert(key.clone());
+                    remove_from_meta(&mut next_meta, scope, key);
+                    report.migrated_count += 1;
                 }
             }
+            encrypt_store_file(&self.os_vault_file_path(), &master_key, os_store)?;
         }
 
-        for (scope, key) in to_remove {
-            remove_from_store(&mut store, &scope, &key);
-            remove_from_meta(&mut next_meta, &scope, &key);
-        }
-
-        report.remaining_fallback_count = store.values().map(BTreeMap::len).sum();
-        if store.is_empty() {
-            remove_file_if_exists(&self.vault_file_path())?;
-            guard.fallback_active = false;
-            next_meta.last_os_error = None;
-        } else {
-            self.save_encrypted_store(&store)?;
-        }
+        store.clear();
+        remove_file_if_exists(&self.vault_file_path())?;
+        remove_file_if_exists(&self.vault_key_path())?;
+        guard.fallback_active = false;
+        guard.keychain_locked = false;
+        guard.last_os_error = None;
+        next_meta.last_os_error = None;
         next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
         self.save_vault_meta(&next_meta)?;
         guard.meta = next_meta;
+        self.save_key_index(&next_index)?;
+        guard.index = next_index;
 
-        if report.migrated_count == 0 {
-            if let Some(msg) = first_locked_err {
-                guard.keychain_locked = true;
-                guard.last_os_error = Some(msg.clone());
-                return Err(keychain_locked_error(&msg));
-            }
-        } else if report.remaining_fallback_count == 0 {
-            guard.keychain_locked = false;
-            guard.last_os_error = None;
-        }
         Ok(report)
     }
 
@@ -683,24 +768,50 @@ impl KeyringVault {
         warnings
     }
 
-    /// Deletes a secret from OS keychain (when enabled), encrypted fallback store, and key index.
+    /// Deletes a secret from the single-master-key vault, any legacy per-entry OS keychain slot,
+    /// encrypted fallback store, and key index.
     pub fn delete_secret(&self, scope: &str, key: &str) -> Result<(), DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
         let mut guard = self.lock_state()?;
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
-            let service = format!("{SERVICE_PREFIX}:{scope}");
-            match self.os_backend.delete_credential(&service, key) {
+            let indexed = guard
+                .index
+                .scopes
+                .get(scope)
+                .is_some_and(|keys| keys.contains(key));
+            let need_os_store_update =
+                guard.os_store_cache.is_some() || (self.os_vault_file_path().exists() && indexed);
+            if need_os_store_update {
+                if let Some(master_key) = self.load_or_init_os_master_key(&mut guard, false, true)?
+                {
+                    self.ensure_os_store_loaded(&mut guard, &master_key)?;
+                    if let Some(ref mut os_store) = guard.os_store_cache {
+                        if remove_from_store(os_store, scope, key) {
+                            if os_store.is_empty() {
+                                remove_file_if_exists(&self.os_vault_file_path())?;
+                            } else {
+                                encrypt_store_file(
+                                    &self.os_vault_file_path(),
+                                    &master_key,
+                                    os_store,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            // Best-effort removal of any legacy per-entry OS keychain item so deleted secrets cannot resurrect.
+            let legacy_service = format!("{SERVICE_PREFIX}:{scope}");
+            match self.os_backend.delete_credential(&legacy_service, key) {
                 Ok(()) | Err(keyring::Error::NoEntry) => {}
                 Err(err) => {
-                    if !guard.fallback_active {
+                    if !guard.fallback_active && !self.os_vault_file_path().exists() {
                         return Err(DesktopHostError::new(
                             "desktop.keyring_delete_failed",
                             format!("从系统钥匙串删除凭据失败：{err}"),
-                            format!(
-                                "Failed to delete credential from OS keychain: {err}"
-                            ),
+                            format!("Failed to delete credential from OS keychain: {err}"),
                         ));
                     }
                 }
@@ -712,6 +823,7 @@ impl KeyringVault {
             if remove_from_store(&mut store, scope, key) {
                 if store.is_empty() {
                     remove_file_if_exists(&self.vault_file_path())?;
+                    remove_file_if_exists(&self.vault_key_path())?;
                     if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
                         guard.fallback_active = false;
                     }
@@ -807,12 +919,14 @@ impl KeyringVault {
             let Ok(id) = validate_slot_segment("profile_id", raw_id) else {
                 continue;
             };
+            // Skip immediately when local index has no legacy slot (zero OS keychain calls on startup).
+            if !self.has_secret("server-profile", &id) {
+                continue;
+            }
             let (new_scope, new_key) = server_profile_slot(&id)?;
             if self.get_secret_raw(&new_scope, &new_key)?.is_some() {
                 // Canonical slot already populated; remove stale legacy entry if present.
-                if self.has_secret("server-profile", &id) {
-                    let _ = self.delete_secret("server-profile", &id);
-                }
+                let _ = self.delete_secret("server-profile", &id);
                 continue;
             }
             if let Some(legacy_val) = self.get_secret_raw("server-profile", &id)? {
@@ -830,11 +944,22 @@ impl KeyringVault {
         scope: &str,
         key: &str,
     ) -> Result<Option<String>, DesktopHostError> {
+        self.get_secret_raw_with_policy(scope, key, true)
+    }
+
+    /// Retrieves a raw secret value while respecting `allow_interaction` when the OS keychain
+    /// is locked or denied.
+    pub(crate) fn get_secret_raw_with_policy(
+        &self,
+        scope: &str,
+        key: &str,
+        allow_interaction: bool,
+    ) -> Result<Option<String>, DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
         let mut guard = self.lock_state()?;
 
-        // Protect newer fallback-period writes from being overwritten by stale OS keychain values.
+        // 1. Protect newer fallback-period writes from being overwritten by stale OS entries.
         let is_fallback_auth = guard
             .meta
             .fallback_authoritative
@@ -847,15 +972,93 @@ impl KeyringVault {
             }
         }
 
-        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
-            let service = format!("{SERVICE_PREFIX}:{scope}");
-            match self.os_backend.get_password(&service, key) {
-                Ok(secret) => return Ok(Some(secret)),
+        // 2. Serve from in-memory session cache with zero OS keychain calls.
+        if let Some(val) = guard
+            .os_store_cache
+            .as_ref()
+            .and_then(|store| store.get(scope).and_then(|bucket| bucket.get(key)))
+        {
+            return Ok(Some(val.clone()));
+        }
+
+        // 3. Avoid touching OS keychain for keys absent from an existing local index.
+        let indexed = guard
+            .index
+            .scopes
+            .get(scope)
+            .is_some_and(|keys| keys.contains(key));
+        let index_exists = self.vault_index_path().exists();
+        if self.mode == KeyringBackendMode::OsWithEncryptedFallback && (indexed || !index_exists) {
+            if self.os_vault_file_path().exists() && guard.os_store_cache.is_none() {
+                if let Some(master_key) =
+                    self.load_or_init_os_master_key(&mut guard, false, allow_interaction)?
+                {
+                    self.ensure_os_store_loaded(&mut guard, &master_key)?;
+                    if let Some(val) = guard
+                        .os_store_cache
+                        .as_ref()
+                        .and_then(|store| store.get(scope).and_then(|bucket| bucket.get(key)))
+                    {
+                        return Ok(Some(val.clone()));
+                    }
+                }
+            }
+
+            if !allow_interaction && guard.keychain_locked {
+                let msg = guard
+                    .last_os_error
+                    .clone()
+                    .unwrap_or_else(|| "OS keychain is locked".to_string());
+                return Err(keychain_locked_error(&msg));
+            }
+
+            let legacy_service = format!("{SERVICE_PREFIX}:{scope}");
+            match self
+                .os_backend
+                .get_password(&legacy_service, key, allow_interaction)
+            {
+                Ok(legacy_secret) => {
+                    // Lazy-migrate legacy per-entry OS item into the single-master-key vault.
+                    if let Ok(Some(master_key)) =
+                        self.load_or_init_os_master_key(&mut guard, true, allow_interaction)
+                    {
+                        if self.ensure_os_store_loaded(&mut guard, &master_key).is_ok() {
+                            if let Some(ref mut os_store) = guard.os_store_cache {
+                                os_store
+                                    .entry(scope.to_string())
+                                    .or_default()
+                                    .insert(key.to_string(), legacy_secret.clone());
+                                if encrypt_store_file(
+                                    &self.os_vault_file_path(),
+                                    &master_key,
+                                    os_store,
+                                )
+                                .is_ok()
+                                {
+                                    let mut next_index = guard.index.clone();
+                                    next_index
+                                        .scopes
+                                        .entry(scope.to_string())
+                                        .or_default()
+                                        .insert(key.to_string());
+                                    if self.save_key_index(&next_index).is_ok() {
+                                        guard.index = next_index;
+                                    }
+                                    let _ = self.os_backend.delete_credential(&legacy_service, key);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(legacy_secret));
+                }
                 Err(keyring::Error::NoEntry) => {
-                    // Fall through to encrypted store in case this key was saved during fallback.
+                    // Fall through to encrypted fallback store if present.
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    if !allow_interaction && is_interaction_not_allowed(&msg) {
+                        return Err(keychain_interaction_required_error());
+                    }
                     if fallback_policy_allows(self.is_linux_platform, &msg) {
                         guard.fallback_active = true;
                         guard.last_os_error = Some(msg);
@@ -868,6 +1071,7 @@ impl KeyringVault {
             }
         }
 
+        // 4. Check encrypted fallback file.
         if !self.vault_file_path().exists() {
             return Ok(None);
         }
@@ -883,6 +1087,16 @@ impl KeyringVault {
     /// migration (and delete of the old slot once persisted). Project-domain `bank-set` refs strictly
     /// NEVER fall back to bare `bank/<key>` to prevent cross-project secret bleed.
     pub fn resolve_secret_ref(&self, secret_ref: &str) -> Result<Option<String>, DesktopHostError> {
+        self.resolve_secret_ref_with_policy(secret_ref, true)
+    }
+
+    /// Resolves a structured `secret_ref` while respecting `allow_interaction` when the OS
+    /// keychain is locked or previously denied.
+    pub fn resolve_secret_ref_with_policy(
+        &self,
+        secret_ref: &str,
+        allow_interaction: bool,
+    ) -> Result<Option<String>, DesktopHostError> {
         let trimmed = secret_ref.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
             return Err(DesktopHostError::invalid_input(
@@ -894,11 +1108,15 @@ impl KeyringVault {
         if let Some((primary, legacy_list, write_through)) =
             parse_canonical_ref_plan(trimmed)?
         {
-            if let Some(val) = self.get_secret_raw(&primary.0, &primary.1)? {
+            if let Some(val) =
+                self.get_secret_raw_with_policy(&primary.0, &primary.1, allow_interaction)?
+            {
                 return Ok(Some(val));
             }
             for (old_scope, old_key) in legacy_list {
-                if let Some(val) = self.get_secret_raw(&old_scope, &old_key)? {
+                if let Some(val) =
+                    self.get_secret_raw_with_policy(&old_scope, &old_key, allow_interaction)?
+                {
                     if write_through {
                         self.set_secret(&primary.0, &primary.1, &val)?;
                         let _ = self.delete_secret(&old_scope, &old_key);
@@ -911,7 +1129,7 @@ impl KeyringVault {
 
         let candidates = parse_secret_ref_candidates(trimmed)?;
         for (scope, key) in candidates {
-            if let Some(val) = self.get_secret_raw(&scope, &key)? {
+            if let Some(val) = self.get_secret_raw_with_policy(&scope, &key, allow_interaction)? {
                 return Ok(Some(val));
             }
         }
@@ -930,6 +1148,10 @@ impl KeyringVault {
 
     fn vault_file_path(&self) -> PathBuf {
         self.data_dir.join(VAULT_FILE_NAME)
+    }
+
+    fn os_vault_file_path(&self) -> PathBuf {
+        self.data_dir.join(OS_VAULT_FILE_NAME)
     }
 
     fn vault_key_path(&self) -> PathBuf {
@@ -1014,6 +1236,130 @@ impl KeyringVault {
         Ok(key)
     }
 
+    fn load_or_init_os_master_key(
+        &self,
+        guard: &mut VaultState,
+        create_if_missing: bool,
+        allow_interaction: bool,
+    ) -> Result<Option<[u8; MASTER_KEY_LEN]>, DesktopHostError> {
+        if let Some(cached) = guard.os_master_key {
+            return Ok(Some(cached));
+        }
+        if !allow_interaction && guard.keychain_locked {
+            let msg = guard
+                .last_os_error
+                .clone()
+                .unwrap_or_else(|| "OS keychain is locked".to_string());
+            return Err(keychain_locked_error(&msg));
+        }
+
+        match self
+            .os_backend
+            .get_password(SERVICE_PREFIX, OS_MASTER_KEY_ACCOUNT, allow_interaction)
+        {
+            Ok(b64) => {
+                let key = decode_master_key_b64(&b64)?;
+                guard.os_master_key = Some(key);
+                guard.keychain_locked = false;
+                guard.last_os_error = None;
+                if guard.meta.last_os_error.take().is_some() {
+                    guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                    let _ = self.save_vault_meta(&guard.meta);
+                }
+                Ok(Some(key))
+            }
+            Err(keyring::Error::NoEntry) => {
+                if self.os_vault_file_path().exists() {
+                    return Err(DesktopHostError::new(
+                        "desktop.keyring_corrupted",
+                        "系统钥匙串中缺少主密钥，无法解密本地凭据库",
+                        "OS keychain master key is missing; cannot decrypt local credential vault",
+                    ));
+                }
+                if !create_if_missing {
+                    return Ok(None);
+                }
+                let mut key = [0u8; MASTER_KEY_LEN];
+                OsRng.fill_bytes(&mut key);
+                let encoded = BASE64.encode(key);
+                match self
+                    .os_backend
+                    .set_password(SERVICE_PREFIX, OS_MASTER_KEY_ACCOUNT, &encoded)
+                {
+                    Ok(()) => {
+                        guard.os_master_key = Some(key);
+                        guard.keychain_locked = false;
+                        guard.last_os_error = None;
+                        Ok(Some(key))
+                    }
+                    Err(err) => {
+                        key.fill(0);
+                        let msg = err.to_string();
+                        if fallback_policy_allows(self.is_linux_platform, &msg) {
+                            guard.fallback_active = true;
+                            guard.last_os_error = Some(msg);
+                            Ok(None)
+                        } else {
+                            guard.keychain_locked = true;
+                            guard.last_os_error = Some(msg.clone());
+                            guard.meta.last_os_error = Some(msg.clone());
+                            guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                            let _ = self.save_vault_meta(&guard.meta);
+                            Err(keychain_locked_error(&msg))
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if !allow_interaction && is_interaction_not_allowed(&msg) {
+                    return Err(keychain_interaction_required_error());
+                }
+                if fallback_policy_allows(self.is_linux_platform, &msg) {
+                    guard.fallback_active = true;
+                    guard.last_os_error = Some(msg);
+                    Ok(None)
+                } else {
+                    guard.keychain_locked = true;
+                    guard.last_os_error = Some(msg.clone());
+                    guard.meta.last_os_error = Some(msg.clone());
+                    guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                    let _ = self.save_vault_meta(&guard.meta);
+                    Err(keychain_locked_error(&msg))
+                }
+            }
+        }
+    }
+
+    fn ensure_os_store_loaded(
+        &self,
+        guard: &mut VaultState,
+        master_key: &[u8; MASTER_KEY_LEN],
+    ) -> Result<(), DesktopHostError> {
+        if guard.os_store_cache.is_some() {
+            return Ok(());
+        }
+        let path = self.os_vault_file_path();
+        let store = if path.exists() {
+            decrypt_store_file(&path, master_key)?
+        } else {
+            BTreeMap::new()
+        };
+        if !self.vault_index_path().exists() && !store.is_empty() {
+            let mut rebuilt = VaultKeyIndex::default();
+            for (scope, bucket) in &store {
+                rebuilt
+                    .scopes
+                    .insert(scope.clone(), bucket.keys().cloned().collect());
+            }
+            if self.save_key_index(&rebuilt).is_ok() {
+                guard.index = rebuilt;
+            }
+        }
+        guard.os_store_cache = Some(store);
+        Ok(())
+    }
+
     fn load_encrypted_store(&self) -> Result<SecretStoreMap, DesktopHostError> {
         let vault_path = self.vault_file_path();
         if !vault_path.exists() {
@@ -1029,119 +1375,13 @@ impl KeyringVault {
             ));
         }
         let key = self.read_master_key(&key_path)?;
-
-        let raw = fs::read_to_string(&vault_path).map_err(|err| {
-            DesktopHostError::io(
-                "读取本地加密凭据文件失败",
-                "Failed to read encrypted credential vault file",
-                err,
-            )
-        })?;
-
-        let envelope: EncryptedVaultEnvelope = serde_json::from_str(&raw).map_err(|_| {
-            DesktopHostError::new(
-                "desktop.keyring_decrypt_failed",
-                "本地加密凭据文件格式损坏，无法解析",
-                "Encrypted credential vault file is malformed and cannot be parsed",
-            )
-        })?;
-
-        if envelope.cipher != VAULT_CIPHER {
-            return Err(DesktopHostError::new(
-                "desktop.keyring_decrypt_failed",
-                "本地加密凭据文件声明了不受支持的加密算法",
-                "Encrypted credential vault specifies an unsupported cipher",
-            ));
-        }
-
-        let nonce_bytes = BASE64.decode(&envelope.nonce_b64).map_err(|_| {
-            DesktopHostError::new(
-                "desktop.keyring_decrypt_failed",
-                "本地加密凭据随机数编码损坏",
-                "Encrypted credential vault nonce encoding is invalid",
-            )
-        })?;
-        if nonce_bytes.len() != NONCE_LEN {
-            return Err(DesktopHostError::new(
-                "desktop.keyring_decrypt_failed",
-                "本地加密凭据随机数长度无效",
-                "Encrypted credential vault nonce has invalid length",
-            ));
-        }
-
-        let ciphertext = BASE64.decode(&envelope.ciphertext_b64).map_err(|_| {
-            DesktopHostError::new(
-                "desktop.keyring_decrypt_failed",
-                "本地加密凭据密文编码损坏",
-                "Encrypted credential vault ciphertext encoding is invalid",
-            )
-        })?;
-
-        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| {
-            DesktopHostError::internal(
-                "初始化 AES-256-GCM 加密器失败",
-                "Failed to initialize AES-256-GCM cipher",
-            )
-        })?;
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let plaintext = cipher.decrypt(nonce, ciphertext.as_ref()).map_err(|_| {
-            DesktopHostError::new(
-                "desktop.keyring_decrypt_failed",
-                "凭据密文校验失败，文件可能已被篡改或主密钥不匹配",
-                "Credential vault decryption failed; ciphertext may be tampered or master key mismatched",
-            )
-        })?;
-
-        serde_json::from_slice::<SecretStoreMap>(&plaintext).map_err(|_| {
-            DesktopHostError::new(
-                "desktop.keyring_corrupted",
-                "解密后的凭据数据结构异常",
-                "Decrypted credential vault payload is malformed",
-            )
-        })
+        decrypt_store_file(&vault_path, &key)
     }
 
     fn save_encrypted_store(&self, store: &SecretStoreMap) -> Result<(), DesktopHostError> {
         self.ensure_data_dir()?;
         let key = self.load_or_create_master_key()?;
-        let plaintext = serde_json::to_vec(store).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化凭据库失败：{err}"),
-                format!("Failed to serialize credential vault: {err}"),
-            )
-        })?;
-
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-
-        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| {
-            DesktopHostError::internal(
-                "初始化 AES-256-GCM 加密器失败",
-                "Failed to initialize AES-256-GCM cipher",
-            )
-        })?;
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).map_err(|_| {
-            DesktopHostError::internal(
-                "加密凭据库失败",
-                "Failed to encrypt credential vault payload",
-            )
-        })?;
-
-        let envelope = EncryptedVaultEnvelope {
-            cipher: VAULT_CIPHER.to_string(),
-            nonce_b64: BASE64.encode(nonce_bytes),
-            ciphertext_b64: BASE64.encode(ciphertext),
-        };
-        let mut encoded = serde_json::to_vec_pretty(&envelope).map_err(|err| {
-            DesktopHostError::internal(
-                format!("编码凭据密文信封失败：{err}"),
-                format!("Failed to encode encrypted vault envelope: {err}"),
-            )
-        })?;
-        encoded.push(b'\n');
-
-        write_atomic_restricted(&self.vault_file_path(), &encoded)
+        encrypt_store_file(&self.vault_file_path(), &key, store)
     }
 
     fn save_key_index(&self, index: &VaultKeyIndex) -> Result<(), DesktopHostError> {
@@ -1180,6 +1420,161 @@ impl SecretProvider for KeyringVault {
             }
         }
     }
+}
+
+fn decode_master_key_b64(raw: &str) -> Result<[u8; MASTER_KEY_LEN], DesktopHostError> {
+    let bytes = BASE64.decode(raw.trim()).map_err(|_| {
+        DesktopHostError::new(
+            "desktop.keyring_corrupted",
+            "系统钥匙串中的主密钥编码损坏，拒绝解密",
+            "OS keychain master key encoding is invalid; refusing to decrypt",
+        )
+    })?;
+    if bytes.len() != MASTER_KEY_LEN {
+        return Err(DesktopHostError::new(
+            "desktop.keyring_corrupted",
+            "系统钥匙串中的主密钥长度异常，拒绝解密",
+            "OS keychain master key has invalid length; refusing to decrypt",
+        ));
+    }
+    let mut key = [0u8; MASTER_KEY_LEN];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+fn decrypt_store_file(
+    vault_path: &Path,
+    key: &[u8; MASTER_KEY_LEN],
+) -> Result<SecretStoreMap, DesktopHostError> {
+    let raw = fs::read_to_string(vault_path).map_err(|err| {
+        DesktopHostError::io(
+            "读取本地加密凭据文件失败",
+            "Failed to read encrypted credential vault file",
+            err,
+        )
+    })?;
+
+    let envelope: EncryptedVaultEnvelope = serde_json::from_str(&raw).map_err(|_| {
+        DesktopHostError::new(
+            "desktop.keyring_decrypt_failed",
+            "本地加密凭据文件格式损坏，无法解析",
+            "Encrypted credential vault file is malformed and cannot be parsed",
+        )
+    })?;
+
+    if envelope.cipher != VAULT_CIPHER {
+        return Err(DesktopHostError::new(
+            "desktop.keyring_decrypt_failed",
+            "本地加密凭据文件声明了不受支持的加密算法",
+            "Encrypted credential vault specifies an unsupported cipher",
+        ));
+    }
+
+    let nonce_bytes = BASE64.decode(&envelope.nonce_b64).map_err(|_| {
+        DesktopHostError::new(
+            "desktop.keyring_decrypt_failed",
+            "本地加密凭据随机数编码损坏",
+            "Encrypted credential vault nonce encoding is invalid",
+        )
+    })?;
+    if nonce_bytes.len() != NONCE_LEN {
+        return Err(DesktopHostError::new(
+            "desktop.keyring_decrypt_failed",
+            "本地加密凭据随机数长度无效",
+            "Encrypted credential vault nonce has invalid length",
+        ));
+    }
+
+    let ciphertext = BASE64.decode(&envelope.ciphertext_b64).map_err(|_| {
+        DesktopHostError::new(
+            "desktop.keyring_decrypt_failed",
+            "本地加密凭据密文编码损坏",
+            "Encrypted credential vault ciphertext encoding is invalid",
+        )
+    })?;
+
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| {
+        DesktopHostError::internal(
+            "初始化 AES-256-GCM 加密器失败",
+            "Failed to initialize AES-256-GCM cipher",
+        )
+    })?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let plaintext = cipher.decrypt(nonce, ciphertext.as_ref()).map_err(|_| {
+        DesktopHostError::new(
+            "desktop.keyring_decrypt_failed",
+            "凭据密文校验失败，文件可能已被篡改或主密钥不匹配",
+            "Credential vault decryption failed; ciphertext may be tampered or master key mismatched",
+        )
+    })?;
+
+    serde_json::from_slice::<SecretStoreMap>(&plaintext).map_err(|_| {
+        DesktopHostError::new(
+            "desktop.keyring_corrupted",
+            "解密后的凭据数据结构异常",
+            "Decrypted credential vault payload is malformed",
+        )
+    })
+}
+
+fn encrypt_store_file(
+    vault_path: &Path,
+    key: &[u8; MASTER_KEY_LEN],
+    store: &SecretStoreMap,
+) -> Result<(), DesktopHostError> {
+    if let Some(parent) = vault_path.parent() {
+        let existed = parent.exists();
+        fs::create_dir_all(parent).map_err(|err| {
+            DesktopHostError::io(
+                "无法创建凭据存储目录",
+                "Failed to create credential data directory",
+                err,
+            )
+        })?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let plaintext = serde_json::to_vec(store).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化凭据库失败：{err}"),
+            format!("Failed to serialize credential vault: {err}"),
+        )
+    })?;
+
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| {
+        DesktopHostError::internal(
+            "初始化 AES-256-GCM 加密器失败",
+            "Failed to initialize AES-256-GCM cipher",
+        )
+    })?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).map_err(|_| {
+        DesktopHostError::internal(
+            "加密凭据库失败",
+            "Failed to encrypt credential vault payload",
+        )
+    })?;
+
+    let envelope = EncryptedVaultEnvelope {
+        cipher: VAULT_CIPHER.to_string(),
+        nonce_b64: BASE64.encode(nonce_bytes),
+        ciphertext_b64: BASE64.encode(ciphertext),
+    };
+    let mut encoded = serde_json::to_vec_pretty(&envelope).map_err(|err| {
+        DesktopHostError::internal(
+            format!("编码凭据密文信封失败：{err}"),
+            format!("Failed to encode encrypted vault envelope: {err}"),
+        )
+    })?;
+    encoded.push(b'\n');
+
+    write_atomic_restricted(vault_path, &encoded)
 }
 
 fn validate_scope_and_key(scope: &str, key: &str) -> Result<(), DesktopHostError> {
@@ -1450,6 +1845,19 @@ pub(crate) fn fallback_policy_allows(is_linux: bool, err_msg: &str) -> bool {
         || lower.contains("cannot launch")
         || lower.contains("no storage access")
         || lower.contains("platform")
+}
+
+fn is_interaction_not_allowed(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("user interaction is not allowed") || lower.contains("-25308")
+}
+
+fn keychain_interaction_required_error() -> DesktopHostError {
+    DesktopHostError::new(
+        "desktop.keychain_interaction_required",
+        "需要系统钥匙串授权才能访问云端凭据，请点击刷新以解锁",
+        "OS keychain authorization is required to access cloud credentials; click Refresh to unlock",
+    )
 }
 
 fn keychain_locked_error(detail: &str) -> DesktopHostError {
@@ -1990,7 +2398,11 @@ mod tests {
     #[derive(Default)]
     struct MockOsState {
         unavailable_msg: Option<String>,
+        require_interaction: bool,
         entries: BTreeMap<(String, String), String>,
+        get_calls: usize,
+        set_calls: usize,
+        delete_calls: usize,
     }
 
     #[derive(Clone, Default)]
@@ -2001,6 +2413,10 @@ mod tests {
     impl MockOsKeyringBackend {
         fn set_unavailable(&self, msg: Option<&str>) {
             self.state.lock().unwrap().unavailable_msg = msg.map(str::to_string);
+        }
+
+        fn set_require_interaction(&self, required: bool) {
+            self.state.lock().unwrap().require_interaction = required;
         }
 
         fn seed(&self, scope: &str, key: &str, val: &str) {
@@ -2021,13 +2437,47 @@ mod tests {
                 .get(&(service, key.to_string()))
                 .cloned()
         }
+
+        fn entry_count(&self) -> usize {
+            self.state.lock().unwrap().entries.len()
+        }
+
+        fn has_master_key(&self) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&(SERVICE_PREFIX.to_string(), OS_MASTER_KEY_ACCOUNT.to_string()))
+        }
+
+        fn get_calls(&self) -> usize {
+            self.state.lock().unwrap().get_calls
+        }
+
+        fn reset_calls(&self) {
+            let mut guard = self.state.lock().unwrap();
+            guard.get_calls = 0;
+            guard.set_calls = 0;
+            guard.delete_calls = 0;
+        }
     }
 
     impl OsKeyringBackend for MockOsKeyringBackend {
-        fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error> {
-            let guard = self.state.lock().unwrap();
+        fn get_password(
+            &self,
+            service: &str,
+            key: &str,
+            allow_interaction: bool,
+        ) -> Result<String, keyring::Error> {
+            let mut guard = self.state.lock().unwrap();
+            guard.get_calls += 1;
             if let Some(msg) = &guard.unavailable_msg {
                 return Err(keyring::Error::PlatformFailure(msg.clone().into()));
+            }
+            if guard.require_interaction && !allow_interaction {
+                return Err(keyring::Error::PlatformFailure(
+                    INTERACTION_NOT_ALLOWED_MSG.into(),
+                ));
             }
             guard
                 .entries
@@ -2043,6 +2493,7 @@ mod tests {
             value: &str,
         ) -> Result<(), keyring::Error> {
             let mut guard = self.state.lock().unwrap();
+            guard.set_calls += 1;
             if let Some(msg) = &guard.unavailable_msg {
                 return Err(keyring::Error::PlatformFailure(msg.clone().into()));
             }
@@ -2054,6 +2505,7 @@ mod tests {
 
         fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error> {
             let mut guard = self.state.lock().unwrap();
+            guard.delete_calls += 1;
             if let Some(msg) = &guard.unavailable_msg {
                 return Err(keyring::Error::PlatformFailure(msg.clone().into()));
             }
@@ -2120,22 +2572,47 @@ mod tests {
             Some("fallback-fresh-v2")
         );
 
-        // 4. Migrate fallback secrets back into recovered OS keyring and verify cleanup.
+        // 4. Migrate fallback secrets into single-master-key vault-os.enc and verify cleanup.
         let report = reloaded
             .migrate_fallback_to_os_keyring()
             .expect("migrate fallback secrets");
         assert_eq!(report.migrated_count, 1);
         assert_eq!(report.remaining_fallback_count, 0);
         assert!(report.warnings.is_empty());
-        assert_eq!(
-            mock_os.raw("personal/env/dev", "API_TOKEN").as_deref(),
-            Some("fallback-fresh-v2")
-        );
+        assert!(mock_os.has_master_key());
+        assert!(dir.path().join(OS_VAULT_FILE_NAME).exists());
+        let enc_raw = fs::read_to_string(dir.path().join(OS_VAULT_FILE_NAME)).expect("read os vault");
+        assert!(!enc_raw.contains("fallback-fresh-v2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join(OS_VAULT_FILE_NAME))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{OS_VAULT_FILE_NAME} must have mode 0600");
+        }
         assert!(!dir.path().join(VAULT_FILE_NAME).exists());
+        assert!(!dir.path().join(VAULT_KEY_NAME).exists());
         let after = reloaded.status();
         assert!(!after.fallback_active);
         assert_eq!(after.fallback_secret_count, 0);
         assert_eq!(after.backend, "os_keyring");
+
+        // Reloading from disk resolves migrated secret via the single OS master key.
+        let restarted = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            true,
+        );
+        assert_eq!(
+            restarted
+                .get_secret_raw("personal/env/dev", "API_TOKEN")
+                .expect("read migrated secret")
+                .as_deref(),
+            Some("fallback-fresh-v2")
+        );
 
         // 5. Non-Linux fails closed on the same error instead of writing fallback files.
         let mac_dir = TempDir::new().expect("mac tempdir");
@@ -2151,5 +2628,224 @@ mod tests {
             .expect_err("non-linux must fail closed");
         assert_eq!(err.code, "desktop.keychain_locked");
         assert!(!mac_dir.path().join(VAULT_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn single_master_key_caches_session_and_stores_all_secrets_under_one_os_entry() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        let vault = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+
+        let samples = [
+            ("server-profile/p1", "token", "tok-1"),
+            ("personal/env/dev", "API_KEY", "key-dev"),
+            ("personal/bank-set/global", "SHARED", "shared-val"),
+            ("personal/ds/orders", "password", "db-pass"),
+            ("capture-upstream-proxy", "auth", "user:pass"),
+        ];
+        for (scope, key, val) in samples {
+            assert!(vault.set_secret(scope, key, val).expect("set secret"));
+        }
+
+        assert_eq!(mock_os.entry_count(), 1, "OS keychain must hold exactly 1 master-key item");
+        assert!(mock_os.has_master_key());
+        assert!(dir.path().join(OS_VAULT_FILE_NAME).exists());
+        assert!(!dir.path().join(VAULT_FILE_NAME).exists());
+        assert!(!dir.path().join(VAULT_KEY_NAME).exists());
+
+        // Simulate app restart with a fresh vault and read all 5 secrets twice (10 reads).
+        mock_os.reset_calls();
+        let restarted = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        for _ in 0..2 {
+            for (scope, key, expected) in samples {
+                assert_eq!(
+                    restarted.get_secret_raw(scope, key).unwrap().as_deref(),
+                    Some(expected)
+                );
+            }
+        }
+        assert_eq!(
+            mock_os.get_calls(),
+            1,
+            "entire session must hit OS keychain only once to unlock master key"
+        );
+    }
+
+    #[test]
+    fn unindexed_missing_secret_and_migrated_profile_check_make_zero_os_calls() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        let vault = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        vault.set_server_profile_token("p1", "tok-p1").expect("store token");
+
+        mock_os.reset_calls();
+        let restarted = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        assert_eq!(
+            restarted
+                .migrate_legacy_server_profiles(&["p1".to_string()])
+                .expect("migration check"),
+            0
+        );
+        assert_eq!(
+            restarted
+                .resolve_secret_ref("capture-upstream-proxy/auth")
+                .expect("missing unindexed ref"),
+            None
+        );
+        assert_eq!(
+            mock_os.get_calls(),
+            0,
+            "migrated profile check and unindexed lookups must make zero OS keychain calls"
+        );
+    }
+
+    #[test]
+    fn lazy_migrates_legacy_per_entry_os_item_into_single_master_key_vault() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        mock_os.seed("server-profile/legacy-1", "token", "tok-old");
+
+        // Write matching vault-index.json containing the legacy entry.
+        let mut index = VaultKeyIndex::default();
+        index
+            .scopes
+            .entry("server-profile/legacy-1".to_string())
+            .or_default()
+            .insert("token".to_string());
+        write_atomic_restricted(
+            &dir.path().join(VAULT_INDEX_NAME),
+            &serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let vault = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        let val = vault
+            .resolve_secret_ref("server-profile/legacy-1")
+            .expect("resolve legacy item");
+        assert_eq!(val.as_deref(), Some("tok-old"));
+        assert_eq!(mock_os.raw("server-profile/legacy-1", "token"), None);
+        assert!(mock_os.has_master_key());
+        assert_eq!(mock_os.entry_count(), 1);
+        assert!(dir.path().join(OS_VAULT_FILE_NAME).exists());
+
+        // After restart, reading again hits only the single master key once.
+        mock_os.reset_calls();
+        let restarted = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        assert_eq!(
+            restarted
+                .resolve_secret_ref("server-profile/legacy-1")
+                .unwrap()
+                .as_deref(),
+            Some("tok-old")
+        );
+        assert_eq!(mock_os.get_calls(), 1);
+    }
+
+    #[test]
+    fn non_interactive_read_skips_os_prompt_when_keychain_locked() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        let vault = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        vault.set_server_profile_token("p1", "tok-secret").expect("set token");
+
+        // Simulate restart where user denies OS keychain access.
+        mock_os.set_unavailable(Some("User canceled authorization"));
+        mock_os.reset_calls();
+        let restarted = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        let err1 = restarted
+            .resolve_secret_ref_with_policy("server-profile/p1", true)
+            .expect_err("locked keychain must fail");
+        assert_eq!(err1.code, "desktop.keychain_locked");
+        assert_eq!(mock_os.get_calls(), 1);
+
+        // Non-interactive follow-up must short-circuit without calling OS keychain again.
+        let err2 = restarted
+            .resolve_secret_ref_with_policy("server-profile/p1", false)
+            .expect_err("non-interactive read must fail fast while locked");
+        assert_eq!(err2.code, "desktop.keychain_locked");
+        assert_eq!(mock_os.get_calls(), 1);
+
+        // Interactive retry after keychain unlocks succeeds and clears locked state.
+        mock_os.set_unavailable(None);
+        let recovered = restarted
+            .resolve_secret_ref_with_policy("server-profile/p1", true)
+            .expect("interactive retry succeeds");
+        assert_eq!(recovered.as_deref(), Some("tok-secret"));
+        assert!(!restarted.status().keychain_locked);
+    }
+
+    #[test]
+    fn non_interactive_read_returns_interaction_required_without_locking_vault() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        let vault = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+        vault.set_server_profile_token("p1", "tok-secret").expect("set token");
+
+        mock_os.set_require_interaction(true);
+        mock_os.reset_calls();
+        let restarted = KeyringVault::with_mock_os_backend(
+            dir.path().to_path_buf(),
+            Arc::new(mock_os.clone()),
+            false,
+        );
+
+        let err = restarted
+            .resolve_secret_ref_with_policy("server-profile/p1", false)
+            .expect_err("non-interactive read must return interaction_required");
+        assert_eq!(err.code, "desktop.keychain_interaction_required");
+        assert!(!restarted.status().keychain_locked);
+        assert_eq!(restarted.status().last_os_error, None);
+        assert_eq!(mock_os.get_calls(), 1);
+        let meta = load_vault_meta(&dir.path().join(VAULT_META_NAME)).unwrap_or_default();
+        assert_eq!(meta.last_os_error, None);
+
+        // Once unlocked interactively, subsequent non-interactive reads hit memory cache (0 OS calls).
+        let unlocked = restarted
+            .resolve_secret_ref_with_policy("server-profile/p1", true)
+            .expect("interactive unlock succeeds");
+        assert_eq!(unlocked.as_deref(), Some("tok-secret"));
+        assert_eq!(mock_os.get_calls(), 2);
+
+        let cached = restarted
+            .resolve_secret_ref_with_policy("server-profile/p1", false)
+            .expect("cached non-interactive read succeeds");
+        assert_eq!(cached.as_deref(), Some("tok-secret"));
+        assert_eq!(mock_os.get_calls(), 2);
     }
 }

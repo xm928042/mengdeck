@@ -56,7 +56,7 @@ watch(
           id: 'retry-cloud-refresh',
           label: t('sync.projectRefreshBtn'),
           variant: 'default',
-          onClick: () => mockProjects.refreshAll(),
+          onClick: () => mockProjects.refreshAll({ forceCloud: true }),
         },
       ],
     })

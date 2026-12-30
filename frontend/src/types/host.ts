@@ -107,6 +107,7 @@ export const EVENT_MENU_ACTION = 'desktop:menu-action' as const
 export const EVENT_CAPTURE_ENTRY_BATCH = 'capture://entry-batch' as const
 export const EVENT_CAPTURE_STATUS_CHANGED = 'capture://status-changed' as const
 export const EVENT_CAPTURE_INTERCEPT_PENDING = 'capture://intercept-pending' as const
+export const EVENT_CAPTURE_REPLAY_PROGRESS = 'capture://replay-progress' as const
 export const EVENT_STORAGE_ROOT_CHANGED = 'storage:root-changed' as const
 
 export interface MenuActionEvent {
@@ -1434,6 +1435,18 @@ export interface ReplayAdvancedReport {
   p95_ms: number
   max_ms: number
   entry_ids: string[]
+  cancelled?: boolean
+}
+
+export interface ReplayProgressEvent {
+  run_id: string
+  entry_id: string
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  running: boolean
+  cancelled: boolean
 }
 
 export interface InterceptPendingEvent {

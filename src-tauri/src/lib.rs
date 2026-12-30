@@ -563,8 +563,13 @@ pub fn run() {
             let (keyring_vault, host_runtime, load_worker, capture_manager) =
                 tauri::async_runtime::block_on(async {
                     let vault = KeyringVault::with_data_dir(data_dir.clone());
-                    let vault_probe = vault.clone();
-                    let _ = tokio::task::spawn_blocking(move || vault_probe.probe_os_backend()).await;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let vault_probe = vault.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || vault_probe.probe_os_backend())
+                                .await;
+                    }
                     let db = RuntimeDb::open(&data_dir.join("runtime.db")).await?;
                     if let Ok(profiles) = db.list_server_profiles().await {
                         let profile_ids: Vec<String> =
@@ -733,6 +738,7 @@ pub fn run() {
             commands::capture_redo_entries,
             commands::capture_replay_entry,
             commands::capture_replay_advanced,
+            commands::capture_cancel_replay_advanced,
             commands::capture_export_har,
             commands::capture_import_har,
             commands::capture_launch_browser,

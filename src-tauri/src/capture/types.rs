@@ -807,6 +807,21 @@ pub struct ReplayAdvancedReport {
     pub p95_ms: f64,
     pub max_ms: f64,
     pub entry_ids: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Real-time progress payload emitted during batch/advanced replay execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayProgressEvent {
+    pub run_id: String,
+    pub entry_id: String,
+    pub total: usize,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub running: bool,
+    pub cancelled: bool,
 }
 
 /// Normalizes a hostname for case-insensitive matching (strips optional brackets/port).

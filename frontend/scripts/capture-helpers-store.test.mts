@@ -5,9 +5,14 @@ import { createPinia, setActivePinia } from 'pinia'
 
 import enUS from '../src/i18n/en-US.ts'
 import zhCN from '../src/i18n/zh-CN.ts'
-import { HostClient, createBrowserDemoTransport } from '../src/services/hostClient.ts'
+import { HOST_IPC_COMMANDS, HostClient, createBrowserDemoTransport } from '../src/services/hostClient.ts'
 import { useCaptureStore } from '../src/stores/capture.ts'
-import type { CaptureEntryDetail, CaptureEntrySummary } from '../src/types/host.ts'
+import {
+  EVENT_CAPTURE_REPLAY_PROGRESS,
+  type CaptureEntryDetail,
+  type CaptureEntrySummary,
+  type ReplayProgressEvent,
+} from '../src/types/host.ts'
 import {
   CAPTURE_REDACTED_PLACEHOLDER,
   UNKNOWN_CAPTURE_APP_KEY,
@@ -1985,4 +1990,125 @@ test('useCaptureStore supports upstream proxy probing, one-click direct recovery
   )
   assert.match(drawerSrc, /data-testid="notif-live-upstream-error"/)
   assert.match(drawerSrc, /executeSwitchUpstreamToDirect/)
+})
+
+test('useCaptureStore decouples replay state from busy, tracks progress, and cancels batch replay', async () => {
+  setActivePinia(createPinia())
+  const store = useCaptureStore()
+  const baseTransport = createBrowserDemoTransport()
+
+  let releaseSingleA!: () => void
+  let releaseSingleB!: () => void
+  let releaseBatch!: () => void
+  let singleCalls = 0
+  let cancelCalls = 0
+  let emitProgress: ((ev: ReplayProgressEvent) => void) | null = null
+
+  const customTransport = {
+    invoke: async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      if (cmd === HOST_IPC_COMMANDS.captureReplayEntry) {
+        singleCalls += 1
+        const callIndex = singleCalls
+        await new Promise<void>((resolve) => {
+          if (callIndex === 1) releaseSingleA = resolve
+          else releaseSingleB = resolve
+        })
+        return makeDetail({
+          summary: makeSummary({ id: `rpl-${callIndex}`, seq_no: 100 + callIndex, is_replay: true }),
+        }) as unknown as T
+      }
+      if (cmd === HOST_IPC_COMMANDS.captureReplayAdvanced) {
+        await new Promise<void>((resolve) => {
+          releaseBatch = resolve
+        })
+        return {
+          total: 5,
+          succeeded: 2,
+          failed: 0,
+          min_ms: 10,
+          avg_ms: 15,
+          p95_ms: 20,
+          max_ms: 20,
+          entry_ids: ['a', 'b'],
+          cancelled: true,
+        } as unknown as T
+      }
+      if (cmd === HOST_IPC_COMMANDS.captureCancelReplayAdvanced) {
+        cancelCalls += 1
+        return true as unknown as T
+      }
+      return baseTransport.invoke<T>(cmd, args)
+    },
+    listen: async <T,>(event: string, handler: (payload: T) => void) => {
+      if (event === EVENT_CAPTURE_REPLAY_PROGRESS) {
+        emitProgress = handler as unknown as (ev: ReplayProgressEvent) => void
+      }
+      if (baseTransport.listen) {
+        return baseTransport.listen(event, handler)
+      }
+      return () => {}
+    },
+  }
+
+  store.setClient(new HostClient(customTransport))
+  await store.hydrate()
+  await store.subscribeEvents()
+
+  // Concurrent single replays must use reference counting and NEVER lock global busy.
+  const pA = store.replayEntry('entry-1', true)
+  const pB = store.replayEntry('entry-1', true)
+  assert.equal(store.busy, false)
+  assert.equal(store.replayingSingle, true)
+  assert.equal(store.replaying, true)
+
+  releaseSingleA()
+  await pA
+  assert.equal(store.busy, false)
+  assert.equal(store.replayingSingle, true)
+
+  releaseSingleB()
+  await pB
+  assert.equal(store.replayingSingle, false)
+  assert.equal(store.replaying, false)
+
+  // Batch replay updates replayProgress, keeps global busy false, and supports cancellation.
+  const batchPromise = store.replayAdvanced({
+    entry_id: 'entry-1',
+    count: 5,
+    concurrency: 1,
+    interval_ms: 0,
+    skip_breakpoints: true,
+    per_worker: false,
+  })
+  assert.equal(store.busy, false)
+  assert.equal(store.batchReplaying, true)
+  assert.equal(store.replaying, true)
+
+  emitProgress?.({
+    run_id: 'run-1',
+    entry_id: 'entry-1',
+    total: 5,
+    completed: 2,
+    succeeded: 2,
+    failed: 0,
+    running: true,
+    cancelled: false,
+  })
+  assert.equal(store.replayProgress?.completed, 2)
+  assert.equal(store.replayProgress?.total, 5)
+
+  const cancelled = await store.cancelReplayAdvanced()
+  assert.equal(cancelled, true)
+  assert.equal(cancelCalls, 1)
+  assert.equal(store.cancellingReplay, true)
+
+  releaseBatch()
+  const report = await batchPromise
+  assert.equal(report?.cancelled, true)
+  assert.equal(store.batchReplaying, false)
+  assert.equal(store.cancellingReplay, false)
+  assert.equal(store.replaying, false)
+  assert.equal(store.busy, false)
+
+  store.unsubscribeEvents()
 })

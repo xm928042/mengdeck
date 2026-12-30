@@ -699,7 +699,18 @@ impl ServerAuthManager {
         db: &RuntimeDb,
         vault: &KeyringVault,
     ) -> Result<CloudProjectListResponse, DesktopHostError> {
-        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        self.cloud_project_list_with_policy(db, vault, true).await
+    }
+
+    /// Lists remote projects while respecting `allow_interaction` when accessing OS keychain.
+    pub async fn cloud_project_list_with_policy(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        allow_interaction: bool,
+    ) -> Result<CloudProjectListResponse, DesktopHostError> {
+        let (profile, token) =
+            require_active_profile_and_token_with_policy(db, vault, allow_interaction).await?;
         let mut secrets = vec![token.clone()];
         let endpoint = build_api_url(&profile.server_url, &["api", "projects"])?;
         let payload = self
@@ -2476,6 +2487,14 @@ async fn require_active_profile_and_token(
     db: &RuntimeDb,
     vault: &KeyringVault,
 ) -> Result<(ServerProfileRecord, String), DesktopHostError> {
+    require_active_profile_and_token_with_policy(db, vault, true).await
+}
+
+async fn require_active_profile_and_token_with_policy(
+    db: &RuntimeDb,
+    vault: &KeyringVault,
+    allow_interaction: bool,
+) -> Result<(ServerProfileRecord, String), DesktopHostError> {
     let active_id = get_active_profile_id(db).await?.ok_or_else(|| {
         DesktopHostError::new(
             "desktop.no_active_server_profile",
@@ -2491,7 +2510,7 @@ async fn require_active_profile_and_token(
         )
     })?;
     let token = vault
-        .resolve_secret_ref(&profile.token_secret_ref)?
+        .resolve_secret_ref_with_policy(&profile.token_secret_ref, allow_interaction)?
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| {
             DesktopHostError::new(

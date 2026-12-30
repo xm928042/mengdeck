@@ -118,11 +118,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 177 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 178 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 177)
+  assert.equal(commands.length, 178)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -191,7 +191,7 @@ const PLAN3_HOST_COMMANDS = new Set<string>([
   'personal_sync_commit_push',
 ])
 
-test('HostClient maps all 120 baseline IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 121 baseline IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -440,6 +440,7 @@ test('HostClient maps all 120 baseline IPC commands, camelCase Tauri arguments, 
     interval_ms: 0,
     skip_breakpoints: true,
   })
+  await client.captureCancelReplayAdvanced()
   await client.captureExportHar(null, null, true)
   await client.captureImportHar('{"log":{"entries":[]}}')
   await client.captureLaunchBrowser()
@@ -463,7 +464,7 @@ test('HostClient maps all 120 baseline IPC commands, camelCase Tauri arguments, 
   await client.captureDeleteRewriteRule('rw-1')
   await client.captureGetLanInfo()
 
-  assert.equal(recorded.length, 120)
+  assert.equal(recorded.length, 121)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     if (PLAN3_HOST_COMMANDS.has(expectedCmd)) continue

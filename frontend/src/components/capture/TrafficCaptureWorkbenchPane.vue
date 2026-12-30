@@ -1315,13 +1315,29 @@ async function handleEditAndReplay(entryId?: string): Promise<void> {
   capture.setNotice('success', t('capture.toast.sentToDebugger'))
 }
 
+const replayProgressLabel = computed(() => {
+  const p = capture.replayProgress
+  if (capture.cancellingReplay) return t('capture.replay.cancellingBtn')
+  if (p && p.total > 0) {
+    return t('capture.replay.runningProgress', { completed: p.completed, total: p.total })
+  }
+  return t('capture.replay.runningBtn')
+})
+
 async function handleReplayOnce(entryId?: string): Promise<void> {
   replayMenuOpen.value = false
   const targetId = entryId ?? activeDetail.value?.summary.id
   if (!targetId) return
   const res = await capture.replayEntry(targetId, replaySkipBp.value)
   if (res) {
-    capture.setNotice('success', t('capture.toast.replayCompleted', { status: res.summary.status_code ?? 'ERR' }))
+    if (res.summary.error_code) {
+      capture.setNotice(
+        'danger',
+        t('capture.toast.replayFailed', { error: res.error_message || res.summary.error_code }),
+      )
+    } else {
+      capture.setNotice('success', t('capture.toast.replayCompleted', { status: res.summary.status_code ?? 'ERR' }))
+    }
   } else if (capture.lastError) {
     capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
   }
@@ -1329,7 +1345,7 @@ async function handleReplayOnce(entryId?: string): Promise<void> {
 
 async function handleRunAdvancedReplay(): Promise<void> {
   const targetId = activeDetail.value?.summary.id
-  if (!targetId || replayTotalTooLarge.value) return
+  if (!targetId || replayTotalTooLarge.value || capture.batchReplaying) return
   replayMenuOpen.value = false
   const report = await capture.replayAdvanced({
     entry_id: targetId,
@@ -1340,21 +1356,38 @@ async function handleRunAdvancedReplay(): Promise<void> {
     per_worker: replayPerWorker.value,
   })
   if (report) {
-    capture.setNotice(
-      'success',
-      t('capture.replay.reportSummary', {
-        total: report.total,
-        ok: report.succeeded,
-        fail: report.failed,
-        avg: report.avg_ms.toFixed(1),
-        min: report.min_ms.toFixed(1),
-        p95: report.p95_ms.toFixed(1),
-        max: report.max_ms.toFixed(1),
-      }),
-    )
+    if (report.cancelled) {
+      capture.setNotice(
+        'warning',
+        t('capture.replay.reportCancelled', {
+          done: report.succeeded + report.failed,
+          total: report.total,
+          ok: report.succeeded,
+          fail: report.failed,
+        }),
+      )
+    } else {
+      const tone = report.failed === 0 ? 'success' : report.succeeded === 0 ? 'danger' : 'warning'
+      capture.setNotice(
+        tone,
+        t('capture.replay.reportSummary', {
+          total: report.total,
+          ok: report.succeeded,
+          fail: report.failed,
+          avg: report.avg_ms.toFixed(1),
+          min: report.min_ms.toFixed(1),
+          p95: report.p95_ms.toFixed(1),
+          max: report.max_ms.toFixed(1),
+        }),
+      )
+    }
   } else if (capture.lastError) {
     capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
   }
+}
+
+async function handleCancelAdvancedReplay(): Promise<void> {
+  await capture.cancelReplayAdvanced()
 }
 
 async function handleSaveAsRequest(entryId?: string): Promise<void> {
@@ -4193,6 +4226,7 @@ onBeforeUnmount(() => {
                   <span>{{ t('capture.replay.intervalLabel') }}</span>
                   <input v-model.number="replayIntervalMs" type="number" min="0" max="10000" class="sm-input sm-mono pop-num" />
                 </label>
+                <p class="popover-hint">{{ t('capture.replay.intervalHint') }}</p>
                 <label class="pop-check" :title="t('capture.replay.perWorkerTip')">
                   <input v-model="replayPerWorker" type="checkbox" />
                   <span>{{ t('capture.replay.perWorkerLabel') }}</span>
@@ -4205,18 +4239,44 @@ onBeforeUnmount(() => {
                   {{ t('capture.replay.totalExceedsLimit', { max: MAX_REPLAY_COUNT, total: replayPlannedTotal }) }}
                 </p>
                 <button
+                  v-if="capture.batchReplaying"
+                  type="button"
+                  class="sm-btn sm-btn--sm insp-replay-cancel-btn"
+                  :disabled="capture.cancellingReplay"
+                  data-testid="capture-replay-popover-cancel-btn"
+                  @click="handleCancelAdvancedReplay"
+                >
+                  <Square :size="10" aria-hidden="true" />
+                  <span>{{ replayProgressLabel }} · {{ capture.cancellingReplay ? t('capture.replay.cancellingBtn') : t('capture.replay.cancelBtn') }}</span>
+                </button>
+                <button
+                  v-else
                   type="button"
                   class="sm-btn sm-btn--primary sm-btn--sm"
-                  :disabled="capture.busy || replayTotalTooLarge"
+                  :disabled="replayTotalTooLarge"
                   @click="handleRunAdvancedReplay"
                 >
-                  {{
-                    capture.busy
-                      ? t('capture.replay.runningBtn')
-                      : t('capture.replay.startBtnWithTotal', { total: replayPlannedTotal })
-                  }}
+                  {{ t('capture.replay.startBtnWithTotal', { total: replayPlannedTotal }) }}
                 </button>
               </div>
+            </div>
+
+            <div
+              v-if="capture.batchReplaying"
+              class="insp-replay-progress"
+              data-testid="capture-replay-progress"
+            >
+              <span class="insp-replay-progress-text sm-mono">{{ replayProgressLabel }}</span>
+              <button
+                type="button"
+                class="sm-btn sm-btn--sm insp-replay-cancel-btn"
+                :disabled="capture.cancellingReplay"
+                data-testid="capture-replay-cancel-btn"
+                @click="handleCancelAdvancedReplay"
+              >
+                <Square :size="10" aria-hidden="true" />
+                <span>{{ capture.cancellingReplay ? t('capture.replay.cancellingBtn') : t('capture.replay.cancelBtn') }}</span>
+              </button>
             </div>
 
             <div class="popover-anchor">
@@ -6878,6 +6938,29 @@ onBeforeUnmount(() => {
 .insp-actions > .popover-anchor {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+.insp-replay-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.insp-replay-progress-text {
+  font-size: 11px;
+  color: var(--sm-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.insp-replay-cancel-btn {
+  color: var(--sm-danger);
+  border-color: var(--sm-danger-soft);
+}
+
+.insp-replay-cancel-btn:hover:not(:disabled) {
+  background: var(--sm-danger-soft);
 }
 
 .insp-actions-more {

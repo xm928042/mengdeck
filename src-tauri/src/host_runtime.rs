@@ -6532,11 +6532,11 @@ impl DesktopHostRuntime {
 
     pub async fn cloud_project_list_with_policy(
         &self,
-        _allow_interaction: bool,
+        allow_interaction: bool,
     ) -> Result<CloudProjectListResponse, DesktopHostError> {
         self.inner
             .server_auth
-            .cloud_project_list(&self.inner.db, &self.inner.vault)
+            .cloud_project_list_with_policy(&self.inner.db, &self.inner.vault, allow_interaction)
             .await
     }
 

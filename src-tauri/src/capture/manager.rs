@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use simmock_template::{DesktopLocalPolicy, OutboundPolicy};
@@ -22,7 +22,11 @@ use crate::capture::mitm_ca::MitmCaManager;
 use crate::capture::proxy_server::{
     ProxyServerHandle, ProxySharedContext, CAPTURE_CHANNEL_CAPACITY,
 };
-use crate::capture::replay::{replay_advanced as run_replay_advanced, replay_single_entry};
+use crate::capture::replay::{
+    get_or_build_replay_client, replay_advanced as run_replay_advanced,
+    replay_single_entry_with_options, ReplayAdvancedOptions, ReplayClientCacheKey,
+    UpstreamErrorCallback,
+};
 use crate::capture::rewrite::RewriteEngine;
 use crate::capture::sys_proxy::{extract_detected_upstream_proxy, OsProxyBackend, SystemProxyState};
 use crate::capture::types::{
@@ -30,8 +34,8 @@ use crate::capture::types::{
     CaptureBreakpointRule, CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary,
     CaptureLanInfo, CaptureListFilter, CaptureRewriteRule, CaptureSettings, CaptureStatus,
     CaptureUndoActionKind, CaptureUndoMeta, CaptureUndoResult, InterceptResolution,
-    PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest, SysProxySnapshot,
-    UpstreamProxyMode, UpstreamProxyProbeResult,
+    PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest, ReplayProgressEvent,
+    SysProxySnapshot, UpstreamProxyMode, UpstreamProxyProbeResult,
 };
 use crate::error::DesktopHostError;
 use crate::keyring::KeyringVault;
@@ -44,6 +48,10 @@ pub const EVENT_CAPTURE_ENTRY_BATCH: &str = "capture://entry-batch";
 pub const EVENT_CAPTURE_STATUS_CHANGED: &str = "capture://status-changed";
 /// Event emitted whenever a suspended breakpoint item is added or resolved/expired.
 pub const EVENT_CAPTURE_INTERCEPT_PENDING: &str = "capture://intercept-pending";
+/// Event emitted with throttled progress updates during batch/advanced replay execution.
+pub const EVENT_CAPTURE_REPLAY_PROGRESS: &str = "capture://replay-progress";
+
+const REPLAY_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 const DB_FLUSH_BATCH_SIZE: usize = 50;
 const IPC_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -261,7 +269,56 @@ struct CaptureManagerInner {
     ingest_task: AsyncMutex<Option<JoinHandle<()>>>,
     undo_stack: AsyncMutex<CaptureUndoStack>,
     undo_status_cache: RwLock<CaptureUndoStatusCache>,
+    replay_client_cache: Mutex<Option<(ReplayClientCacheKey, reqwest::Client)>>,
+    active_replay_cancel: Mutex<Option<(String, watch::Sender<bool>)>>,
     last_shell_sync: Mutex<Option<(UiLocale, CaptureMenuState, TrayCaptureSummary)>>,
+}
+
+struct ActiveReplayGuard {
+    inner: Arc<CaptureManagerInner>,
+    run_id: String,
+    entry_id: String,
+    total: usize,
+    emitted_final: bool,
+}
+
+impl Drop for ActiveReplayGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.active_replay_cancel.lock() {
+            if guard.as_ref().is_some_and(|(id, _)| id == &self.run_id) {
+                *guard = None;
+            }
+        }
+        if !self.emitted_final {
+            if let Some(app) = &self.inner.app {
+                let _ = app.emit(
+                    EVENT_CAPTURE_REPLAY_PROGRESS,
+                    &ReplayProgressEvent {
+                        run_id: self.run_id.clone(),
+                        entry_id: self.entry_id.clone(),
+                        total: self.total,
+                        completed: 0,
+                        succeeded: 0,
+                        failed: 0,
+                        running: false,
+                        cancelled: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn make_replay_upstream_error_cb(
+    shared: Arc<ProxySharedContext>,
+    upstream_proxy_url: Option<String>,
+) -> Option<UpstreamErrorCallback> {
+    let target_proxy = upstream_proxy_url?;
+    Some(Arc::new(move |err| {
+        if shared.active_upstream_proxy().as_deref() == Some(target_proxy.as_str()) {
+            shared.report_upstream_proxy_error(err);
+        }
+    }))
 }
 
 /// Thread-safe desktop traffic capture coordinator stored in Tauri managed state.
@@ -382,6 +439,8 @@ impl CaptureManager {
             ingest_task: AsyncMutex::new(None),
             undo_stack: AsyncMutex::new(CaptureUndoStack::default()),
             undo_status_cache: RwLock::new(CaptureUndoStatusCache::default()),
+            replay_client_cache: Mutex::new(None),
+            active_replay_cancel: Mutex::new(None),
             last_shell_sync: Mutex::new(None),
         });
 
@@ -1777,9 +1836,20 @@ impl CaptureManager {
         };
         let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
         let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
+        let client_override = get_or_build_replay_client(
+            &self.inner.replay_client_cache,
+            &settings,
+            capture_proxy_url.as_deref(),
+            upstream_proxy_url.as_deref(),
+            ca_pem.as_deref(),
+            Some(&self.inner.shared.vault),
+            skip_breakpoints,
+        )?;
+        let on_upstream_error =
+            make_replay_upstream_error_cb(Arc::clone(&self.inner.shared), upstream_proxy_url.clone());
         let shared = Arc::clone(&self.inner.shared);
 
-        let (detail, record) = replay_single_entry(
+        let (detail, record) = replay_single_entry_with_options(
             &self.inner.store,
             &settings,
             capture_proxy_url.as_deref(),
@@ -1789,6 +1859,8 @@ impl CaptureManager {
             Arc::clone(&self.inner.outbound_policy),
             entry_id,
             skip_breakpoints,
+            Some(client_override),
+            on_upstream_error,
             move || shared.next_seq_no.fetch_add(1, Ordering::SeqCst) + 1,
         )
         .await?;
@@ -1807,10 +1879,57 @@ impl CaptureManager {
         Ok(detail)
     }
 
+    /// Cancels an active batch replay run if one is currently executing.
+    pub fn cancel_replay_advanced(&self) -> bool {
+        let sender = self
+            .inner
+            .active_replay_cancel
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(_, tx)| tx.clone()));
+        if let Some(tx) = sender {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
     pub async fn replay_advanced(
         &self,
         req: ReplayAdvancedRequest,
     ) -> Result<ReplayAdvancedReport, DesktopHostError> {
+        let run_id = Uuid::new_v4().to_string();
+        let planned_total = if req.per_worker {
+            req.count.saturating_mul(req.concurrency)
+        } else {
+            req.count
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut active = self.inner.active_replay_cancel.lock().map_err(|_| {
+                DesktopHostError::internal(
+                    "批量重放锁状态异常",
+                    "Batch replay lock poisoned",
+                )
+            })?;
+            if active.is_some() {
+                return Err(DesktopHostError::new(
+                    "capture.replay_already_running",
+                    "已有批量重放正在执行，请先取消或等待完成",
+                    "A batch replay is already running; cancel it or wait for it to finish",
+                ));
+            }
+            *active = Some((run_id.clone(), cancel_tx));
+        }
+        let mut guard = ActiveReplayGuard {
+            inner: Arc::clone(&self.inner),
+            run_id: run_id.clone(),
+            entry_id: req.entry_id.clone(),
+            total: planned_total,
+            emitted_final: false,
+        };
+
         let settings = self.get_settings();
         let capture_proxy_url = if req.skip_breakpoints {
             None
@@ -1820,10 +1939,75 @@ impl CaptureManager {
         let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
         let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
         let vault = Some(self.inner.shared.vault.clone());
+        let client_override = get_or_build_replay_client(
+            &self.inner.replay_client_cache,
+            &settings,
+            capture_proxy_url.as_deref(),
+            upstream_proxy_url.as_deref(),
+            ca_pem.as_deref(),
+            vault.as_ref(),
+            req.skip_breakpoints,
+        )?;
+        let on_upstream_error =
+            make_replay_upstream_error_cb(Arc::clone(&self.inner.shared), upstream_proxy_url.clone());
+
+        if let Some(app) = &self.inner.app {
+            let _ = app.emit(
+                EVENT_CAPTURE_REPLAY_PROGRESS,
+                &ReplayProgressEvent {
+                    run_id: run_id.clone(),
+                    entry_id: req.entry_id.clone(),
+                    total: planned_total,
+                    completed: 0,
+                    succeeded: 0,
+                    failed: 0,
+                    running: true,
+                    cancelled: false,
+                },
+            );
+        }
+
+        let app_for_progress = self.inner.app.clone();
+        let run_id_for_progress = run_id.clone();
+        let entry_id_for_progress = req.entry_id.clone();
+        let last_emit = Arc::new(Mutex::new(Instant::now()));
+        let on_progress = Arc::new(move |completed: usize, succeeded: usize, failed: usize| {
+            let Some(app) = &app_for_progress else {
+                return;
+            };
+            let should_emit = if completed >= planned_total {
+                true
+            } else if let Ok(mut ts) = last_emit.lock() {
+                if ts.elapsed() >= REPLAY_PROGRESS_EMIT_INTERVAL {
+                    *ts = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_emit {
+                let _ = app.emit(
+                    EVENT_CAPTURE_REPLAY_PROGRESS,
+                    &ReplayProgressEvent {
+                        run_id: run_id_for_progress.clone(),
+                        entry_id: entry_id_for_progress.clone(),
+                        total: planned_total,
+                        completed,
+                        succeeded,
+                        failed,
+                        running: true,
+                        cancelled: false,
+                    },
+                );
+            }
+        });
 
         let shared_seq = Arc::clone(&self.inner.shared);
         let shared_emit = Arc::clone(&self.inner.shared);
-        let report = run_replay_advanced(
+        let entry_id_for_final = req.entry_id.clone();
+        let report_res = run_replay_advanced(
             self.inner.store.clone(),
             settings,
             capture_proxy_url,
@@ -1841,9 +2025,40 @@ impl CaptureManager {
                     shared_emit.dropped_samples.fetch_add(1, Ordering::Relaxed);
                 }
             }),
+            ReplayAdvancedOptions {
+                client_override: Some(client_override),
+                cancel_rx: Some(cancel_rx),
+                on_progress: Some(on_progress),
+                on_upstream_error,
+            },
         )
-        .await?;
-        Ok(report)
+        .await;
+
+        self.flush_ingest(false).await;
+        self.broadcast_status_and_sync_shell();
+
+        match report_res {
+            Ok(report) => {
+                guard.emitted_final = true;
+                if let Some(app) = &self.inner.app {
+                    let _ = app.emit(
+                        EVENT_CAPTURE_REPLAY_PROGRESS,
+                        &ReplayProgressEvent {
+                            run_id,
+                            entry_id: entry_id_for_final,
+                            total: report.total,
+                            completed: report.succeeded + report.failed,
+                            succeeded: report.succeeded,
+                            failed: report.failed,
+                            running: false,
+                            cancelled: report.cancelled,
+                        },
+                    );
+                }
+                Ok(report)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn export_har(
@@ -2038,6 +2253,7 @@ impl CaptureManager {
     /// Performs zero main-thread UI/tray calls to avoid deadlocking with the Tauri event loop.
     pub async fn shutdown(&self) {
         self.inner.shutdown_started.store(true, Ordering::SeqCst);
+        self.cancel_replay_advanced();
         self.inner.shared.breakpoints.resume_all();
 
         if let Some(server) = self.inner.server.lock().await.take() {
@@ -4669,6 +4885,122 @@ mod tests {
             })
             .await
             .is_err());
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_advanced_cancel_and_upstream_error_reporting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, mgr, _backend, _ca) = build_test_manager().await;
+        // Return 200 on the first capture request, then hang on subsequent replay requests until cancelled.
+        let hang_mode = Arc::new(AtomicBool::new(false));
+        let hang_mode_srv = Arc::clone(&hang_mode);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let should_hang = hang_mode_srv.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if should_hang {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        return;
+                    }
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = socket.write_all(resp).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let started = mgr.start_on_port(0).await.unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", started.port)).unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{hang_port}/cancel-target"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let mut entry_opt = None;
+        for _ in 0..40 {
+            mgr.flush_ingest(false).await;
+            let entries = mgr.list_entries(CaptureListFilter::default()).await.unwrap();
+            if let Some(found) = entries.into_iter().find(|e| e.path == "/cancel-target") {
+                entry_opt = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let entry = entry_opt.expect("captured cancel-target entry");
+        hang_mode.store(true, Ordering::SeqCst);
+
+        let mgr_c = mgr.clone();
+        let entry_id = entry.id.clone();
+        let run_task = tokio::spawn(async move {
+            mgr_c
+                .replay_advanced(ReplayAdvancedRequest {
+                    entry_id,
+                    count: 5,
+                    concurrency: 1,
+                    interval_ms: 0,
+                    skip_breakpoints: true,
+                    per_worker: false,
+                })
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Second concurrent batch replay is rejected while the first holds the active slot.
+        let dup_err = mgr
+            .replay_advanced(ReplayAdvancedRequest {
+                entry_id: entry.id.clone(),
+                count: 1,
+                concurrency: 1,
+                interval_ms: 0,
+                skip_breakpoints: true,
+                per_worker: false,
+            })
+            .await
+            .expect_err("duplicate batch replay must be rejected");
+        assert_eq!(dup_err.code, "capture.replay_already_running");
+
+        assert!(mgr.cancel_replay_advanced());
+        let report = run_task.await.unwrap().unwrap();
+        assert!(report.cancelled);
+        assert!(!mgr.cancel_replay_advanced(), "active slot must be released after exit");
+
+        // Switch to an unreachable manual upstream proxy and confirm replay updates status.upstream_proxy_error.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let mut s = mgr.get_settings();
+        s.upstream_proxy_mode = UpstreamProxyMode::Manual;
+        s.manual_upstream_proxy = Some(format!("http://127.0.0.1:{dead_port}"));
+        mgr.update_settings(s).await.unwrap();
+
+        let failed = mgr.replay_entry(&entry.id, true).await.unwrap();
+        assert_eq!(
+            failed.summary.error_code.as_deref(),
+            Some("capture.upstream_proxy_failed")
+        );
+        assert!(
+            mgr.get_status().upstream_proxy_error.is_some(),
+            "status.upstream_proxy_error must be populated after replay proxy failure"
+        );
 
         mgr.shutdown().await;
     }

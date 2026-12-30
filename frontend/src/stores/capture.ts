@@ -22,6 +22,7 @@ import type {
   PendingIntercept,
   ReplayAdvancedReport,
   ReplayAdvancedRequest,
+  ReplayProgressEvent,
   ThrottleProfile,
   UnlistenFn,
   UpstreamProxyProbeResult,
@@ -367,8 +368,24 @@ export const useCaptureStore = defineStore('capture', () => {
   )
 
   const loading = ref<boolean>(false)
-  const busy = ref<boolean>(false)
+  const busyCount = ref<number>(0)
+  const busy = computed<boolean>(() => busyCount.value > 0)
+  const singleReplayCount = ref<number>(0)
+  const replayingSingle = computed<boolean>(() => singleReplayCount.value > 0)
+  const batchReplaying = ref<boolean>(false)
+  const cancellingReplay = ref<boolean>(false)
+  const replayProgress = ref<ReplayProgressEvent | null>(null)
+  const replaying = computed<boolean>(() => replayingSingle.value || batchReplaying.value)
   const undoBusy = ref<boolean>(false)
+
+  async function withBusy<T>(fn: () => Promise<T>): Promise<T> {
+    busyCount.value += 1
+    try {
+      return await fn()
+    } finally {
+      busyCount.value = Math.max(0, busyCount.value - 1)
+    }
+  }
   const mutationSeq = ref<number>(0)
   const lastError = ref<DesktopHostError | null>(null)
   const notice = ref<{ tone: 'success' | 'warning' | 'danger'; text: string } | null>(null)
@@ -1269,6 +1286,13 @@ export const useCaptureStore = defineStore('capture', () => {
       client.onCaptureInterceptPending(() => {
         void refreshPendingIntercepts()
       }),
+      client.onCaptureReplayProgress((ev) => {
+        replayProgress.value = ev
+        batchReplaying.value = ev.running
+        if (!ev.running) {
+          cancellingReplay.value = false
+        }
+      }),
     ])
     if (gen !== subscribeGen || !subscribed) {
       for (const fn of fns) {
@@ -1302,24 +1326,23 @@ export const useCaptureStore = defineStore('capture', () => {
   }
 
   async function toggleProxy(): Promise<boolean> {
-    busy.value = true
-    lastError.value = null
-    try {
-      const next = status.value.running
-        ? await client.captureStop()
-        : await client.captureStart()
-      status.value = next
-      if (!next.running) {
-        pendingIntercepts.value = []
-        activeInterceptId.value = null
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        const next = status.value.running
+          ? await client.captureStop()
+          : await client.captureStart()
+        status.value = next
+        if (!next.running) {
+          pendingIntercepts.value = []
+          activeInterceptId.value = null
+        }
+        return true
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return false
       }
-      return true
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return false
-    } finally {
-      busy.value = false
-    }
+    })
   }
 
   async function toggleRecording(): Promise<boolean> {
@@ -1334,40 +1357,38 @@ export const useCaptureStore = defineStore('capture', () => {
   }
 
   async function setSystemProxy(enabled: boolean): Promise<boolean> {
-    busy.value = true
-    lastError.value = null
-    try {
-      status.value = await client.captureSetSystemProxy(enabled)
-      return true
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return false
-    } finally {
-      busy.value = false
-    }
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        status.value = await client.captureSetSystemProxy(enabled)
+        return true
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return false
+      }
+    })
   }
 
   async function updateSettings(next: CaptureSettings): Promise<boolean> {
-    busy.value = true
-    lastError.value = null
-    try {
-      status.value = await client.captureUpdateSettings(next)
-      const persisted = await client.captureGetSettings()
-      settings.value = persisted
-      const limit = persisted.memory_window_limit || 2000
-      if (entries.value.length > limit) {
-        const trimmed = entries.value.slice(0, limit)
-        entries.value = trimmed
-        rebuildEntryIdSet(trimmed)
-        pruneSelectionToSet(entryIdSet)
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        status.value = await client.captureUpdateSettings(next)
+        const persisted = await client.captureGetSettings()
+        settings.value = persisted
+        const limit = persisted.memory_window_limit || 2000
+        if (entries.value.length > limit) {
+          const trimmed = entries.value.slice(0, limit)
+          entries.value = trimmed
+          rebuildEntryIdSet(trimmed)
+          pruneSelectionToSet(entryIdSet)
+        }
+        return true
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return false
       }
-      return true
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return false
-    } finally {
-      busy.value = false
-    }
+    })
   }
 
   async function quickUpdatePort(nextPort: number): Promise<boolean> {
@@ -1402,17 +1423,16 @@ export const useCaptureStore = defineStore('capture', () => {
   }
 
   async function restoreStaleProxy(): Promise<boolean> {
-    busy.value = true
-    lastError.value = null
-    try {
-      status.value = await client.captureRestoreStaleProxy()
-      return true
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return false
-    } finally {
-      busy.value = false
-    }
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        status.value = await client.captureRestoreStaleProxy()
+        return true
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return false
+      }
+    })
   }
 
   async function dismissStaleProxy(): Promise<boolean> {
@@ -1451,19 +1471,18 @@ export const useCaptureStore = defineStore('capture', () => {
   }
 
   async function regenerateCa(): Promise<CaInfo | null> {
-    busy.value = true
-    lastError.value = null
-    try {
-      const info = await client.captureRegenerateCa()
-      caInfo.value = info
-      status.value = { ...status.value, ca_trust_state: info.trust_state }
-      return info
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return null
-    } finally {
-      busy.value = false
-    }
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        const info = await client.captureRegenerateCa()
+        caInfo.value = info
+        status.value = { ...status.value, ca_trust_state: info.trust_state }
+        return info
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return null
+      }
+    })
   }
 
   async function exportCa(destPath: string): Promise<CaInfo | null> {
@@ -1981,21 +2000,19 @@ export const useCaptureStore = defineStore('capture', () => {
   }
 
   async function replayEntry(entryId: string, skipBreakpoints?: boolean): Promise<CaptureEntryDetail | null> {
-    busy.value = true
+    singleReplayCount.value += 1
     lastError.value = null
     try {
-      if (selectedDetail.value?.summary.id === entryId) {
-        compareBaseDetail.value = selectedDetail.value
-      } else {
-        try {
-          const base = await client.captureGetEntryDetail(entryId)
-          if (base) compareBaseDetail.value = base
-        } catch {
-          // Non-fatal if source detail cannot be fetched for diff.
-        }
-      }
       const skip = skipBreakpoints ?? settings.value.replay_skip_breakpoints
-      const replayed = await client.captureReplayEntry(entryId, skip)
+      const basePromise =
+        selectedDetail.value?.summary.id === entryId
+          ? Promise.resolve(selectedDetail.value)
+          : client.captureGetEntryDetail(entryId).catch(() => null)
+      const [base, replayed] = await Promise.all([
+        basePromise,
+        client.captureReplayEntry(entryId, skip),
+      ])
+      if (base) compareBaseDetail.value = base
       enqueueEntryBatch([replayed.summary])
       flushBatchQueue()
       detailSeq += 1
@@ -2008,22 +2025,60 @@ export const useCaptureStore = defineStore('capture', () => {
       lastError.value = parseHostError(err)
       return null
     } finally {
-      busy.value = false
+      singleReplayCount.value = Math.max(0, singleReplayCount.value - 1)
     }
   }
 
   async function replayAdvanced(req: ReplayAdvancedRequest): Promise<ReplayAdvancedReport | null> {
-    busy.value = true
+    const plannedTotal = req.per_worker ? req.count * req.concurrency : req.count
+    batchReplaying.value = true
+    cancellingReplay.value = false
+    replayProgress.value = {
+      run_id: '',
+      entry_id: req.entry_id,
+      total: plannedTotal,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      running: true,
+      cancelled: false,
+    }
     lastError.value = null
     try {
       const report = await client.captureReplayAdvanced(req)
       lastReplayReport.value = report
+      replayProgress.value = {
+        run_id: replayProgress.value?.run_id ?? '',
+        entry_id: req.entry_id,
+        total: report.total,
+        completed: report.succeeded + report.failed,
+        succeeded: report.succeeded,
+        failed: report.failed,
+        running: false,
+        cancelled: Boolean(report.cancelled),
+      }
       return report
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
       return null
     } finally {
-      busy.value = false
+      batchReplaying.value = false
+      cancellingReplay.value = false
+    }
+  }
+
+  async function cancelReplayAdvanced(): Promise<boolean> {
+    cancellingReplay.value = true
+    try {
+      const cancelled = await client.captureCancelReplayAdvanced()
+      if (!cancelled) {
+        cancellingReplay.value = false
+      }
+      return cancelled
+    } catch (err: unknown) {
+      cancellingReplay.value = false
+      lastError.value = parseHostError(err)
+      return false
     }
   }
 
@@ -2660,33 +2715,31 @@ export const useCaptureStore = defineStore('capture', () => {
   }
 
   async function launchCaptureBrowser(): Promise<string | null> {
-    busy.value = true
-    lastError.value = null
-    try {
-      const name = await client.captureLaunchBrowser()
-      status.value = await client.captureGetStatus()
-      return name
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return null
-    } finally {
-      busy.value = false
-    }
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        const name = await client.captureLaunchBrowser()
+        status.value = await client.captureGetStatus()
+        return name
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return null
+      }
+    })
   }
 
   async function launchCaptureTerminal(): Promise<string | null> {
-    busy.value = true
-    lastError.value = null
-    try {
-      const name = await client.captureLaunchTerminal()
-      status.value = await client.captureGetStatus()
-      return name
-    } catch (err: unknown) {
-      lastError.value = parseHostError(err)
-      return null
-    } finally {
-      busy.value = false
-    }
+    return withBusy(async () => {
+      lastError.value = null
+      try {
+        const name = await client.captureLaunchTerminal()
+        status.value = await client.captureGetStatus()
+        return name
+      } catch (err: unknown) {
+        lastError.value = parseHostError(err)
+        return null
+      }
+    })
   }
 
   function getHostColor(host: string): CaptureColorMark | null {
@@ -2986,6 +3039,11 @@ export const useCaptureStore = defineStore('capture', () => {
     dismissUpstreamErrorBanner,
     loading,
     busy,
+    replayingSingle,
+    batchReplaying,
+    cancellingReplay,
+    replayProgress,
+    replaying,
     undoBusy,
     mutationSeq,
     undoRevision,
@@ -3077,6 +3135,7 @@ export const useCaptureStore = defineStore('capture', () => {
     clearSelection,
     replayEntry,
     replayAdvanced,
+    cancelReplayAdvanced,
     deleteEntries,
     deleteEntriesByHost,
     deleteEntriesByHosts,

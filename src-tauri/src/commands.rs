@@ -1829,6 +1829,13 @@ pub async fn capture_replay_advanced(
 }
 
 #[tauri::command]
+pub async fn capture_cancel_replay_advanced(
+    capture: State<'_, CaptureManager>,
+) -> Result<bool, DesktopHostError> {
+    Ok(capture.cancel_replay_advanced())
+}
+
+#[tauri::command]
 pub async fn capture_export_har(
     capture: State<'_, CaptureManager>,
     ids: Option<Vec<String>>,
