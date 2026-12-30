@@ -23,7 +23,7 @@
 
 MengDeck is an open-source, cross-platform desktop workbench built for macOS, Windows, and Linux. No sign-in required, fully usable offline, and ad-free—debug APIs, serve local mocks, and inspect network traffic inside one lightweight app.
 
-![MengDeck Home](arts/home.png)
+![MengDeck Home](arts/en/home.png)
 
 ## Contents
 
@@ -48,7 +48,7 @@ Send, inspect, and organize requests in a clean multi-tab workspace:
 - **Easy Import & Export**: Migrate collections from Postman, OpenAPI, cURL, HAR, `.proto`, and `websocat`.
 - **Save Straight to Mock**: Turn any API response into a reusable local Mock route in a single click.
 
-![API Client](arts/api.png)
+![API Client](arts/en/api.png)
 
 ---
 
@@ -62,7 +62,7 @@ Spin up multi-project local mocks instantly so frontend and backend work never b
 - **Smart Templatize & Schema Diff**: Convert real responses into dynamic templates and compare contract changes at a glance.
 - **Snapshot History & Rollback**: Keep up to 50 rolling stub snapshots so every change is reversible.
 
-![Mock Server](arts/mock.png)
+![Mock Server](arts/en/mock.png)
 
 ---
 
@@ -77,7 +77,7 @@ Built-in HTTP/HTTPS debugging proxy ready for desktop apps, browsers, and mobile
 - **Mobile LAN Capture & Throttling**: Scan a QR code to proxy phones on your LAN, simulate slow networks, and inspect WebSocket frames.
 - **Fast Inspection & Safe Sharing**: Filter by domain or app process, apply color labels, run connection-reusing batch replays, and import/export HAR 1.2 files with automatic header redaction.
 
-![Traffic Capture](arts/capture.png)
+![Traffic Capture](arts/en/capture.png)
 
 ---
 
