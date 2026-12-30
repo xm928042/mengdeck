@@ -2041,6 +2041,18 @@ async fn handle_pkce_connection(
                 "Callback request headers exceed maximum allowed size",
             )
             .await;
+            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                let mut drain = [0u8; 2048];
+                let mut drained = 0usize;
+                while drained < 64 * 1024 {
+                    match stream.read(&mut drain).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => drained += n,
+                    }
+                }
+            })
+            .await;
             return;
         }
         Ok(Ok(None)) | Ok(Err(HeadReadError::Io)) | Err(_) => return,

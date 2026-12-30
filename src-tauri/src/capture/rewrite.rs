@@ -859,7 +859,8 @@ mod tests {
             assert_eq!(err.code, "capture.map_local_forbidden", "expected forbidden for {bad}");
         }
 
-        assert!(RewriteEngine::validate_rule(&base_rule("/tmp/safe-mock.json")).is_ok());
+        let safe_path = std::env::temp_dir().join("safe-mock.json");
+        assert!(RewriteEngine::validate_rule(&base_rule(&safe_path.to_string_lossy())).is_ok());
     }
 
     #[test]

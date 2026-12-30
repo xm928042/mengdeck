@@ -1226,6 +1226,32 @@ async fn handle_http_forward(
                         msg,
                     );
                 }
+                if let Ok(pre_meta) = tokio::fs::metadata(&canonical).await {
+                    if !pre_meta.is_file() {
+                        let msg = "Map Local target must be a regular file (directories, devices, and FIFOs are rejected)";
+                        emit_error_entry(
+                            &ctx,
+                            &scheme,
+                            &host,
+                            port,
+                            method.as_str(),
+                            &path,
+                            client_addr,
+                            &conn_app,
+                            tls_state,
+                            "capture.map_local_forbidden",
+                            msg,
+                            started_at_ms,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                        )
+                        .await;
+                        return build_error_response(
+                            StatusCode::FORBIDDEN,
+                            "capture.map_local_forbidden",
+                            msg,
+                        );
+                    }
+                }
                 let file = match tokio::fs::File::open(&canonical).await {
                     Ok(f) => f,
                     Err(err) => {
