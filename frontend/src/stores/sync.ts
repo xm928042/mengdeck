@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   DesktopHostError,
+  PersonalSyncApplyPullResponse,
   PersonalSyncPlanResponse,
   PersonalSyncPushOutcome,
   PersonalSyncPushRequest,
@@ -19,6 +20,13 @@ import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from './requests.ts'
 import { useStorageStore } from './storage.ts'
 import { useTabsStore } from './tabs.ts'
 import { useWorkspaceStore } from './workspace.ts'
+
+export interface PendingDeleteConfirmation {
+  code: 'server.sync_confirm_deletes_required' | 'server.sync_confirm_replace_required'
+  message: DesktopHostError
+  pending_delete_keys: string[]
+  request: PersonalSyncPushRequest
+}
 
 interface RememberedSyncConfig {
   serverUrl: string
@@ -58,12 +66,16 @@ export const useSyncStore = defineStore('sync', () => {
   const centerTab = ref<'personal' | 'projects'>('personal')
   const personalPlan = shallowRef<PersonalSyncPlanResponse | null>(null)
   const personalPulling = ref<boolean>(false)
+  const personalPullApplying = ref<boolean>(false)
+  const personalPullApplyResult = shallowRef<PersonalSyncApplyPullResponse | null>(null)
   const personalPushing = ref<boolean>(false)
   const personalOutcome = shallowRef<PersonalSyncPushOutcome | null>(null)
   const personalError = ref<DesktopHostError | null>(null)
-  const personalConflictStrategy = ref<string>('')
+  const personalConflictStrategy = ref<string>('fail')
   const personalResolutions = ref<Record<string, 'local' | 'remote'>>({})
   const personalSelectedKey = ref<string | null>(null)
+  const pendingDeleteConfirmation = ref<PendingDeleteConfirmation | null>(null)
+  const plaintextSecretError = ref<DesktopHostError | null>(null)
 
   const conflictKeys = computed<string[]>(() =>
     (syncPlan.value?.items ?? [])
@@ -116,6 +128,51 @@ export const useSyncStore = defineStore('sync', () => {
   function clearError(): void {
     lastError.value = null
     personalError.value = null
+    plaintextSecretError.value = null
+  }
+
+  function resetForStorageRootChange(): void {
+    workspaceGeneration += 1
+    pullSeq += 1
+    commitSeq += 1
+    pushSeq += 1
+    configByWorkspace.clear()
+    boundWorkspaceId.value = null
+    remoteProject.value = null
+    syncPlan.value = null
+    planSnapshotRevision.value = null
+    resolutions.value = {}
+    selectedEntityKey.value = null
+    lastOutcome.value = null
+    lastError.value = null
+    personalPlan.value = null
+    personalPullApplyResult.value = null
+    personalOutcome.value = null
+    personalError.value = null
+    personalResolutions.value = {}
+    personalSelectedKey.value = null
+    pendingDeleteConfirmation.value = null
+    plaintextSecretError.value = null
+  }
+
+  async function applyPersonalSyncPull(): Promise<PersonalSyncApplyPullResponse | null> {
+    personalPullApplying.value = true
+    personalError.value = null
+    personalPullApplyResult.value = null
+    try {
+      const res = await client.personalSyncApplyPull()
+      personalPullApplyResult.value = res
+      return res
+    } catch (err: unknown) {
+      const parsed = parseHostError(err)
+      personalError.value = parsed
+      if (parsed.code === 'protocol.secret_plaintext_forbidden') {
+        plaintextSecretError.value = parsed
+      }
+      return null
+    } finally {
+      personalPullApplying.value = false
+    }
   }
 
   function setCenterTab(tab: 'personal' | 'projects'): void {
@@ -137,6 +194,7 @@ export const useSyncStore = defineStore('sync', () => {
     personalPulling.value = true
     personalError.value = null
     personalOutcome.value = null
+    pendingDeleteConfirmation.value = null
     try {
       const res = await client.personalSyncPullPlan()
       personalPlan.value = res
@@ -162,17 +220,47 @@ export const useSyncStore = defineStore('sync', () => {
     personalPushing.value = true
     personalError.value = null
     try {
-      const strategy = (override?.conflict_strategy ?? personalConflictStrategy.value).trim()
+      const strategy =
+        (override?.conflict_strategy ?? personalConflictStrategy.value).trim() || 'fail'
       const resMap = override?.resolutions ?? personalResolutions.value
       const hasResolutions = Object.keys(resMap).length > 0
       const req: PersonalSyncPushRequest = {
-        conflict_strategy: strategy || null,
+        conflict_strategy: strategy,
         resolutions: hasResolutions ? { ...resMap } : null,
         expected_revision:
           override?.expected_revision ?? personalPlan.value?.remote_revision ?? null,
+        ...(override?.confirm_deletes ? { confirm_deletes: true } : {}),
+        ...(override?.confirm_replace ? { confirm_replace: true } : {}),
       }
       const outcome = await client.personalSyncCommitPush(req)
       personalOutcome.value = outcome
+      const confirmCode = outcome.confirm_code ?? outcome.error?.code ?? null
+      if (
+        outcome.confirm_required ||
+        confirmCode === 'server.sync_confirm_deletes_required' ||
+        confirmCode === 'server.sync_confirm_replace_required'
+      ) {
+        const normalizedCode =
+          confirmCode === 'server.sync_confirm_replace_required'
+            ? 'server.sync_confirm_replace_required'
+            : 'server.sync_confirm_deletes_required'
+        pendingDeleteConfirmation.value = {
+          code: normalizedCode,
+          message: outcome.error ?? {
+            code: normalizedCode,
+            message_zh: '本次推送涉及删除云端实体，请二次确认后重试。',
+            message_en:
+              'This push will delete remote entities; confirm explicitly before retrying.',
+          },
+          pending_delete_keys: [...(outcome.pending_delete_keys ?? [])],
+          request: {
+            conflict_strategy: req.conflict_strategy,
+            resolutions: req.resolutions ? { ...req.resolutions } : null,
+            expected_revision: req.expected_revision,
+          },
+        }
+        return outcome
+      }
       if (outcome.conflict) {
         if (outcome.error) {
           personalError.value = outcome.error
@@ -209,8 +297,9 @@ export const useSyncStore = defineStore('sync', () => {
           }
         }
       } else if (outcome.synced) {
+        pendingDeleteConfirmation.value = null
         personalResolutions.value = {}
-        personalConflictStrategy.value = ''
+        personalConflictStrategy.value = 'fail'
         if (personalPlan.value && outcome.space) {
           personalPlan.value = {
             ...personalPlan.value,
@@ -250,11 +339,30 @@ export const useSyncStore = defineStore('sync', () => {
       }
       return outcome
     } catch (err: unknown) {
-      personalError.value = parseHostError(err)
+      const parsed = parseHostError(err)
+      personalError.value = parsed
+      if (parsed.code === 'protocol.secret_plaintext_forbidden') {
+        plaintextSecretError.value = parsed
+      }
       return null
     } finally {
       personalPushing.value = false
     }
+  }
+
+  async function confirmPendingDeletes(): Promise<PersonalSyncPushOutcome | null> {
+    const pending = pendingDeleteConfirmation.value
+    if (!pending) return null
+    pendingDeleteConfirmation.value = null
+    const retryReq: PersonalSyncPushRequest =
+      pending.code === 'server.sync_confirm_replace_required'
+        ? { ...pending.request, confirm_replace: true }
+        : { ...pending.request, confirm_deletes: true }
+    return commitPersonalSyncPush(retryReq)
+  }
+
+  function cancelPendingDeletes(): void {
+    pendingDeleteConfirmation.value = null
   }
 
   function saveCurrentWorkspaceConfig(): void {
@@ -675,12 +783,16 @@ export const useSyncStore = defineStore('sync', () => {
     centerTab,
     personalPlan,
     personalPulling,
+    personalPullApplying,
+    personalPullApplyResult,
     personalPushing,
     personalOutcome,
     personalError,
     personalConflictStrategy,
     personalResolutions,
     personalSelectedKey,
+    pendingDeleteConfirmation,
+    plaintextSecretError,
     conflictKeys,
     unresolvedConflictKeys,
     isBusy,
@@ -689,11 +801,15 @@ export const useSyncStore = defineStore('sync', () => {
     canPush,
     setClient,
     clearError,
+    resetForStorageRootChange,
     setCenterTab,
     setPersonalResolution,
     clearPersonalResolutions,
     pullPersonalSyncPlan,
+    applyPersonalSyncPull,
     commitPersonalSyncPush,
+    confirmPendingDeletes,
+    cancelPendingDeletes,
     syncFromActiveWorkspace,
     resetForWorkspace,
     pullAndComputePlan,

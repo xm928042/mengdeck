@@ -22,6 +22,13 @@ src-tauri/mengdeck-root-ca.crt
 *.key
 *.pem
 
+# Certificates & Private Keys
+*.key
+*.pem
+*-root-ca.crt
+*.p12
+*.pfx
+
 # OS
 .DS_Store
 Thumbs.db

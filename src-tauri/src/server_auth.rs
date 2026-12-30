@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,11 +19,12 @@ use sha2::{Digest, Sha256};
 use simmock_protocol::{
     api_canonical_sha256, bank_datasource_canonical_sha256, bank_set_canonical_sha256,
     canonical_sha256, compute_personal_sync_plan, environment_canonical_sha256,
-    load_plan_canonical_sha256, sanitize_personal_space_for_sync, scenario_canonical_sha256,
-    validate_personal_space_secrets, validate_project_json_secrets, validate_project_secrets,
-    AssetManifestEntry, EnvironmentScope, EnvironmentSpec, PersonalSpaceEnvelope, ProtocolKind,
-    RequestAuthKind as ProtocolRequestAuthKind, SavedRequestSpec as ProtocolSavedRequestSpec,
-    SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
+    load_plan_canonical_sha256, plan_personal_three_way_actions, sanitize_personal_space_for_sync,
+    saved_request_canonical_sha256, scenario_canonical_sha256, validate_personal_space_secrets,
+    validate_project_json_secrets, validate_project_secrets, EnvironmentScope, EnvironmentSpec,
+    PersonalChange, PersonalIncrementalPushRequest, PersonalMergeAction, PersonalMergeInput,
+    PersonalSpaceEnvelope, ProtocolKind, RequestAuthKind as ProtocolRequestAuthKind,
+    SavedRequestSpec as ProtocolSavedRequestSpec, SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,12 +35,10 @@ use uuid::Uuid;
 
 use crate::error::{sanitize_ascii, scrub_sensitive_text, DesktopHostError};
 use crate::keyring::{self, KeyringVault};
-use crate::menu::UiLocale;
 use crate::runtime_db::{
     MockProjectRecord, PersonalSyncStateRecord, RuntimeDb, ServerProfileRecord,
     SETTING_ACTIVE_SERVER_PROFILE_ID,
 };
-use crate::watcher::SelfWriteTracker;
 use crate::workspace_store::{
     self, ApiKeyLocation, RequestAuthKind, RequestAuthSpec, RequestBodyMode, RequestKvItem,
     SavedRequestSpec,
@@ -62,8 +61,6 @@ const MAX_PKCE_ERROR_DESC_LEN: usize = 256;
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AUTH_RESPONSE_BYTES: usize = 1_048_576;
 const MAX_SYNC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum asset blob size accepted for desktop materialization/upload (aligned with Server, 32 MiB).
-pub(crate) const MAX_ASSET_BLOB_BYTES: usize = workspace_store::MAX_ASSET_BLOB_BYTES;
 const MAX_RECENT_PKCE_STATUSES: usize = 64;
 const SETTING_PERSONAL_SYNC_REVISION_PREFIX: &str = "personal_sync_revision:";
 
@@ -132,7 +129,6 @@ pub struct PkceStartRequest {
     pub token_name: Option<String>,
     pub expires_in_days: Option<i64>,
     pub allow_insecure_http: bool,
-    pub locale: Option<String>,
 }
 
 /// Request payload for `server_auth_login_password`.
@@ -206,6 +202,25 @@ pub struct PersonalSyncPlanResponse {
     pub remote_revision: String,
 }
 
+/// Result returned by `personal_sync_apply_pull`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalSyncApplyPullResponse {
+    pub profile_id: String,
+    pub server_url: String,
+    pub applied: bool,
+    pub conflicts: Vec<String>,
+    pub actions: BTreeMap<String, PersonalMergeAction>,
+    #[serde(default)]
+    pub applied_upserts: Vec<String>,
+    #[serde(default)]
+    pub applied_deletes: Vec<String>,
+    pub base_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<PersonalSpaceEnvelope>,
+}
+
 /// Request payload for `personal_sync_commit_push`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -213,6 +228,8 @@ pub struct PersonalSyncPushRequest {
     pub conflict_strategy: Option<String>,
     pub resolutions: Option<BTreeMap<String, String>>,
     pub expected_revision: Option<String>,
+    pub confirm_deletes: bool,
+    pub confirm_replace: bool,
 }
 
 /// Result returned by `personal_sync_commit_push`.
@@ -222,6 +239,12 @@ pub struct PersonalSyncPushOutcome {
     pub conflict: bool,
     pub conflict_count: usize,
     pub pull_count: usize,
+    #[serde(default)]
+    pub confirm_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_delete_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<SyncPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,7 +326,6 @@ impl ServerAuthManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let locale = parse_optional_ui_locale(req.locale.as_deref());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
             DesktopHostError::io(
@@ -357,7 +379,6 @@ impl ServerAuthManager {
             redirect_uri: redirect_uri.clone(),
             code_verifier,
             expected_state: state,
-            locale,
             timeout: self.pkce_timeout,
             client: self.client.clone(),
             db,
@@ -678,17 +699,7 @@ impl ServerAuthManager {
         db: &RuntimeDb,
         vault: &KeyringVault,
     ) -> Result<CloudProjectListResponse, DesktopHostError> {
-        self.cloud_project_list_with_policy(db, vault, true).await
-    }
-
-    pub async fn cloud_project_list_with_policy(
-        &self,
-        db: &RuntimeDb,
-        vault: &KeyringVault,
-        allow_interaction: bool,
-    ) -> Result<CloudProjectListResponse, DesktopHostError> {
-        let (profile, token) =
-            require_active_profile_and_token_with_policy(db, vault, allow_interaction).await?;
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
         let mut secrets = vec![token.clone()];
         let endpoint = build_api_url(&profile.server_url, &["api", "projects"])?;
         let payload = self
@@ -730,6 +741,18 @@ impl ServerAuthManager {
         })
     }
 
+    /// Returns `(normalized_server_url, token)` for the currently active Server profile so the
+    /// unified project sync center can reuse the active `smu_` token cleanly.
+    pub(crate) async fn active_profile_url_and_token(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+    ) -> Result<(String, String), DesktopHostError> {
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
+        Ok((active_url, token))
+    }
+
     /// Pulls a remote project from the active Server into `<storage_root>/projects/`.
     ///
     /// Enforces the cross-Server collision rule: if another `mock_projects` row already occupies
@@ -741,20 +764,6 @@ impl ServerAuthManager {
         vault: &KeyringVault,
         storage_root: &Path,
         project_code: &str,
-    ) -> Result<CloudPulledProject, DesktopHostError> {
-        self.cloud_project_pull_with_tracker(db, vault, storage_root, project_code, None)
-            .await
-    }
-
-    /// Pulls a remote project and materializes all content-addressed asset blobs, optionally
-    /// suppressing filesystem watcher feedback via `tracker`.
-    pub async fn cloud_project_pull_with_tracker(
-        &self,
-        db: &RuntimeDb,
-        vault: &KeyringVault,
-        storage_root: &Path,
-        project_code: &str,
-        tracker: Option<&SelfWriteTracker>,
     ) -> Result<CloudPulledProject, DesktopHostError> {
         let clean_code = validate_path_segment("project_code", project_code)?;
         let (profile, token) = require_active_profile_and_token(db, vault).await?;
@@ -799,10 +808,6 @@ impl ServerAuthManager {
             None => None,
         };
 
-        // Reject manifest paths/SHA digests that could overwrite managed workspace files or
-        // escape the project root BEFORE touching disk or issuing any blob request.
-        prevalidate_asset_manifest_entries(&remote_project.assets_manifest)?;
-
         let existing_projects = db.list_mock_projects().await?;
         let same_binding = existing_projects.iter().find(|p| {
             p.project_code.eq_ignore_ascii_case(&clean_code)
@@ -813,79 +818,85 @@ impl ServerAuthManager {
                     == Some(active_url.as_str())
         });
 
-        let (
-            record_id,
-            relative_path,
-            enabled,
-            standalone_port,
-            standalone_keep_prefix,
-            existing_remote_id,
-        ) = if let Some(existing) = same_binding {
-            (
-                existing.id.clone(),
-                existing.relative_path.clone(),
-                existing.enabled,
-                existing.standalone_port,
-                existing.standalone_keep_prefix,
-                existing.remote_project_id.clone(),
-            )
-        } else {
-            let rel = pick_cloud_project_relative_path(
-                storage_root,
-                &existing_projects,
-                &clean_code,
-                &active_url,
-                &profile_slug,
-            );
-            (Uuid::new_v4().to_string(), rel, true, None, true, None)
-        };
-
-        let project_root = storage_root.join(&relative_path);
-
-        // Preserve local-only entities (scenarios / load plans / local-scoped envs) when
-        // re-pulling an existing bound project so a server without those fields never wipes them.
-        let mut project_to_save = remote_project.clone();
-        if same_binding.is_some() && project_root.join("simmock.project.json").is_file() {
-            let existing_root = project_root.clone();
-            let local_project = tokio::task::spawn_blocking(move || {
-                workspace_store::load_workspace(&existing_root)
-                    .ok()
-                    .map(|loaded| loaded.project)
-            })
-            .await
-            .unwrap_or(None);
-            if let Some(local_project) = local_project {
-                if project_to_save.scenarios.is_empty() && !local_project.scenarios.is_empty() {
-                    project_to_save.scenarios = local_project.scenarios;
-                }
-                if project_to_save.load_plans.is_empty() && !local_project.load_plans.is_empty() {
-                    project_to_save.load_plans = local_project.load_plans;
-                }
-                for env in local_project.environments {
-                    if env.scope == EnvironmentScope::Local
-                        && !project_to_save
-                            .environments
-                            .iter()
-                            .any(|existing| existing.slug == env.slug)
+        let (record_id, relative_path, enabled, standalone_port, standalone_keep_prefix, existing_remote_id) =
+            if let Some(existing) = same_binding {
+                let existing_root = storage_root.join(&existing.relative_path);
+                if existing_root.join("simmock.project.json").is_file() {
+                    let check_root = existing_root.clone();
+                    if let Ok(Ok(local_loaded)) = tokio::task::spawn_blocking(move || {
+                        workspace_store::load_workspace(&check_root)
+                    })
+                    .await
                     {
-                        project_to_save.environments.push(env);
+                        let base_hashes: BTreeMap<String, String> =
+                            serde_json::from_str(&existing.last_sync_hashes_json)
+                                .unwrap_or_default();
+                        if !base_hashes.is_empty() {
+                            if let Ok(local_hashes) =
+                                compute_project_entity_hashes(&local_loaded.project, false)
+                            {
+                                let has_local_edits = base_hashes
+                                    .iter()
+                                    .any(|(k, base_h)| {
+                                        local_hashes.get(k).map(String::as_str) != Some(base_h.as_str())
+                                    })
+                                    || local_hashes.keys().any(|k| !base_hashes.contains_key(k));
+                                if has_local_edits {
+                                    return Err(DesktopHostError::new(
+                                        "desktop.sync_conflict_pending",
+                                        format!(
+                                            "本地项目 `{}` 存在未推送修改，已暂停覆盖拉取，请在同步中心裁决冲突后继续",
+                                            existing.project_code
+                                        ),
+                                        format!(
+                                            "Local project `{}` has unpushed modifications; refusing to overwrite on pull — resolve in Sync Center",
+                                            sanitize_ascii(&existing.project_code)
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        }
+                (
+                    existing.id.clone(),
+                    existing.relative_path.clone(),
+                    existing.enabled,
+                    existing.standalone_port,
+                    existing.standalone_keep_prefix,
+                    existing.remote_project_id.clone(),
+                )
+            } else {
+                let rel = pick_cloud_project_relative_path(
+                    storage_root,
+                    &existing_projects,
+                    &clean_code,
+                    &active_url,
+                    &profile_slug,
+                );
+                (
+                    Uuid::new_v4().to_string(),
+                    rel,
+                    true,
+                    None,
+                    true,
+                    None,
+                )
+            };
 
+        let project_root = storage_root.join(&relative_path);
         let save_root = project_root.clone();
-        let save_project = project_to_save;
-        let save_tracker = tracker.cloned();
+        let save_project = remote_project.clone();
         tokio::task::spawn_blocking(move || {
             workspace_store::save_workspace_with_options(
                 &save_root,
                 &save_project,
                 standalone_port,
                 standalone_keep_prefix,
-                save_tracker.as_ref(),
+                None,
+                false,
             )?;
-            workspace_store::ensure_global_bank_set_file(&save_root, save_tracker.as_ref())?;
+            workspace_store::ensure_global_bank_set_file(&save_root, None)?;
             Ok::<_, DesktopHostError>(())
         })
         .await
@@ -895,24 +906,6 @@ impl ServerAuthManager {
                 format!("Cloud project write task panicked: {err}"),
             )
         })??;
-
-        // Download every missing/changed content-addressed asset blob before recording the DB
-        // binding; a failed download leaves retryable on-disk files (matching SHA-256s are skipped).
-        let project_ref = validated_remote_id.as_deref().unwrap_or(&clean_code);
-        if let Err(err) = download_and_materialize_project_assets(
-            &self.client,
-            active_url.as_str(),
-            project_ref,
-            &token,
-            &project_root,
-            &remote_project.assets_manifest,
-            tracker,
-            &mut secrets,
-        )
-        .await
-        {
-            return Err(scrub_error_values(err, &secrets));
-        }
 
         let effective_base_hashes = match server_base_hashes {
             Some(map) => map,
@@ -930,9 +923,12 @@ impl ServerAuthManager {
             project_code: remote_project.project.code.clone(),
             name: remote_project.project.name.clone(),
             relative_path,
+            storage_root: storage_root.to_string_lossy().into_owned(),
+            local_route_slug: remote_project.project.code.clone(),
             enabled,
             standalone_port,
             standalone_keep_prefix,
+            sort_order: 0,
             remote_server_url: Some(active_url),
             remote_project_id: validated_remote_id.or(existing_remote_id),
             last_sync_hashes_json: hashes_json,
@@ -1012,8 +1008,21 @@ impl ServerAuthManager {
                 )
             })?;
 
+        let has_remote_binding = record.remote_server_url.is_some()
+            || record
+                .remote_project_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_remote_binding && base_hashes.is_empty() {
+            return Err(DesktopHostError::new(
+                "desktop.sync_baseline_missing",
+                "该项目已关联远端项目但本地缺少同步基线哈希，已拒绝自动强推（force_local）。请先从服务端拉取基线或显式确认替换。",
+                "This project is already linked to a remote project but local sync baseline hashes are empty; refusing to auto force-push (`force_local`). Pull the baseline from the server first or explicitly confirm replacement.",
+            ));
+        }
+
         let (target_ref, remote_project_id, is_initial_publish, mut working_record) =
-            if record.remote_server_url.is_none() {
+            if !has_remote_binding {
                 let create_url = build_api_url(&active_url, &["api", "projects"])?;
                 let create_body = json!({
                     "code": envelope.project.code,
@@ -1075,20 +1084,17 @@ impl ServerAuthManager {
                 (target, record.remote_project_id.clone(), false, record)
             };
 
-        let publish_manifest = envelope.assets_manifest.clone();
         let mut push_body = json!({
             "project": envelope,
             "base_hashes": base_hashes,
             "include_local_envs": true,
         });
-        if is_initial_publish || base_hashes.is_empty() {
+        if is_initial_publish {
             if let Some(obj) = push_body.as_object_mut() {
-                // `simmock-server` accepts only `"fail" | "local" | "force_local"`.
-                // Sending `"force_local"` whenever `base_hashes` is empty handles both the first
-                // publish and any retry after a failed initial `POST /sync/push`, overriding the
-                // auto-seeded empty `global` bank set created by `POST /api/projects`. Real server
-                // projects always return non-empty `base_hashes` (at least `bank_set:global`) after
-                // any completed pull/push, so subsequent syncs preserve conflict detection.
+                // Only send `"force_local"` on a confirmed brand-new remote project created in
+                // this call (where `remote_project_id` was empty beforehand), so it overrides the
+                // empty `global` bank set auto-seeded by `POST /api/projects`. Linked projects
+                // with empty `base_hashes` are rejected above before any HTTP push is issued.
                 obj.insert("conflict_strategy".to_string(), json!("force_local"));
             }
         }
@@ -1120,35 +1126,11 @@ impl ServerAuthManager {
             )
         })?;
 
-        let missing_asset_blobs = extract_missing_asset_blobs(&push_resp);
-
-        // Persist the bound record and refreshed base hashes BEFORE uploading blobs so a retry
-        // after a transient blob-upload failure resumes idempotently instead of re-triggering
-        // a sync conflict.
-        working_record.remote_server_url = Some(active_url.clone());
+        working_record.remote_server_url = Some(active_url);
         working_record.remote_project_id = remote_project_id;
         working_record.last_sync_hashes_json = hashes_json;
         working_record.updated_at = now_utc_rfc3339();
-        let persisted = db.upsert_mock_project(&working_record).await?;
-
-        if !missing_asset_blobs.is_empty() {
-            if let Err(err) = upload_missing_project_asset_blobs(
-                &self.client,
-                active_url.as_str(),
-                &target_ref,
-                &token,
-                &project_root,
-                &publish_manifest,
-                &missing_asset_blobs,
-                &mut secrets,
-            )
-            .await
-            {
-                return Err(scrub_error_values(err, &secrets));
-            }
-        }
-
-        Ok(persisted)
+        db.upsert_mock_project(&working_record).await
     }
 
     /// Pulls the remote Personal Space and computes a 3-way `SyncPlan` against local disk.
@@ -1207,7 +1189,319 @@ impl ServerAuthManager {
         })
     }
 
-    /// Validates zero secrets, clears `binary_file_path`, pushes Personal Space, and merges response.
+    /// Pulls remote Personal Space (`GET /api/personal/sync`), runs 3-way merge using Core
+    /// `plan_personal_three_way_actions`, protects `scope='local'` environments & unpushed local
+    /// files, deletes ONLY explicitly tombstoned `deleted_entity_keys`, and persists atomically
+    /// when conflict-free (otherwise returning conflicts without advancing baseline).
+    pub async fn personal_sync_apply_pull(
+        &self,
+        db: &RuntimeDb,
+        vault: &KeyringVault,
+        storage_root: &Path,
+    ) -> Result<PersonalSyncApplyPullResponse, DesktopHostError> {
+        let (profile, token) = require_active_profile_and_token(db, vault).await?;
+        let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
+        let mut secrets = vec![token.clone()];
+
+        let root = storage_root.to_path_buf();
+        let (local_space, existing_reqs) =
+            tokio::task::spawn_blocking(move || load_personal_space_strict(&root))
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("加载本地个人空间任务异常中断：{err}"),
+                        format!("Local personal space load task panicked: {err}"),
+                    )
+                })??;
+        let mut local_syncable = local_space.clone();
+        let local_only_envs: Vec<EnvironmentSpec> = local_syncable
+            .environments
+            .iter()
+            .filter(|e| e.scope == EnvironmentScope::Local)
+            .cloned()
+            .collect();
+        local_syncable
+            .environments
+            .retain(|e| e.scope != EnvironmentScope::Local);
+        sanitize_personal_space_for_sync(&mut local_syncable);
+
+        let endpoint = build_api_url(&active_url, &["api", "personal", "sync"])?;
+        let payload = self
+            .send_json_request(
+                reqwest::Method::GET,
+                endpoint,
+                Some(&token),
+                None,
+                MAX_SYNC_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+
+        let remote_deleted: BTreeSet<String> = payload
+            .get("deleted_entity_keys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (mut remote_space, _remote_base_hashes, remote_revision) =
+            extract_personal_pull_payload(payload)?;
+        validate_personal_space_secrets(&remote_space).map_err(DesktopHostError::from)?;
+        remote_space
+            .environments
+            .retain(|e| e.scope != EnvironmentScope::Local);
+        sanitize_personal_space_for_sync(&mut remote_space);
+
+        let base_hashes = load_personal_base_hashes(db, &profile.id).await?;
+        let local_hashes = compute_personal_entity_hashes(&local_syncable)?;
+        let remote_hashes = compute_personal_entity_hashes(&remote_space)?;
+
+        let actions = plan_personal_three_way_actions(&PersonalMergeInput {
+            base: base_hashes.clone(),
+            local: local_hashes.clone(),
+            remote: remote_hashes.clone(),
+            remote_deleted: remote_deleted.clone(),
+        });
+
+        let conflicts: Vec<String> = actions
+            .iter()
+            .filter(|(_, act)| **act == PersonalMergeAction::NeedsResolution)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !conflicts.is_empty() {
+            return Ok(PersonalSyncApplyPullResponse {
+                profile_id: profile.id,
+                server_url: active_url,
+                applied: false,
+                conflicts,
+                actions,
+                applied_upserts: Vec::new(),
+                applied_deletes: Vec::new(),
+                base_hashes,
+                revision: (!remote_revision.is_empty()).then_some(remote_revision),
+                space: None,
+            });
+        }
+
+        let mut merged_reqs_map: BTreeMap<String, ProtocolSavedRequestSpec> = local_syncable
+            .requests
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        let remote_reqs_map: BTreeMap<String, ProtocolSavedRequestSpec> = remote_space
+            .requests
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+
+        let mut merged_envs_map: BTreeMap<String, EnvironmentSpec> = local_syncable
+            .environments
+            .iter()
+            .map(|e| (e.slug.clone(), e.clone()))
+            .collect();
+        let remote_envs_map: BTreeMap<String, EnvironmentSpec> = remote_space
+            .environments
+            .iter()
+            .map(|e| (e.slug.clone(), e.clone()))
+            .collect();
+
+        let mut merged_ds_map: BTreeMap<String, simmock_protocol::DataSourceSpec> = local_syncable
+            .bank
+            .datasources
+            .iter()
+            .map(|d| (d.key.clone(), d.clone()))
+            .collect();
+        let remote_ds_map: BTreeMap<String, simmock_protocol::DataSourceSpec> = remote_space
+            .bank
+            .datasources
+            .iter()
+            .map(|d| (d.key.clone(), d.clone()))
+            .collect();
+
+        let mut merged_sets_map: BTreeMap<String, simmock_protocol::BankVariableSetSpec> =
+            local_syncable
+                .bank
+                .sets
+                .iter()
+                .map(|s| (s.slug.clone(), s.clone()))
+                .collect();
+        let remote_sets_map: BTreeMap<String, simmock_protocol::BankVariableSetSpec> = remote_space
+            .bank
+            .sets
+            .iter()
+            .map(|s| (s.slug.clone(), s.clone()))
+            .collect();
+
+        let mut applied_upserts = Vec::new();
+        let mut applied_deletes = Vec::new();
+        let mut next_base_hashes = base_hashes.clone();
+
+        for (key, act) in &actions {
+            match act {
+                PersonalMergeAction::TakeRemote => {
+                    let is_tombstone = remote_deleted.contains(key);
+                    if let Some(id) = key.strip_prefix("request:") {
+                        if is_tombstone {
+                            merged_reqs_map.remove(id);
+                            next_base_hashes.remove(key);
+                            applied_deletes.push(key.clone());
+                        } else if let Some(r) = remote_reqs_map.get(id) {
+                            merged_reqs_map.insert(id.to_string(), r.clone());
+                            if let Some(h) = remote_hashes.get(key) {
+                                next_base_hashes.insert(key.clone(), h.clone());
+                            }
+                            applied_upserts.push(key.clone());
+                        }
+                    } else if let Some(slug) = key.strip_prefix("env:") {
+                        if is_tombstone {
+                            merged_envs_map.remove(slug);
+                            next_base_hashes.remove(key);
+                            applied_deletes.push(key.clone());
+                        } else if let Some(e) = remote_envs_map.get(slug) {
+                            let mut env_copy = e.clone();
+                            for v in &mut env_copy.variables {
+                                if v.is_secret {
+                                    v.default_value = None;
+                                }
+                            }
+                            merged_envs_map.insert(slug.to_string(), env_copy);
+                            if let Some(h) = remote_hashes.get(key) {
+                                next_base_hashes.insert(key.clone(), h.clone());
+                            }
+                            applied_upserts.push(key.clone());
+                        }
+                    } else if let Some(ds_key) = key.strip_prefix("bank_ds:") {
+                        if is_tombstone {
+                            merged_ds_map.remove(ds_key);
+                            next_base_hashes.remove(key);
+                            applied_deletes.push(key.clone());
+                        } else if let Some(d) = remote_ds_map.get(ds_key) {
+                            merged_ds_map.insert(ds_key.to_string(), d.clone());
+                            if let Some(h) = remote_hashes.get(key) {
+                                next_base_hashes.insert(key.clone(), h.clone());
+                            }
+                            applied_upserts.push(key.clone());
+                        }
+                    } else if let Some(slug) = key.strip_prefix("bank_set:") {
+                        if is_tombstone {
+                            if slug != "global" {
+                                merged_sets_map.remove(slug);
+                                next_base_hashes.remove(key);
+                                applied_deletes.push(key.clone());
+                            }
+                        } else if let Some(s) = remote_sets_map.get(slug) {
+                            let mut set_copy = s.clone();
+                            for v in &mut set_copy.variables {
+                                if v.is_secret {
+                                    v.value = None;
+                                }
+                            }
+                            merged_sets_map.insert(slug.to_string(), set_copy);
+                            if let Some(h) = remote_hashes.get(key) {
+                                next_base_hashes.insert(key.clone(), h.clone());
+                            }
+                            applied_upserts.push(key.clone());
+                        }
+                    }
+                }
+                PersonalMergeAction::Skip => {
+                    if let (Some(lh), Some(rh)) = (local_hashes.get(key), remote_hashes.get(key)) {
+                        if lh == rh {
+                            next_base_hashes.insert(key.clone(), rh.clone());
+                        }
+                    }
+                }
+                PersonalMergeAction::TakeLocal | PersonalMergeAction::NeedsResolution => {}
+            }
+        }
+
+        for local_env in local_only_envs {
+            merged_envs_map.insert(local_env.slug.clone(), local_env);
+        }
+
+        let merged_space = PersonalSpaceEnvelope {
+            requests: merged_reqs_map.into_values().collect(),
+            environments: merged_envs_map.into_values().collect(),
+            bank: simmock_protocol::BankSpec {
+                datasources: merged_ds_map.into_values().collect(),
+                sets: merged_sets_map.into_values().collect(),
+            },
+            updated_at: remote_space.updated_at.clone(),
+        };
+
+        let persist_root = storage_root.to_path_buf();
+        let persist_space = merged_space.clone();
+        let explicit_deletes = applied_deletes.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_merged_personal_space_selective(
+                &persist_root,
+                &persist_space,
+                &existing_reqs,
+                &explicit_deletes,
+            )
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存拉取合并后的个人空间任务异常中断：{err}"),
+                format!("Persisting merged personal space panicked: {err}"),
+            )
+        })??;
+
+        let prev_state = db.get_personal_sync_state(&profile.id).await?;
+        let parsed_rev = remote_revision
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| {
+                prev_state
+                    .as_ref()
+                    .and_then(|s| s.last_revision)
+                    .map(|r| r.saturating_add(1))
+            });
+        let now = now_utc_rfc3339();
+        let hashes_json = serde_json::to_string(&next_base_hashes).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化个人空间基线哈希失败：{err}"),
+                format!("Failed to serialize personal sync base hashes: {err}"),
+            )
+        })?;
+        db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: storage_root.to_string_lossy().into_owned(),
+            profile_id: profile.id.clone(),
+            last_sync_hashes_json: hashes_json,
+            last_revision: parsed_rev,
+            last_synced_at: Some(now.clone()),
+            updated_at: now,
+        })
+        .await?;
+        if !remote_revision.is_empty() {
+            save_personal_sync_revision_str(db, &profile.id, &remote_revision).await?;
+        }
+
+        Ok(PersonalSyncApplyPullResponse {
+            profile_id: profile.id,
+            server_url: active_url,
+            applied: true,
+            conflicts: Vec::new(),
+            actions,
+            applied_upserts,
+            applied_deletes,
+            base_hashes: next_base_hashes,
+            revision: (!remote_revision.is_empty()).then_some(remote_revision),
+            space: Some(merged_space),
+        })
+    }
+
+    /// Validates zero secrets, verifies `personal_sync_protocol == "incremental-1"` on
+    /// `GET /api/health`, filters out `scope='local'` personal envs, computes explicit incremental
+    /// `upserts` + `deletes` (gating bulk deletes), submits `PersonalIncrementalPushRequest`, and
+    /// safely merges the response without deleting local-only files.
     pub async fn personal_sync_commit_push(
         &self,
         db: &RuntimeDb,
@@ -1219,6 +1513,7 @@ impl ServerAuthManager {
         let active_url = normalize_server_url_with_policy(&profile.server_url, true)?;
         let mut secrets = vec![token.clone()];
 
+        // Fail closed locally before touching the network: zero plaintext secrets, valid baseline.
         let root = storage_root.to_path_buf();
         let (mut outgoing_space, existing_reqs) =
             tokio::task::spawn_blocking(move || load_personal_space_strict(&root))
@@ -1230,7 +1525,6 @@ impl ServerAuthManager {
                     )
                 })??;
 
-        // Hard zero-secret gate BEFORE clearing fields or sending anything over HTTP!
         validate_personal_space_secrets(&outgoing_space).map_err(DesktopHostError::from)?;
         let raw_space_val = serde_json::to_value(&outgoing_space).map_err(|err| {
             DesktopHostError::internal(
@@ -1240,51 +1534,130 @@ impl ServerAuthManager {
         })?;
         validate_project_json_secrets(&raw_space_val).map_err(DesktopHostError::from)?;
 
-        // Clear device-local `binary_file_path` on wire while preserving env `scope`!
+        let local_only_envs: Vec<EnvironmentSpec> = outgoing_space
+            .environments
+            .iter()
+            .filter(|e| e.scope == EnvironmentScope::Local)
+            .cloned()
+            .collect();
+        outgoing_space
+            .environments
+            .retain(|e| e.scope != EnvironmentScope::Local);
         sanitize_personal_space_for_sync(&mut outgoing_space);
 
         let base_hashes = load_personal_base_hashes(db, &profile.id).await?;
-        let expected_rev = match req.expected_revision {
-            Some(r) if !r.trim().is_empty() => Some(r.trim().to_string()),
-            _ => load_personal_sync_revision_str(db, &profile.id).await?,
-        };
+        let local_hashes = compute_personal_entity_hashes(&outgoing_space)?;
 
-        let mut body = serde_json::Map::new();
-        body.insert(
-            "space".to_string(),
-            serde_json::to_value(&outgoing_space).map_err(|err| {
-                DesktopHostError::internal(
-                    format!("编码个人空间推送报文失败：{err}"),
-                    format!("Failed to encode personal space push payload: {err}"),
-                )
-            })?,
-        );
-        body.insert(
-            "base_hashes".to_string(),
-            serde_json::to_value(&base_hashes).map_err(|err| {
-                DesktopHostError::internal(
-                    format!("序列化个人空间基线哈希失败：{err}"),
-                    format!("Failed to encode personal sync base hashes: {err}"),
-                )
-            })?,
-        );
-        if let Some(strategy) = req
-            .conflict_strategy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let mut upserts: Vec<PersonalChange> = Vec::new();
+        for r in &outgoing_space.requests {
+            let key = format!("request:{}", r.id);
+            if base_hashes.get(&key) != local_hashes.get(&key) {
+                upserts.push(PersonalChange {
+                    entity_key: key,
+                    payload: serde_json::to_value(r).unwrap_or(Value::Null),
+                });
+            }
+        }
+        for e in &outgoing_space.environments {
+            let key = format!("env:{}", e.slug);
+            if base_hashes.get(&key) != local_hashes.get(&key) {
+                upserts.push(PersonalChange {
+                    entity_key: key,
+                    payload: serde_json::to_value(e).unwrap_or(Value::Null),
+                });
+            }
+        }
+        for ds in &outgoing_space.bank.datasources {
+            let key = format!("bank_ds:{}", ds.key);
+            if base_hashes.get(&key) != local_hashes.get(&key) {
+                upserts.push(PersonalChange {
+                    entity_key: key,
+                    payload: serde_json::to_value(ds).unwrap_or(Value::Null),
+                });
+            }
+        }
+        for set in &outgoing_space.bank.sets {
+            let key = format!("bank_set:{}", set.slug);
+            if base_hashes.get(&key) != local_hashes.get(&key) {
+                upserts.push(PersonalChange {
+                    entity_key: key,
+                    payload: serde_json::to_value(set).unwrap_or(Value::Null),
+                });
+            }
+        }
+
+        let deletes: Vec<String> = base_hashes
+            .keys()
+            .filter(|k| !local_hashes.contains_key(*k))
+            .cloned()
+            .collect();
+
+        if !base_hashes.is_empty()
+            && !deletes.is_empty()
+            && (deletes.len() >= 5 || deletes.len() * 2 > base_hashes.len())
+            && !req.confirm_deletes
         {
-            body.insert("conflict_strategy".to_string(), json!(strategy));
+            return Ok(PersonalSyncPushOutcome {
+                synced: false,
+                conflict: false,
+                conflict_count: 0,
+                pull_count: 0,
+                confirm_required: true,
+                confirm_code: Some("desktop.sync_confirm_deletes_required".to_string()),
+                pending_delete_keys: deletes,
+                plan: None,
+                space: None,
+                base_hashes,
+                revision: None,
+                error: None,
+            });
         }
-        if let Some(resolutions) = req.resolutions.filter(|m| !m.is_empty()) {
-            body.insert(
-                "resolutions".to_string(),
-                serde_json::to_value(resolutions).unwrap_or_else(|_| json!({})),
-            );
+
+        let health_endpoint = build_api_url(&active_url, &["api", "health"])?;
+        let health_payload = self
+            .send_json_request(
+                reqwest::Method::GET,
+                health_endpoint,
+                Some(&token),
+                None,
+                MAX_AUTH_RESPONSE_BYTES,
+                &mut secrets,
+            )
+            .await?;
+        let proto = health_payload
+            .get("personal_sync_protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if proto != "incremental-1" {
+            return Err(DesktopHostError::new(
+                "desktop.sync_protocol_unsupported",
+                "远端 Team Server 尚未支持增量个人同步协议（incremental-1），请先升级 Server",
+                "Team Server does not advertise `personal_sync_protocol: incremental-1`; please upgrade Server first",
+            ));
         }
-        if let Some(rev) = expected_rev {
-            body.insert("expected_revision".to_string(), json!(rev));
-        }
+
+        let prev_state = db.get_personal_sync_state(&profile.id).await?;
+        let base_revision = prev_state.as_ref().and_then(|s| s.last_revision);
+        let inc_req = PersonalIncrementalPushRequest {
+            base_revision,
+            base_hashes: base_hashes.clone(),
+            upserts,
+            deletes: deletes.clone(),
+            conflict_strategy: req
+                .conflict_strategy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            force_full_replace: None,
+            confirm_replace: req.confirm_replace.then_some(true),
+        };
+        let body = serde_json::to_value(&inc_req).map_err(|err| {
+            DesktopHostError::internal(
+                format!("编码个人空间增量推送报文失败：{err}"),
+                format!("Failed to encode incremental personal sync push payload: {err}"),
+            )
+        })?;
 
         let endpoint = build_api_url(&active_url, &["api", "personal", "sync", "push"])?;
         let (status, payload) = self
@@ -1292,7 +1665,7 @@ impl ServerAuthManager {
                 reqwest::Method::POST,
                 endpoint,
                 Some(&token),
-                Some(&Value::Object(body)),
+                Some(&body),
                 MAX_SYNC_RESPONSE_BYTES,
                 &mut secrets,
             )
@@ -1321,10 +1694,40 @@ impl ServerAuthManager {
                     conflict: true,
                     conflict_count,
                     pull_count,
+                    confirm_required: false,
+                    confirm_code: None,
+                    pending_delete_keys: Vec::new(),
                     plan,
                     space: None,
                     base_hashes,
                     revision: None,
+                    error: Some(err_obj),
+                });
+            }
+            if matches!(
+                err_obj.code.as_str(),
+                "server.sync_confirm_deletes_required" | "server.sync_confirm_replace_required"
+            ) {
+                let pending_delete_keys = extract_pending_delete_keys(&payload);
+                let plan = payload
+                    .get("plan")
+                    .and_then(|v| serde_json::from_value::<SyncPlan>(v.clone()).ok());
+                let revision = payload
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                return Ok(PersonalSyncPushOutcome {
+                    synced: false,
+                    conflict: false,
+                    conflict_count: 0,
+                    pull_count: 0,
+                    confirm_required: true,
+                    confirm_code: Some(err_obj.code.clone()),
+                    pending_delete_keys,
+                    plan,
+                    space: None,
+                    base_hashes,
+                    revision,
                     error: Some(err_obj),
                 });
             }
@@ -1335,18 +1738,15 @@ impl ServerAuthManager {
             return Err(extract_server_error(status, &payload, &secrets));
         }
 
-        let space_val = payload
-            .get("space")
-            .cloned()
-            .ok_or_else(|| {
-                DesktopHostError::new(
-                    "desktop.sync_invalid_payload",
-                    "个人空间同步响应缺少 `space` 对象",
-                    "Personal space sync response is missing `space` object",
-                )
-            })?;
+        let space_val = payload.get("space").cloned().ok_or_else(|| {
+            DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                "个人空间同步响应缺少 `space` 对象",
+                "Personal space sync response is missing `space` object",
+            )
+        })?;
         validate_project_json_secrets(&space_val).map_err(DesktopHostError::from)?;
-        let merged_space: PersonalSpaceEnvelope =
+        let mut merged_space: PersonalSpaceEnvelope =
             serde_json::from_value(space_val).map_err(|err| {
                 DesktopHostError::new(
                     "desktop.sync_invalid_payload",
@@ -1355,19 +1755,29 @@ impl ServerAuthManager {
                 )
             })?;
         validate_personal_space_secrets(&merged_space).map_err(DesktopHostError::from)?;
+        merged_space
+            .environments
+            .retain(|e| e.scope != EnvironmentScope::Local);
+        merged_space.environments.extend(local_only_envs);
 
-        let new_base_hashes = parse_remote_personal_base_hashes(&payload)?;
-        let revision = payload
-            .get("revision")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let new_base_hashes = parse_remote_personal_base_hashes(&payload)
+            .unwrap_or_else(|_| local_hashes.clone());
+        let revision = payload.get("revision").and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
 
-        // Persist merged personal space to disk while preserving device-local binary_file_path,
-        // desktop-only request fields, and environment scopes (NEVER touching Keychain or Capture).
         let persist_root = storage_root.to_path_buf();
         let persist_space = merged_space.clone();
+        let explicit_deletes = deletes;
         tokio::task::spawn_blocking(move || {
-            persist_merged_personal_space(&persist_root, &persist_space, &existing_reqs)
+            persist_merged_personal_space_selective(
+                &persist_root,
+                &persist_space,
+                &existing_reqs,
+                &explicit_deletes,
+            )
         })
         .await
         .map_err(|err| {
@@ -1377,11 +1787,15 @@ impl ServerAuthManager {
             )
         })??;
 
-        let prev_state = db.get_personal_sync_state(&profile.id).await?;
-        let next_rev_counter = prev_state
-            .and_then(|s| s.last_revision)
-            .unwrap_or(0)
-            .saturating_add(1);
+        let next_rev_counter = revision
+            .as_deref()
+            .and_then(|r| r.parse::<i64>().ok())
+            .unwrap_or_else(|| {
+                prev_state
+                    .and_then(|s| s.last_revision)
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            });
         let now = now_utc_rfc3339();
         let hashes_json = serde_json::to_string(&new_base_hashes).map_err(|err| {
             DesktopHostError::internal(
@@ -1390,6 +1804,7 @@ impl ServerAuthManager {
             )
         })?;
         db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: storage_root.to_string_lossy().into_owned(),
             profile_id: profile.id.clone(),
             last_sync_hashes_json: hashes_json,
             last_revision: Some(next_rev_counter),
@@ -1406,6 +1821,9 @@ impl ServerAuthManager {
             conflict: false,
             conflict_count: 0,
             pull_count: 0,
+            confirm_required: false,
+            confirm_code: None,
+            pending_delete_keys: Vec::new(),
             plan: None,
             space: Some(merged_space),
             base_hashes: new_base_hashes,
@@ -1526,7 +1944,6 @@ struct PkceLoopContext {
     redirect_uri: String,
     code_verifier: String,
     expected_state: String,
-    locale: Option<UiLocale>,
     timeout: Duration,
     client: reqwest::Client,
     db: RuntimeDb,
@@ -1677,19 +2094,10 @@ async fn handle_pkce_connection(
         return;
     }
 
-    let locale = ctx
-        .locale
-        .or_else(|| parse_accept_language_locale(&head))
-        .unwrap_or(UiLocale::EnUs);
-
     let query = match parse_pkce_callback_query(&parsed_target) {
         Ok(q) => q,
-        Err((msg_zh, msg_en)) => {
-            let (title, msg) = match locale {
-                UiLocale::ZhCn => ("授权请求被拒绝", msg_zh),
-                UiLocale::EnUs => ("Authorization Rejected", msg_en),
-            };
-            let body = render_callback_html(locale, false, title, msg);
+        Err(msg) => {
+            let body = render_callback_html(false, "Authorization rejected", msg);
             let _ = write_http_response(
                 &mut stream,
                 400,
@@ -1704,17 +2112,11 @@ async fn handle_pkce_connection(
 
     let received_state = query.state.as_deref().unwrap_or("");
     if !constant_time_eq(received_state.as_bytes(), ctx.expected_state.as_bytes()) {
-        let (title, msg) = match locale {
-            UiLocale::ZhCn => (
-                "授权请求被拒绝",
-                "状态校验失败，请返回 MengDeck 重新发起授权。",
-            ),
-            UiLocale::EnUs => (
-                "Authorization Rejected",
-                "State verification failed. You may return to MengDeck and try again.",
-            ),
-        };
-        let body = render_callback_html(locale, false, title, msg);
+        let body = render_callback_html(
+            false,
+            "Authorization rejected",
+            "State verification failed. You may return to MengDeck and try again.",
+        );
         let _ = write_http_response(
             &mut stream,
             400,
@@ -1743,30 +2145,21 @@ async fn handle_pkce_connection(
             return;
         }
         let clean_code = truncate_chars(&scrub_sensitive_text(raw_err.trim()), MAX_PKCE_ERROR_LEN);
-        let raw_desc_opt = query
+        let raw_desc = query
             .error_description
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (msg_zh, msg_en) = if let Some(raw_desc) = raw_desc_opt {
-            let clean_desc =
-                truncate_chars(&scrub_sensitive_text(raw_desc), MAX_PKCE_ERROR_DESC_LEN);
-            (
-                format!("浏览器授权被拒绝：{clean_code} - {clean_desc}"),
-                format!("Browser authorization denied: {clean_code} - {clean_desc}"),
-            )
-        } else {
-            (
-                format!("浏览器授权被拒绝：{clean_code}"),
-                format!("Browser authorization denied: {clean_code} - Authorization denied"),
-            )
-        };
-        let host_err = DesktopHostError::new("desktop.pkce_denied", msg_zh, msg_en);
-        let (title, msg) = match locale {
-            UiLocale::ZhCn => ("授权已取消", host_err.message_zh.as_str()),
-            UiLocale::EnUs => ("Authorization Cancelled", host_err.message_en.as_str()),
-        };
-        let html = render_callback_html(locale, false, title, msg);
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Authorization denied");
+        let clean_desc = truncate_chars(
+            &scrub_sensitive_text(raw_desc.trim()),
+            MAX_PKCE_ERROR_DESC_LEN,
+        );
+        let host_err = DesktopHostError::new(
+            "desktop.pkce_denied",
+            format!("浏览器授权被拒绝：{clean_code}"),
+            format!("Browser authorization denied: {clean_code} - {clean_desc}"),
+        );
+        let html = render_callback_html(false, "Authorization cancelled", &host_err.message_en);
         let _ = write_http_response(
             &mut stream,
             400,
@@ -1785,17 +2178,11 @@ async fn handle_pkce_connection(
     }
 
     let Some(code) = query.code.as_deref().map(str::trim) else {
-        let (title, msg) = match locale {
-            UiLocale::ZhCn => (
-                "缺少授权码",
-                "回调请求中未包含授权码，请返回 MengDeck 重试。",
-            ),
-            UiLocale::EnUs => (
-                "Missing Authorization Code",
-                "No authorization code was supplied in the callback.",
-            ),
-        };
-        let html = render_callback_html(locale, false, title, msg);
+        let html = render_callback_html(
+            false,
+            "Missing authorization code",
+            "No authorization code was supplied in the callback.",
+        );
         let _ = write_http_response(
             &mut stream,
             400,
@@ -1810,17 +2197,11 @@ async fn handle_pkce_connection(
         || code.len() > MAX_PKCE_CODE_LEN
         || code.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        let (title, msg) = match locale {
-            UiLocale::ZhCn => (
-                "授权码无效",
-                "回调授权码长度或字符格式无效，请返回 MengDeck 重试。",
-            ),
-            UiLocale::EnUs => (
-                "Invalid Authorization Code",
-                "Authorization code length or characters are invalid.",
-            ),
-        };
-        let html = render_callback_html(locale, false, title, msg);
+        let html = render_callback_html(
+            false,
+            "Invalid authorization code",
+            "Authorization code length or characters are invalid.",
+        );
         let _ = write_http_response(
             &mut stream,
             400,
@@ -1851,17 +2232,11 @@ async fn handle_pkce_connection(
     let exchange_res = exchange_pkce_code(&ctx, code).await;
     match exchange_res {
         Ok(profile) => {
-            let (title, msg) = match locale {
-                UiLocale::ZhCn => (
-                    "MengDeck 授权登录完成",
-                    "桌面端已成功连接。你可以关闭此浏览器标签页并返回 MengDeck。",
-                ),
-                UiLocale::EnUs => (
-                    "MengDeck Sign-In Complete",
-                    "Your desktop app is now connected. You may close this browser tab and return to MengDeck.",
-                ),
-            };
-            let html = render_callback_html(locale, true, title, msg);
+            let html = render_callback_html(
+                true,
+                "MengDeck Sign-In Complete",
+                "Your desktop app is now connected. You may close this browser tab and return to MengDeck.",
+            );
             let _ = write_http_response(
                 &mut stream,
                 200,
@@ -1878,11 +2253,7 @@ async fn handle_pkce_connection(
                 .await;
         }
         Err(err) => {
-            let (title, msg) = match locale {
-                UiLocale::ZhCn => ("授权登录失败", err.message_zh.as_str()),
-                UiLocale::EnUs => ("Sign-In Failed", err.message_en.as_str()),
-            };
-            let html = render_callback_html(locale, false, title, msg);
+            let html = render_callback_html(false, "Sign-In Failed", &err.message_en);
             let _ = write_http_response(
                 &mut stream,
                 502,
@@ -1909,7 +2280,7 @@ struct PkceCallbackQuery {
     error_description: Option<String>,
 }
 
-fn parse_pkce_callback_query(url: &Url) -> Result<PkceCallbackQuery, (&'static str, &'static str)> {
+fn parse_pkce_callback_query(url: &Url) -> Result<PkceCallbackQuery, &'static str> {
     let mut out = PkceCallbackQuery::default();
     for (k, v) in url.query_pairs() {
         let slot = match k.as_ref() {
@@ -1920,10 +2291,7 @@ fn parse_pkce_callback_query(url: &Url) -> Result<PkceCallbackQuery, (&'static s
             _ => continue,
         };
         if slot.is_some() {
-            return Err((
-                "检测到重复的回调查询参数，已拒绝本次请求。",
-                "Duplicate callback query parameter rejected.",
-            ));
+            return Err("Duplicate callback query parameter rejected.");
         }
         *slot = Some(v.into_owned());
     }
@@ -2096,14 +2464,6 @@ async fn require_active_profile_and_token(
     db: &RuntimeDb,
     vault: &KeyringVault,
 ) -> Result<(ServerProfileRecord, String), DesktopHostError> {
-    require_active_profile_and_token_with_policy(db, vault, true).await
-}
-
-async fn require_active_profile_and_token_with_policy(
-    db: &RuntimeDb,
-    vault: &KeyringVault,
-    allow_interaction: bool,
-) -> Result<(ServerProfileRecord, String), DesktopHostError> {
     let active_id = get_active_profile_id(db).await?.ok_or_else(|| {
         DesktopHostError::new(
             "desktop.no_active_server_profile",
@@ -2118,29 +2478,16 @@ async fn require_active_profile_and_token_with_policy(
             "Active Team Server profile no longer exists; please sign in again",
         )
     })?;
-    let token = match keyring::server_profile_secret_ref(&profile.id) {
-        Ok(canonical) if canonical == profile.token_secret_ref => {
-            // Query the canonical `server-profile/<id>` slot directly; skips redundant `refs`
-            // fallback probing (each extra candidate would be another OS keychain access).
-            vault.resolve_server_profile_token_for_user(&profile.id, allow_interaction)?
-        }
-        _ => vault.resolve_secret_ref_with_policy(&profile.token_secret_ref, allow_interaction)?,
-    };
-    let token = token.filter(|t| !t.trim().is_empty()).ok_or_else(|| {
-        if !allow_interaction {
-            DesktopHostError::new(
-                "desktop.server_token_needs_interaction",
-                "首次加载云端内容需授权读取系统钥匙串；本地 Mock 与接口调试不受影响，可点击「刷新」授权加载",
-                "Keychain approval is required to load cloud content for the first time. Local Mock and API debugging are unaffected; click Refresh to authorize.",
-            )
-        } else {
+    let token = vault
+        .resolve_secret_ref(&profile.token_secret_ref)?
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
             DesktopHostError::new(
                 "desktop.server_token_missing",
                 "钥匙串中未找到该服务端配置的访问令牌，请重新登录",
                 "Access token for the active server profile was not found in keyring; please sign in again",
             )
-        }
-    })?;
+        })?;
     Ok((profile, token))
 }
 
@@ -2169,21 +2516,6 @@ async fn set_active_profile_id(db: &RuntimeDb, profile_id: &str) -> Result<(), D
 
 fn personal_sync_revision_key(profile_id: &str) -> String {
     format!("{SETTING_PERSONAL_SYNC_REVISION_PREFIX}{}", profile_id.trim())
-}
-
-async fn load_personal_sync_revision_str(
-    db: &RuntimeDb,
-    profile_id: &str,
-) -> Result<Option<String>, DesktopHostError> {
-    let Some(rec) = db
-        .get_app_setting(&personal_sync_revision_key(profile_id))
-        .await?
-    else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_str::<String>(&rec.value_json)
-        .ok()
-        .filter(|s| !s.trim().is_empty()))
 }
 
 async fn save_personal_sync_revision_str(
@@ -2228,9 +2560,7 @@ fn build_profile_summary(
     is_active: bool,
 ) -> ServerProfileSummary {
     let profile_slug = compute_profile_slug(&record.name, &record.server_url, &record.id);
-    let has_token = keyring::server_profile_slot(&record.id)
-        .map(|(scope, key)| vault.has_secret(&scope, &key))
-        .unwrap_or(false);
+    let has_token = vault.has_server_profile_token(&record.id);
     ServerProfileSummary {
         id: record.id,
         name: record.name,
@@ -2599,89 +2929,15 @@ fn html_escape(raw: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn parse_optional_ui_locale(raw: Option<&str>) -> Option<UiLocale> {
-    let normalized = raw?.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    if normalized == "zh"
-        || normalized.starts_with("zh-")
-        || normalized.starts_with("zh_")
-        || normalized == "yue"
-        || normalized.starts_with("yue-")
-    {
-        Some(UiLocale::ZhCn)
-    } else if normalized == "en" || normalized.starts_with("en-") || normalized.starts_with("en_") {
-        Some(UiLocale::EnUs)
-    } else {
-        None
-    }
-}
-
-fn parse_accept_language_locale(head: &str) -> Option<UiLocale> {
-    let mut best: Option<(f32, UiLocale)> = None;
-    for line in head.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("accept-language") {
-            continue;
-        }
-        for item in value.split(',') {
-            let mut parts = item.split(';');
-            let Some(tag) = parts.next() else {
-                continue;
-            };
-            let Some(locale) = parse_optional_ui_locale(Some(tag)) else {
-                continue;
-            };
-            let mut q = 1.0_f32;
-            let mut valid_q = true;
-            for param in parts {
-                let Some((k, v)) = param.split_once('=') else {
-                    continue;
-                };
-                if k.trim().eq_ignore_ascii_case("q") {
-                    match v.trim().parse::<f32>() {
-                        Ok(parsed) if !parsed.is_nan() && parsed > 0.0 && parsed <= 1.0 => {
-                            q = parsed;
-                        }
-                        _ => {
-                            valid_q = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !valid_q {
-                continue;
-            }
-            if best.is_none_or(|(best_q, _)| q > best_q) {
-                best = Some((q, locale));
-            }
-        }
-    }
-    best.map(|(_, locale)| locale)
-}
-
-fn render_callback_html(locale: UiLocale, ok: bool, title: &str, message: &str) -> String {
-    let lang_attr = match locale {
-        UiLocale::ZhCn => "zh-CN",
-        UiLocale::EnUs => "en",
-    };
+fn render_callback_html(ok: bool, title: &str, message: &str) -> String {
     let accent = if ok { "#10b981" } else { "#ef4444" };
     let esc_title = html_escape(title);
     let esc_msg = html_escape(message);
-    let page_title = if title.contains("MengDeck") {
-        esc_title.clone()
-    } else {
-        format!("{esc_title} — MengDeck")
-    };
     format!(
-        "<!DOCTYPE html><html lang=\"{lang_attr}\"><head><meta charset=\"utf-8\">\
-         <title>{page_title}</title>\
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>{esc_title} — MengDeck</title>\
          <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
-         background:#17181b;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif;}}\
+         background:#17181b;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}}\
          .card{{max-width:420px;padding:32px;border-radius:12px;border:1px solid #2d3139;background:#1f2127;\
          text-align:center;}}h1{{font-size:20px;margin:0 0 12px;color:{accent};}}\
          p{{font-size:14px;line-height:1.6;color:#cbd5e1;margin:0;}}</style></head>\
@@ -2725,6 +2981,28 @@ fn extract_remote_user_info(user_val: Option<&Value>) -> RemoteUserInfo {
         display_name: get_str("display_name"),
         avatar_url: get_str("avatar_url"),
     }
+}
+
+fn extract_pending_delete_keys(payload: &Value) -> Vec<String> {
+    let arr = payload
+        .get("pending_delete_keys")
+        .or_else(|| payload.get("error").and_then(|e| e.get("pending_delete_keys")))
+        .or_else(|| {
+            payload
+                .get("details")
+                .and_then(|d| d.get("pending_delete_keys"))
+        })
+        .and_then(Value::as_array);
+    arr.map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn extract_server_error(
@@ -2841,536 +3119,6 @@ fn extract_project_pull_payload(raw: Value) -> Result<ParsedProjectPullPayload, 
     Ok((envelope, base_hashes, project_revision, remote_project_id))
 }
 
-/// Pre-validated asset manifest entry metadata used by blob download/upload helpers.
-struct ValidatedAssetEntry {
-    relative_path: String,
-    sha256: String,
-    asset_key: String,
-}
-
-/// Validates that `raw` is a 64-character hex SHA-256 digest and returns it lowercase.
-pub(crate) fn validate_sha256_hex_64(raw: &str) -> Result<String, DesktopHostError> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(DesktopHostError::invalid_input(
-            format!(
-                "非法的资源 SHA-256 摘要 `{}`：必须为 64 位十六进制字符串",
-                sanitize_ascii(raw)
-            ),
-            format!(
-                "Invalid asset SHA-256 digest `{}`: expected 64 hexadecimal characters",
-                sanitize_ascii(raw)
-            ),
-        ));
-    }
-    Ok(trimmed.to_ascii_lowercase())
-}
-
-/// Pre-validates every asset manifest entry before any disk write or blob transfer.
-fn validated_asset_manifest_entries(
-    entries: &[AssetManifestEntry],
-) -> Result<Vec<ValidatedAssetEntry>, DesktopHostError> {
-    let mut validated = Vec::with_capacity(entries.len());
-    let mut path_shas: HashMap<String, String> = HashMap::new();
-    for entry in entries {
-        let clean_path = workspace_store::validate_asset_target_relative_path(&entry.relative_path)?;
-        let sha = validate_sha256_hex_64(&entry.sha256)?;
-        let clean_key = clean_path
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/")
-            .to_ascii_lowercase();
-        if let Some(prev_sha) = path_shas.insert(clean_key, sha.clone()) {
-            if prev_sha != sha {
-                return Err(DesktopHostError::invalid_input(
-                    format!(
-                        "资源清单中路径 `{}` 对应多个不同的 SHA-256 摘要，已拒绝落盘",
-                        entry.relative_path
-                    ),
-                    format!(
-                        "Asset manifest path `{}` maps to conflicting SHA-256 digests; refusing to materialize",
-                        sanitize_ascii(&entry.relative_path)
-                    ),
-                ));
-            }
-        }
-        validated.push(ValidatedAssetEntry {
-            relative_path: entry.relative_path.clone(),
-            sha256: sha,
-            asset_key: entry.asset_key.clone(),
-        });
-    }
-    Ok(validated)
-}
-
-/// Validates all asset manifest entries for safe target paths, SHA-256 digests, and path conflicts.
-pub(crate) fn prevalidate_asset_manifest_entries(
-    entries: &[AssetManifestEntry],
-) -> Result<(), DesktopHostError> {
-    validated_asset_manifest_entries(entries).map(|_| ())
-}
-
-/// Extracts `missing_asset_blobs` string digests from a sync push response payload.
-pub(crate) fn extract_missing_asset_blobs(payload: &Value) -> Vec<String> {
-    payload
-        .get("missing_asset_blobs")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_error_payload(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).unwrap_or_else(|_| {
-        json!({
-            "raw_error": String::from_utf8_lossy(bytes).into_owned()
-        })
-    })
-}
-
-async fn read_bounded_http_response(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    error_code: &str,
-    context_zh: &str,
-    context_en: &str,
-    secrets: &[String],
-) -> Result<Vec<u8>, DesktopHostError> {
-    if let Some(content_length) = resp.content_length() {
-        if content_length > max_bytes as u64 {
-            return Err(DesktopHostError::new(
-                error_code,
-                format!(
-                    "{context_zh}响应体过大（{content_length} 字节，超出上限 {max_bytes} 字节）"
-                ),
-                format!(
-                    "{context_en} response body exceeds maximum size ({content_length} > {max_bytes} bytes)"
-                ),
-            ));
-        }
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        scrub_error_values(
-            DesktopHostError::io(
-                format!("读取{context_zh}响应体失败"),
-                format!("Failed to read {context_en} response body"),
-                err,
-            ),
-            secrets,
-        )
-    })? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(DesktopHostError::new(
-                error_code,
-                format!("{context_zh}响应体超出最大允许体积（{max_bytes} 字节）"),
-                format!(
-                    "{context_en} response body exceeded maximum allowed size ({max_bytes} bytes)"
-                ),
-            ));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
-}
-
-/// Downloads and atomically materializes every missing/mismatched asset blob into `project_root`.
-///
-/// Returns the number of asset files written. Already locally present files whose SHA-256
-/// matches the manifest are skipped; every blob is verified against its declared SHA-256 before
-/// any disk write, so integrity failures never pollute the workspace.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn download_and_materialize_project_assets(
-    client: &reqwest::Client,
-    base_url: &str,
-    project_ref: &str,
-    bearer_token: &str,
-    project_root: &Path,
-    entries: &[AssetManifestEntry],
-    tracker: Option<&SelfWriteTracker>,
-    secrets: &mut [String],
-) -> Result<usize, DesktopHostError> {
-    if entries.is_empty() {
-        return Ok(0);
-    }
-    let validated = validated_asset_manifest_entries(entries)?;
-
-    // Batch local SHA-256 existence checks off the async runtime.
-    let root_for_check = project_root.to_path_buf();
-    let entries_for_check = validated
-        .iter()
-        .map(|entry| (entry.relative_path.clone(), entry.sha256.clone()))
-        .collect::<Vec<_>>();
-    let needs_download =
-        tokio::task::spawn_blocking(move || -> Result<Vec<bool>, DesktopHostError> {
-            if !root_for_check.is_dir() {
-                return Ok(vec![true; entries_for_check.len()]);
-            }
-            let mut flags = Vec::with_capacity(entries_for_check.len());
-            for (relative_path, sha256) in &entries_for_check {
-                flags.push(!workspace_store::local_asset_matches_sha256(
-                    &root_for_check,
-                    relative_path,
-                    sha256,
-                )?);
-            }
-            Ok(flags)
-        })
-        .await
-        .map_err(|err| {
-            DesktopHostError::internal(
-                format!("检查本地资源文件任务异常中断：{err}"),
-                format!("Local asset check task panicked: {err}"),
-            )
-        })??;
-
-    // Preserve manifest order while deduplicating downloads by SHA-256.
-    let mut sha_order: Vec<String> = Vec::new();
-    let mut targets_by_sha: HashMap<String, Vec<ValidatedAssetEntry>> = HashMap::new();
-    for (entry, need) in validated.into_iter().zip(needs_download) {
-        if !need {
-            continue;
-        }
-        if !targets_by_sha.contains_key(&entry.sha256) {
-            sha_order.push(entry.sha256.clone());
-        }
-        targets_by_sha
-            .entry(entry.sha256.clone())
-            .or_default()
-            .push(entry);
-    }
-    if sha_order.is_empty() {
-        return Ok(0);
-    }
-
-    let mut written = 0usize;
-    for sha256 in sha_order {
-        let targets = targets_by_sha.remove(&sha256).unwrap_or_default();
-        let Some(first) = targets.first() else {
-            return Err(DesktopHostError::internal(
-                "资源下载目标列表为空",
-                "Empty asset download target list",
-            ));
-        };
-        let blob_url = build_api_url(
-            base_url,
-            &["api", "projects", project_ref, "assets", "blobs", &sha256],
-        )?;
-        let resp = client
-            .get(blob_url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {bearer_token}"),
-            )
-            .header(reqwest::header::ACCEPT, "application/octet-stream")
-            .send()
-            .await
-            .map_err(|err| {
-                scrub_error_values(
-                    DesktopHostError::io(
-                        "请求 Team Server 下载资源文件失败",
-                        "Failed to request asset blob from Team Server",
-                        err,
-                    ),
-                    secrets,
-                )
-            })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let err_bytes = read_bounded_http_response(
-                resp,
-                MAX_AUTH_RESPONSE_BYTES,
-                "desktop.sync_response_too_large",
-                "读取远端资源错误响应",
-                "remote asset error response",
-                secrets,
-            )
-            .await
-            .unwrap_or_default();
-            let payload = parse_error_payload(&err_bytes);
-            let base_err = extract_server_error(status, &payload, secrets);
-            return Err(scrub_error_values(
-                DesktopHostError::new(
-                    base_err.code,
-                    format!(
-                        "下载资源文件 `{}`（{}）失败：{}",
-                        first.relative_path, first.asset_key, base_err.message_zh
-                    ),
-                    format!(
-                        "Failed to download asset `{}` ({}): {}",
-                        sanitize_ascii(&first.relative_path),
-                        sanitize_ascii(&first.asset_key),
-                        base_err.message_en
-                    ),
-                ),
-                secrets,
-            ));
-        }
-
-        let bytes = read_bounded_http_response(
-            resp,
-            MAX_ASSET_BLOB_BYTES,
-            "desktop.sync_asset_too_large",
-            "远端资源",
-            "Remote asset",
-            secrets,
-        )
-        .await?;
-
-        let actual_sha = format!("{:x}", Sha256::digest(&bytes));
-        if actual_sha != sha256 {
-            return Err(scrub_error_values(
-                DesktopHostError::new(
-                    "desktop.sync_asset_integrity_error",
-                    format!(
-                        "资源文件 `{}`（{}）下载内容 SHA-256 校验失败（期望 {sha256}，实际 {actual_sha}），已拒绝落盘",
-                        first.relative_path, first.asset_key
-                    ),
-                    format!(
-                        "Downloaded asset `{}` ({}): SHA-256 mismatch (expected {sha256}, got {actual_sha}); refusing to materialize",
-                        sanitize_ascii(&first.relative_path),
-                        sanitize_ascii(&first.asset_key)
-                    ),
-                ),
-                secrets,
-            ));
-        }
-
-        let root_for_write = project_root.to_path_buf();
-        let targets_for_write = targets
-            .iter()
-            .map(|target| target.relative_path.clone())
-            .collect::<Vec<_>>();
-        let write_tracker = tracker.cloned();
-        let count = tokio::task::spawn_blocking(move || -> Result<usize, DesktopHostError> {
-            let mut written = 0usize;
-            for relative_path in &targets_for_write {
-                let target_path =
-                    workspace_store::resolve_safe_workspace_path(&root_for_write, relative_path)?;
-                if target_path.is_dir() {
-                    return Err(DesktopHostError::invalid_input(
-                        format!("资源目标路径 `{relative_path}` 是一个目录"),
-                        format!(
-                            "Asset target path `{}` is a directory",
-                            sanitize_ascii(relative_path)
-                        ),
-                    ));
-                }
-                workspace_store::atomic_write_bytes(
-                    &target_path,
-                    &bytes,
-                    write_tracker.as_ref(),
-                )?;
-                written += 1;
-            }
-            Ok(written)
-        })
-        .await
-        .map_err(|err| {
-            DesktopHostError::internal(
-                format!("写入资源文件任务异常中断：{err}"),
-                format!("Asset materialization task panicked: {err}"),
-            )
-        })??;
-        written += count;
-    }
-
-    Ok(written)
-}
-
-/// Uploads missing content-addressed asset blobs reported by a sync push response.
-///
-/// Returns the number of blobs uploaded. Local files are validated against the manifest SHA-256
-/// before any request is sent.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn upload_missing_project_asset_blobs(
-    client: &reqwest::Client,
-    base_url: &str,
-    project_ref: &str,
-    bearer_token: &str,
-    project_root: &Path,
-    manifest: &[AssetManifestEntry],
-    missing_sha256s: &[String],
-    secrets: &mut [String],
-) -> Result<usize, DesktopHostError> {
-    if missing_sha256s.is_empty() {
-        return Ok(0);
-    }
-    let mut seen = BTreeSet::new();
-    let mut targets: Vec<(String, AssetManifestEntry)> = Vec::new();
-    for raw_sha in missing_sha256s {
-        let sha = validate_sha256_hex_64(raw_sha)?;
-        if !seen.insert(sha.clone()) {
-            continue;
-        }
-        let entry = manifest
-            .iter()
-            .find(|entry| entry.sha256.trim().eq_ignore_ascii_case(&sha))
-            .cloned()
-            .ok_or_else(|| {
-                DesktopHostError::not_found(
-                    format!("资源清单中 SHA-256 为 `{sha}` 的条目"),
-                    format!("Asset manifest entry with SHA-256 `{sha}`"),
-                )
-            })?;
-        targets.push((sha, entry));
-    }
-
-    let mut uploaded = 0usize;
-    for (sha256, entry) in targets {
-        let root_for_read = project_root.to_path_buf();
-        let relative_path = entry.relative_path.clone();
-        let expected_sha = sha256.clone();
-        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DesktopHostError> {
-            let path = workspace_store::resolve_safe_workspace_path(&root_for_read, &relative_path)?;
-            let meta = fs::symlink_metadata(&path).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    DesktopHostError::not_found(
-                        format!("本地资源文件 `{relative_path}`"),
-                        format!("Local asset file `{}`", sanitize_ascii(&relative_path)),
-                    )
-                } else {
-                    DesktopHostError::io(
-                        format!("无法检查本地资源文件 `{relative_path}`"),
-                        format!(
-                            "Failed to inspect local asset file `{}`",
-                            sanitize_ascii(&relative_path)
-                        ),
-                        err,
-                    )
-                }
-            })?;
-            if !meta.is_file() {
-                return Err(DesktopHostError::invalid_input(
-                    format!("本地资源路径 `{relative_path}` 不是普通文件"),
-                    format!(
-                        "Local asset path `{}` is not a regular file",
-                        sanitize_ascii(&relative_path)
-                    ),
-                ));
-            }
-            if meta.len() > MAX_ASSET_BLOB_BYTES as u64 {
-                return Err(DesktopHostError::invalid_input(
-                    format!(
-                        "本地资源文件 `{relative_path}` 超出 32 MiB 上传上限（{} 字节）",
-                        meta.len()
-                    ),
-                    format!(
-                        "Local asset file `{}` exceeds 32 MiB upload limit ({} bytes)",
-                        sanitize_ascii(&relative_path),
-                        meta.len()
-                    ),
-                ));
-            }
-            let bytes = fs::read(&path).map_err(|err| {
-                DesktopHostError::io(
-                    format!("读取本地资源文件 `{relative_path}` 失败"),
-                    format!(
-                        "Failed to read local asset file `{}`",
-                        sanitize_ascii(&relative_path)
-                    ),
-                    err,
-                )
-            })?;
-            let actual_sha = format!("{:x}", Sha256::digest(&bytes));
-            if actual_sha != expected_sha {
-                return Err(DesktopHostError::new(
-                    "desktop.sync_asset_integrity_error",
-                    format!(
-                        "本地资源文件 `{relative_path}` 的 SHA-256 与清单不一致（期望 {expected_sha}，实际 {actual_sha}），请先保存工作区刷新清单后再同步",
-                    ),
-                    format!(
-                        "Local asset file `{}` SHA-256 does not match manifest (expected {expected_sha}, got {actual_sha}); save the workspace to refresh the manifest before syncing",
-                        sanitize_ascii(&relative_path)
-                    ),
-                ));
-            }
-            Ok(bytes)
-        })
-        .await
-        .map_err(|err| {
-            DesktopHostError::internal(
-                format!("读取本地资源文件任务异常中断：{err}"),
-                format!("Local asset read task panicked: {err}"),
-            )
-        })??;
-
-        let mut url = build_api_url(
-            base_url,
-            &["api", "projects", project_ref, "assets", "blobs", &sha256],
-        )?;
-        if !entry.mime_type.trim().is_empty() {
-            url.query_pairs_mut()
-                .append_pair("mime_type", entry.mime_type.trim());
-        }
-        let resp = client
-            .put(url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {bearer_token}"),
-            )
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|err| {
-                scrub_error_values(
-                    DesktopHostError::io(
-                        "上传资源文件到 Team Server 失败",
-                        "Failed to upload asset blob to Team Server",
-                        err,
-                    ),
-                    secrets,
-                )
-            })?;
-        let status = resp.status();
-        let body_bytes = read_bounded_http_response(
-            resp,
-            MAX_AUTH_RESPONSE_BYTES,
-            "desktop.sync_response_too_large",
-            "远端资源上传",
-            "Remote asset upload",
-            secrets,
-        )
-        .await?;
-        if !status.is_success() {
-            let payload = parse_error_payload(&body_bytes);
-            let base_err = extract_server_error(status, &payload, secrets);
-            return Err(scrub_error_values(
-                DesktopHostError::new(
-                    base_err.code,
-                    format!(
-                        "上传资源文件 `{}`（{}）失败：{}",
-                        entry.relative_path, entry.asset_key, base_err.message_zh
-                    ),
-                    format!(
-                        "Failed to upload asset `{}` ({}): {}",
-                        sanitize_ascii(&entry.relative_path),
-                        sanitize_ascii(&entry.asset_key),
-                        base_err.message_en
-                    ),
-                ),
-                secrets,
-            ));
-        }
-        uploaded += 1;
-    }
-
-    Ok(uploaded)
-}
-
 fn parse_remote_personal_base_hashes(
     payload: &Value,
 ) -> Result<BTreeMap<String, String>, DesktopHostError> {
@@ -3414,9 +3162,12 @@ fn extract_personal_pull_payload(
     let base_hashes = parse_remote_personal_base_hashes(&raw)?;
     let revision = raw
         .get("revision")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
     Ok((space, base_hashes, revision))
 }
 
@@ -3558,6 +3309,130 @@ fn load_personal_space_strict(
     Ok((space, requests))
 }
 
+fn compute_personal_entity_hashes(
+    space: &PersonalSpaceEnvelope,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let mut hashes = BTreeMap::new();
+    for req in &space.requests {
+        let mut clean = req.clone();
+        clean.binary_file_path = None;
+        hashes.insert(
+            format!("request:{}", req.id),
+            saved_request_canonical_sha256(&clean).map_err(DesktopHostError::from)?,
+        );
+    }
+    for env in &space.environments {
+        if env.scope == EnvironmentScope::Local {
+            continue;
+        }
+        hashes.insert(
+            format!("env:{}", env.slug),
+            environment_canonical_sha256(env).map_err(DesktopHostError::from)?,
+        );
+    }
+    for ds in &space.bank.datasources {
+        hashes.insert(
+            format!("bank_ds:{}", ds.key),
+            bank_datasource_canonical_sha256(ds).map_err(DesktopHostError::from)?,
+        );
+    }
+    for set in &space.bank.sets {
+        hashes.insert(
+            format!("bank_set:{}", set.slug),
+            bank_set_canonical_sha256(set).map_err(DesktopHostError::from)?,
+        );
+    }
+    Ok(hashes)
+}
+
+fn persist_merged_personal_space_selective(
+    storage_root: &Path,
+    merged: &PersonalSpaceEnvelope,
+    existing_requests: &[SavedRequestSpec],
+    explicit_delete_keys: &[String],
+) -> Result<(), DesktopHostError> {
+    validate_personal_space_secrets(merged).map_err(DesktopHostError::from)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    let delete_set: BTreeSet<&str> = explicit_delete_keys.iter().map(String::as_str).collect();
+
+    let existing_by_id: HashMap<&str, &SavedRequestSpec> = existing_requests
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    for proto_req in &merged.requests {
+        let req = desktop_saved_request_from_protocol(
+            proto_req,
+            existing_by_id.get(proto_req.id.as_str()).copied(),
+        );
+        workspace_store::save_single_request_file(&canonical_root, &req, None)?;
+    }
+    for key in &delete_set {
+        if let Some(id) = key.strip_prefix("request:") {
+            let _ = workspace_store::delete_single_request_by_id(&canonical_root, id, None);
+        }
+    }
+
+    let env_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "environments")?;
+    workspace_store::ensure_dir_all_tracked(&env_dir, None)?;
+    for env in &merged.environments {
+        persist_personal_env_preserving_scope(&canonical_root, env)?;
+    }
+    for key in &delete_set {
+        if let Some(slug) = key.strip_prefix("env:") {
+            if let Ok(path) = workspace_store::resolve_safe_workspace_path(
+                &canonical_root,
+                &format!("environments/{slug}.env.json"),
+            ) {
+                let is_local = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<EnvironmentSpec>(&s).ok())
+                    .is_some_and(|e| e.scope == EnvironmentScope::Local);
+                if !is_local && path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    let ds_val = serde_json::to_value(&merged.bank.datasources).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化数据源列表失败：{err}"),
+            format!("Failed to serialize bank datasources: {err}"),
+        )
+    })?;
+    let wrapped_ds = json!({ "bank": { "datasources": ds_val } });
+    validate_project_json_secrets(&wrapped_ds).map_err(DesktopHostError::from)?;
+    workspace_store::validate_no_smp_tokens_in_json(&wrapped_ds, "bank/datasources.json")?;
+    let bank_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "bank")?;
+    workspace_store::ensure_dir_all_tracked(&bank_dir, None)?;
+    let ds_path =
+        workspace_store::resolve_safe_workspace_path(&canonical_root, "bank/datasources.json")?;
+    workspace_store::atomic_write_bytes(
+        &ds_path,
+        workspace_store::to_pretty_json_deterministic(&merged.bank.datasources)?.as_bytes(),
+        None,
+    )?;
+
+    workspace_store::ensure_global_bank_set_file(&canonical_root, None)?;
+    for set in &merged.bank.sets {
+        let mut to_save = set.clone();
+        if to_save.slug == "global" {
+            to_save.is_builtin = true;
+        }
+        workspace_store::save_bank_variable_set(&canonical_root, &to_save, None)?;
+    }
+    for key in &delete_set {
+        if let Some(slug) = key.strip_prefix("bank_set:") {
+            if slug != "global" {
+                let _ = workspace_store::delete_bank_variable_set(&canonical_root, slug, None);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn persist_merged_personal_space(
     storage_root: &Path,
     merged: &PersonalSpaceEnvelope,
@@ -3585,7 +3460,13 @@ fn persist_merged_personal_space(
         merged_reqs.push(req);
     }
     let directories: Vec<String> = dirs_set.into_iter().collect();
-    workspace_store::save_workspace_requests(&canonical_root, &merged_reqs, &directories, None)?;
+    workspace_store::save_workspace_requests(
+        &canonical_root,
+        &merged_reqs,
+        &directories,
+        None,
+        false,
+    )?;
 
     // 2. Environments: preserve exact `scope` (`local` / `server`), remove deleted files.
     let env_dir = workspace_store::resolve_safe_workspace_path(&canonical_root, "environments")?;
@@ -3725,18 +3606,39 @@ fn desktop_saved_request_from_protocol(
         method: proto.method.clone(),
         url: proto.url.clone(),
         params,
-        path_params: existing
-            .map(|r| r.path_params.clone())
-            .unwrap_or_default(),
+        path_params: if !proto.path_params.is_empty() {
+            proto
+                .path_params
+                .iter()
+                .map(|(k, v)| RequestKvItem {
+                    key: k.clone(),
+                    value: v.clone(),
+                    enabled: true,
+                    description: String::new(),
+                })
+                .collect()
+        } else {
+            existing
+                .map(|r| r.path_params.clone())
+                .unwrap_or_default()
+        },
         headers,
         disabled_auto_headers: existing
             .map(|r| r.disabled_auto_headers.clone())
             .unwrap_or_default(),
         body_mode,
         body_text: proto.body.clone().unwrap_or_default(),
-        multipart_fields: existing
-            .map(|r| r.multipart_fields.clone())
-            .unwrap_or_default(),
+        multipart_fields: if !proto.multipart_fields.is_empty() {
+            proto
+                .multipart_fields
+                .iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        } else {
+            existing
+                .map(|r| r.multipart_fields.clone())
+                .unwrap_or_default()
+        },
         binary_file_path: existing
             .map(|r| r.binary_file_path.clone())
             .unwrap_or_default(),
@@ -3749,11 +3651,19 @@ fn desktop_saved_request_from_protocol(
             api_key_value: proto.auth.api_key_value.clone().unwrap_or_default(),
             api_key_in,
         },
-        graphql_query: existing
-            .map(|r| r.graphql_query.clone())
+        graphql_query: proto
+            .graphql_query
+            .clone()
+            .or_else(|| existing.map(|r| r.graphql_query.clone()))
             .unwrap_or_default(),
-        graphql_variables: existing
-            .map(|r| r.graphql_variables.clone())
+        graphql_variables: proto
+            .graphql_variables
+            .as_ref()
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+            })
+            .or_else(|| existing.map(|r| r.graphql_variables.clone()))
             .unwrap_or_default(),
         graphql_operation_name: existing
             .map(|r| r.graphql_operation_name.clone())
@@ -3767,25 +3677,55 @@ fn desktop_saved_request_from_protocol(
         grpc_call_type: existing
             .map(|r| r.grpc_call_type)
             .unwrap_or(simmock_protocol::GrpcCallType::Unary),
-        grpc_message_json: existing
-            .map(|r| r.grpc_message_json.clone())
+        grpc_message_json: proto
+            .grpc_message_json
+            .clone()
+            .or_else(|| existing.map(|r| r.grpc_message_json.clone()))
             .unwrap_or_default(),
-        grpc_metadata: existing
-            .map(|r| r.grpc_metadata.clone())
-            .unwrap_or_default(),
-        ws_send_text: existing
-            .map(|r| r.ws_send_text.clone())
+        grpc_metadata: if !proto.grpc_metadata.is_empty() {
+            proto
+                .grpc_metadata
+                .iter()
+                .map(|(k, v)| RequestKvItem {
+                    key: k.clone(),
+                    value: v.clone(),
+                    enabled: true,
+                    description: String::new(),
+                })
+                .collect()
+        } else {
+            existing
+                .map(|r| r.grpc_metadata.clone())
+                .unwrap_or_default()
+        },
+        ws_send_text: proto
+            .ws_send_text
+            .clone()
+            .or_else(|| existing.map(|r| r.ws_send_text.clone()))
             .unwrap_or_default(),
         ws_frame_type: existing
             .map(|r| r.ws_frame_type)
             .unwrap_or(simmock_protocol::WsFrameType::Text),
         assertions: proto.assertions.clone(),
-        extract_rules: existing
-            .map(|r| r.extract_rules.clone())
-            .unwrap_or_default(),
+        extract_rules: if !proto.extract_rules.is_empty() {
+            proto
+                .extract_rules
+                .iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        } else {
+            existing
+                .map(|r| r.extract_rules.clone())
+                .unwrap_or_default()
+        },
         pre_steps: proto.pre_steps.clone(),
         post_steps: proto.post_steps.clone(),
-        settings: existing.map(|r| r.settings.clone()).unwrap_or_default(),
+        settings: proto
+            .settings
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .or_else(|| existing.map(|r| r.settings.clone()))
+            .unwrap_or_default(),
         description: proto.description.clone(),
     }
 }
@@ -4072,7 +4012,6 @@ mod tests {
                     token_name: Some("My MacBook".to_string()),
                     expires_in_days: Some(30),
                     allow_insecure_http: false,
-                    locale: None,
                 },
             )
             .await
@@ -4496,7 +4435,7 @@ mod tests {
             .expect("smu login");
         assert_eq!(smu_profile.auth_kind, "token");
         assert_eq!(smu_profile.username.as_deref(), Some("dave"));
-        assert!(vault.has_secret("server-profile", &smu_profile.id));
+        assert!(vault.has_server_profile_token(&smu_profile.id));
 
         let smp_profile = mgr
             .login_token(
@@ -4512,7 +4451,7 @@ mod tests {
             )
             .await
             .expect("smp login");
-        assert!(vault.has_secret("server-profile", &smp_profile.id));
+        assert!(vault.has_server_profile_token(&smp_profile.id));
 
         let list_err = mgr
             .cloud_project_list(&db, &vault)
@@ -4524,7 +4463,7 @@ mod tests {
             .logout_profile(&db, &vault, &smp_profile.id)
             .await
             .expect("logout"));
-        assert!(!vault.has_secret("server-profile", &smp_profile.id));
+        assert!(!vault.has_server_profile_token(&smp_profile.id));
         assert!(db
             .get_server_profile(&smp_profile.id)
             .await
@@ -4545,11 +4484,13 @@ mod tests {
                 );
             }
             if method == Method::GET && uri == "/api/projects/orders/sync/pull" {
+                let proj = sample_project_envelope("orders", "Orders A");
+                let hashes = compute_project_entity_hashes(&proj, true).expect("hashes");
                 return (
                     StatusCode::OK,
                     json!({
-                        "project": sample_project_envelope("orders", "Orders A"),
-                        "base_hashes": {},
+                        "project": proj,
+                        "base_hashes": hashes,
                         "project_revision": "rev-a"
                     }),
                 );
@@ -4572,11 +4513,13 @@ mod tests {
                     );
                 }
                 if method == Method::GET && uri == "/api/projects/orders/sync/pull" {
+                    let proj = sample_project_envelope("orders", "Orders B");
+                    let hashes = compute_project_entity_hashes(&proj, true).expect("hashes");
                     return (
                         StatusCode::OK,
                         json!({
-                            "project": sample_project_envelope("orders", "Orders B"),
-                            "base_hashes": {},
+                            "project": proj,
+                            "base_hashes": hashes,
                             "project_revision": "rev-b"
                         }),
                     );
@@ -4700,6 +4643,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .expect("save billing");
         let local_rec = db
@@ -4708,9 +4652,12 @@ mod tests {
                 project_code: "billing".to_string(),
                 name: "Billing".to_string(),
                 relative_path: "projects/billing".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "billing".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: None,
                 remote_project_id: None,
                 last_sync_hashes_json: "{}".to_string(),
@@ -4785,6 +4732,12 @@ mod tests {
                         json!({ "user": { "id": "u-ps", "username": "eve" } }),
                     );
                 }
+                if method == Method::GET && uri == "/api/health" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "ok": true, "personal_sync_protocol": "incremental-1" }),
+                    );
+                }
                 if method == Method::GET && uri == "/api/personal/sync" {
                     let space = rs.lock().expect("lock").clone();
                     let plan =
@@ -4803,14 +4756,25 @@ mod tests {
                 if method == Method::POST && uri == "/api/personal/sync/push" {
                     let payload: Value = serde_json::from_slice(&body).expect("push json");
                     *push.lock().expect("lock") = Some(payload.clone());
-                    let has_resolutions = payload
-                        .get("resolutions")
-                        .and_then(Value::as_object)
-                        .is_some_and(|m| !m.is_empty());
-                    if *conflict.lock().expect("lock") && !has_resolutions {
+                    let strategy = payload
+                        .get("conflict_strategy")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if *conflict.lock().expect("lock") && strategy != "prefer_local" {
                         let remote_sp = rs.lock().expect("lock").clone();
-                        let local_sp: PersonalSpaceEnvelope =
-                            serde_json::from_value(payload["space"].clone()).unwrap();
+                        let mut local_sp = remote_sp.clone();
+                        if let Some(upserts) = payload.get("upserts").and_then(Value::as_array) {
+                            for ch in upserts {
+                                if let Some(key) = ch.get("entity_key").and_then(Value::as_str) {
+                                    if key.starts_with("request:") {
+                                        let r: ProtocolSavedRequestSpec =
+                                            serde_json::from_value(ch["payload"].clone()).unwrap();
+                                        local_sp.requests.retain(|x| x.id != r.id);
+                                        local_sp.requests.push(r);
+                                    }
+                                }
+                            }
+                        }
                         let plan =
                             compute_personal_sync_plan(&BTreeMap::new(), &local_sp, &remote_sp)
                                 .unwrap();
@@ -4828,8 +4792,28 @@ mod tests {
                             }),
                         );
                     }
-                    let pushed_space: PersonalSpaceEnvelope =
-                        serde_json::from_value(payload["space"].clone()).unwrap();
+                    let mut pushed_space = rs.lock().expect("lock").clone();
+                    if let Some(upserts) = payload.get("upserts").and_then(Value::as_array) {
+                        for ch in upserts {
+                            let key = ch.get("entity_key").and_then(Value::as_str).unwrap_or("");
+                            if key.starts_with("request:") {
+                                let r: ProtocolSavedRequestSpec =
+                                    serde_json::from_value(ch["payload"].clone()).unwrap();
+                                pushed_space.requests.retain(|x| x.id != r.id);
+                                pushed_space.requests.push(r);
+                            } else if key.starts_with("env:") {
+                                let e: EnvironmentSpec =
+                                    serde_json::from_value(ch["payload"].clone()).unwrap();
+                                pushed_space.environments.retain(|x| x.slug != e.slug);
+                                pushed_space.environments.push(e);
+                            } else if key.starts_with("bank_set:") {
+                                let s: simmock_protocol::BankVariableSetSpec =
+                                    serde_json::from_value(ch["payload"].clone()).unwrap();
+                                pushed_space.bank.sets.retain(|x| x.slug != s.slug);
+                                pushed_space.bank.sets.push(s);
+                            }
+                        }
+                    }
                     *rs.lock().expect("lock") = pushed_space.clone();
                     let plan =
                         compute_personal_sync_plan(&BTreeMap::new(), &pushed_space, &pushed_space)
@@ -4847,7 +4831,7 @@ mod tests {
                             "synced": true,
                             "space": pushed_space,
                             "base_hashes": base_hashes,
-                            "revision": "sha256-rev-2"
+                            "revision": "2"
                         }),
                     );
                 }
@@ -4964,7 +4948,7 @@ mod tests {
             },
             ..bad_req
         };
-        workspace_store::save_workspace_requests(&storage_root, &[clean_req], &[], None)
+        workspace_store::save_workspace_requests(&storage_root, &[clean_req], &[], None, false)
             .expect("save clean req");
         crate::personal_domain::save_personal_env(
             &storage_root,
@@ -5008,30 +4992,39 @@ mod tests {
         assert!(conflict_out.conflict);
         assert!(conflict_out.plan.is_some());
 
-        let mut resolutions = BTreeMap::new();
-        resolutions.insert("request:req-upload".to_string(), "local".to_string());
         let ok_out = mgr
             .personal_sync_commit_push(
                 &db,
                 &vault,
                 &storage_root,
                 PersonalSyncPushRequest {
-                    conflict_strategy: None,
-                    resolutions: Some(resolutions),
+                    conflict_strategy: Some("prefer_local".to_string()),
+                    resolutions: None,
                     expected_revision: Some("sha256-rev-1".to_string()),
+                    confirm_deletes: false,
+                    confirm_replace: false,
                 },
             )
             .await
-            .expect("push with resolutions");
+            .expect("push with prefer_local");
         assert!(ok_out.synced);
         assert!(!ok_out.conflict);
 
         let sent = captured_push_body.lock().unwrap().clone().expect("sent");
+        let upserts = sent["upserts"].as_array().expect("incremental upserts array");
+        assert!(sent.get("space").is_none(), "incremental push must not send full space blob");
+        let req_upsert = upserts
+            .iter()
+            .find(|u| u["entity_key"] == "request:req-upload")
+            .expect("req-upload upserted");
         assert!(
-            sent["space"]["requests"][0].get("binary_file_path").is_none()
-                || sent["space"]["requests"][0]["binary_file_path"].is_null()
+            req_upsert["payload"].get("binary_file_path").is_none()
+                || req_upsert["payload"]["binary_file_path"].is_null()
         );
-        assert_eq!(sent["space"]["environments"][0]["scope"], "local");
+        assert!(
+            !upserts.iter().any(|u| u["entity_key"] == "env:my-local"),
+            "scope='local' personal env must NEVER be uploaded"
+        );
 
         let local_after = crate::personal_domain::list_personal_requests(&storage_root)
             .expect("list after sync");
@@ -5196,6 +5189,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .expect("save retry-proj");
         workspace_store::ensure_global_bank_set_file(&local_dir, None).expect("global set");
@@ -5205,9 +5199,12 @@ mod tests {
                 project_code: "retry-proj".to_string(),
                 name: "Retry Proj".to_string(),
                 relative_path: "projects/retry-proj".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "retry-proj".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: None,
                 remote_project_id: None,
                 last_sync_hashes_json: "{}".to_string(),
@@ -5233,38 +5230,44 @@ mod tests {
         assert_eq!(mid_rec.remote_project_id.as_deref(), Some("proj-retry-uuid"));
         assert_eq!(mid_rec.last_sync_hashes_json, "{}");
 
-        // 2. Retry publish: must NOT call POST /api/projects again, must still send `force_local`,
-        //    and persists non-empty `last_sync_hashes_json`.
+        // 2. Retry publish when `remote_project_id` is non-empty and `base_hashes` is empty:
+        //    must NOT recreate project, must NOT auto-send `force_local`, and must fail closed
+        //    with `desktop.sync_baseline_missing`.
+        let retry_err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
+            .await
+            .expect_err("linked project with empty base_hashes must refuse auto force_local");
+        assert_eq!(retry_err.code, "desktop.sync_baseline_missing");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Once a non-empty baseline exists, publish proceeds without `force_local` so real
+        //    server conflict detection remains enabled.
+        let initial_hashes = compute_project_entity_hashes(
+            &sample_project_envelope("retry-proj", "Retry Proj"),
+            true,
+        )
+        .expect("hashes");
+        db.upsert_mock_project(&MockProjectRecord {
+            last_sync_hashes_json: serde_json::to_string(&initial_hashes).expect("json"),
+            ..mid_rec
+        })
+        .await
+        .expect("seed baseline");
         let published = mgr
             .local_project_publish(&db, &vault, &storage_root, &local_rec.id)
             .await
-            .expect("retry publish succeeds");
+            .expect("publish with non-empty baseline succeeds");
         assert_eq!(create_hits.load(Ordering::SeqCst), 1);
         assert_eq!(push_hits.load(Ordering::SeqCst), 2);
         let persisted_hashes: BTreeMap<String, String> =
             serde_json::from_str(&published.last_sync_hashes_json).expect("parse hashes");
-        assert!(
-            !persisted_hashes.is_empty(),
-            "last_sync_hashes_json must be non-empty after successful retry publish"
-        );
         assert!(persisted_hashes.contains_key("bank_set:global"));
-
-        // 3. Subsequent publish with non-empty `base_hashes` omits `conflict_strategy` so real
-        //    server conflict detection remains enabled.
-        mgr.local_project_publish(&db, &vault, &storage_root, &local_rec.id)
-            .await
-            .expect("third publish succeeds");
-        assert_eq!(create_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(push_hits.load(Ordering::SeqCst), 3);
 
         let recorded = seen_strategies.lock().expect("lock").clone();
         assert_eq!(
             recorded,
-            vec![
-                Some("force_local".to_string()),
-                Some("force_local".to_string()),
-                None,
-            ]
+            vec![Some("force_local".to_string()), None]
         );
 
         server_task.abort();
@@ -5326,6 +5329,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .expect("save corrupt-proj");
         workspace_store::ensure_global_bank_set_file(&local_dir, None).expect("global set");
@@ -5335,9 +5339,12 @@ mod tests {
                 project_code: "corrupt-proj".to_string(),
                 name: "Corrupt Proj".to_string(),
                 relative_path: "projects/corrupt-proj".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "corrupt-proj".to_string(),
                 enabled: true,
                 standalone_port: None,
                 standalone_keep_prefix: true,
+                sort_order: 0,
                 remote_server_url: Some(server_url),
                 remote_project_id: Some("remote-corrupt-uuid".to_string()),
                 last_sync_hashes_json: "{}".to_string(),
@@ -5347,7 +5354,7 @@ mod tests {
             .expect("insert corrupt-proj");
 
         // Bypass write-time normalization to simulate a corrupted persisted SQLite baseline.
-        sqlx::query("UPDATE mock_projects SET last_sync_hashes_json = ? WHERE id = ?")
+        sqlx::query("UPDATE workspaces SET last_sync_hashes_json = ? WHERE id = ?")
             .bind("{corrupt-json")
             .bind(&local_rec.id)
             .execute(db.pool())
@@ -5410,6 +5417,7 @@ mod tests {
             .expect("login");
 
         db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: String::new(),
             profile_id: profile.id.clone(),
             last_sync_hashes_json: "{}".to_string(),
             last_revision: Some(1),
@@ -5467,799 +5475,33 @@ mod tests {
         server_task.abort();
     }
 
-    #[test]
-    fn parse_accept_language_locale_handles_weights_and_edge_cases() {
-        let req = |hdr: &str| {
-            format!("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Language: {hdr}\r\n\r\n")
-        };
-        assert_eq!(
-            parse_accept_language_locale(&req("zh-CN,zh;q=0.9,en;q=0.8")),
-            Some(UiLocale::ZhCn)
-        );
-        assert_eq!(
-            parse_accept_language_locale(&req("en-US;q=0.9,zh-CN;q=0.5")),
-            Some(UiLocale::EnUs)
-        );
-        assert_eq!(
-            parse_accept_language_locale(&req("zh-CN;q=0,en;q=0.8")),
-            Some(UiLocale::EnUs)
-        );
-        assert_eq!(
-            parse_accept_language_locale(&req("yue-HK;q=0.7,en;q=0.7")),
-            Some(UiLocale::ZhCn)
-        );
-        assert_eq!(
-            parse_accept_language_locale(&req("zh-CN;q=bad,en;q=1.5,fr;q=0.9")),
-            None
-        );
-        assert_eq!(
-            parse_accept_language_locale("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-            None
-        );
-        assert_eq!(parse_accept_language_locale(&req("")), None);
-    }
-
     #[tokio::test]
-    async fn pkce_callback_html_respects_explicit_locale_and_accept_language() {
-        let (_dir, db, vault, _) = setup_test_env().await;
-        let issued_token = "smu_i18n_callback_secret_token";
-        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, _body| async move {
-            if method == Method::POST && uri == "/api/auth/desktop/exchange" {
-                return (
-                    StatusCode::OK,
-                    json!({
-                        "token": issued_token,
-                        "user": { "id": "u-i18n", "username": "zoe" }
-                    }),
-                );
-            }
-            (StatusCode::NOT_FOUND, json!({}))
-        })
-        .await;
-
-        let mgr = ServerAuthManager::new();
-        let http = reqwest::Client::new();
-
-        // 1. Explicit zh-CN: state error, error denial, and success page are Chinese.
-        let zh_started = mgr
-            .start_pkce(
-                db.clone(),
-                vault.clone(),
-                PkceStartRequest {
-                    server_url: server_url.clone(),
-                    locale: Some("zh-CN".to_string()),
-                    ..PkceStartRequest::default()
-                },
-            )
-            .await
-            .expect("start zh pkce");
-        let zh_state: String = Url::parse(&zh_started.authorize_url)
-            .expect("url")
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .expect("state")
-            .1
-            .into_owned();
-        let bad_state_html = http
-            .get(format!("{}?code=c&state=wrong", zh_started.redirect_uri))
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US")
-            .send()
-            .await
-            .expect("bad state")
-            .text()
-            .await
-            .expect("html");
-        assert!(bad_state_html.contains(r#"<html lang="zh-CN">"#));
-        assert!(bad_state_html.contains("授权请求被拒绝"));
-        assert!(bad_state_html.contains("状态校验失败"));
-        assert!(bad_state_html.contains("<title>授权请求被拒绝 — MengDeck</title>"));
-
-        let zh_ok_resp = http
-            .get(format!("{}?code=ok_zh&state={zh_state}", zh_started.redirect_uri))
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US")
-            .send()
-            .await
-            .expect("zh ok");
-        assert_eq!(zh_ok_resp.status(), StatusCode::OK);
-        let zh_ok_html = zh_ok_resp.text().await.expect("html");
-        assert!(zh_ok_html.contains(r#"<html lang="zh-CN">"#));
-        assert!(zh_ok_html.contains("MengDeck 授权登录完成"));
-        assert!(zh_ok_html.contains("<title>MengDeck 授权登录完成</title>"));
-        assert!(!zh_ok_html.contains(issued_token));
-
-        // 2. Explicit zh-CN error denial callback.
-        let zh_deny_started = mgr
-            .start_pkce(
-                db.clone(),
-                vault.clone(),
-                PkceStartRequest {
-                    server_url: server_url.clone(),
-                    locale: Some("zh-CN".to_string()),
-                    ..PkceStartRequest::default()
-                },
-            )
-            .await
-            .expect("start zh deny pkce");
-        let zh_deny_state: String = Url::parse(&zh_deny_started.authorize_url)
-            .expect("url")
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .expect("state")
-            .1
-            .into_owned();
-        let deny_html = http
-            .get(format!(
-                "{}?error=access_denied&error_description=user_cancelled&state={zh_deny_state}",
-                zh_deny_started.redirect_uri
-            ))
-            .send()
-            .await
-            .expect("deny")
-            .text()
-            .await
-            .expect("html");
-        assert!(deny_html.contains(r#"<html lang="zh-CN">"#));
-        assert!(deny_html.contains("授权已取消"));
-        assert!(deny_html.contains("浏览器授权被拒绝：access_denied - user_cancelled"));
-
-        // 3. Explicit en-US overrides Accept-Language: zh-CN.
-        let en_started = mgr
-            .start_pkce(
-                db.clone(),
-                vault.clone(),
-                PkceStartRequest {
-                    server_url: server_url.clone(),
-                    locale: Some("en-US".to_string()),
-                    ..PkceStartRequest::default()
-                },
-            )
-            .await
-            .expect("start en pkce");
-        let en_state: String = Url::parse(&en_started.authorize_url)
-            .expect("url")
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .expect("state")
-            .1
-            .into_owned();
-        let en_ok_html = http
-            .get(format!("{}?code=ok_en&state={en_state}", en_started.redirect_uri))
-            .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9")
-            .send()
-            .await
-            .expect("en ok")
-            .text()
-            .await
-            .expect("html");
-        assert!(en_ok_html.contains(r#"<html lang="en">"#));
-        assert!(en_ok_html.contains("MengDeck Sign-In Complete"));
-        assert!(en_ok_html.contains("<title>MengDeck Sign-In Complete</title>"));
-
-        // 4. Explicit zh-CN exchange failure page renders message_zh.
-        let (fail_server_url, fail_server_task) =
-            spawn_fake_server(move |method, uri, _auth, _body| async move {
-                if method == Method::POST && uri == "/api/auth/desktop/exchange" {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        json!({
-                            "error": {
-                                "code": "auth.invalid_code",
-                                "message_zh": "授权码已过期或无效",
-                                "message_en": "Authorization code expired or invalid"
-                            }
-                        }),
-                    );
-                }
-                (StatusCode::NOT_FOUND, json!({}))
-            })
-            .await;
-        let fail_started = mgr
-            .start_pkce(
-                db.clone(),
-                vault.clone(),
-                PkceStartRequest {
-                    server_url: fail_server_url,
-                    locale: Some("zh-CN".to_string()),
-                    ..PkceStartRequest::default()
-                },
-            )
-            .await
-            .expect("start fail pkce");
-        let fail_state: String = Url::parse(&fail_started.authorize_url)
-            .expect("url")
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .expect("state")
-            .1
-            .into_owned();
-        let fail_resp = http
-            .get(format!(
-                "{}?code=expired&state={fail_state}",
-                fail_started.redirect_uri
-            ))
-            .send()
-            .await
-            .expect("fail exchange");
-        assert_eq!(fail_resp.status(), StatusCode::BAD_GATEWAY);
-        let fail_html = fail_resp.text().await.expect("html");
-        assert!(fail_html.contains(r#"<html lang="zh-CN">"#));
-        assert!(fail_html.contains("授权登录失败"));
-        assert!(fail_html.contains("授权码已过期或无效"));
-
-        // 5. No explicit locale falls back to Accept-Language and preserves exact UTF-8 Content-Length.
-        let auto_started = mgr
-            .start_pkce(
-                db,
-                vault,
-                PkceStartRequest {
-                    server_url,
-                    locale: None,
-                    ..PkceStartRequest::default()
-                },
-            )
-            .await
-            .expect("start auto pkce");
-        let auto_state: String = Url::parse(&auto_started.authorize_url)
-            .expect("url")
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .expect("state")
-            .1
-            .into_owned();
-        let auto_resp = http
-            .get(format!(
-                "{}?code=ok_auto&state={auto_state}",
-                auto_started.redirect_uri
-            ))
-            .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9")
-            .send()
-            .await
-            .expect("auto ok");
-        assert_eq!(auto_resp.status(), StatusCode::OK);
-        let content_len: usize = auto_resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .expect("content-length")
-            .to_str()
-            .expect("str")
-            .parse()
-            .expect("usize");
-        let auto_bytes = auto_resp.bytes().await.expect("bytes");
-        assert_eq!(content_len, auto_bytes.len());
-        let auto_html = String::from_utf8(auto_bytes.to_vec()).expect("utf8");
-        assert!(auto_html.contains(r#"<html lang="zh-CN">"#));
-        assert!(auto_html.contains("MengDeck 授权登录完成"));
-        assert!(!auto_html.contains(issued_token));
-
-        server_task.abort();
-        fail_server_task.abort();
-    }
-    #[tokio::test]
-    async fn active_token_policy_noninteractive_never_prompts_and_interactive_denial_is_actionable() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let db = RuntimeDb::open(&dir.path().join("runtime.db")).await.expect("open db");
-        let vault = KeyringVault::encrypted_only(dir.path().join("vault"));
-        let record = ServerProfileRecord {
-            id: "prof-policy-1".to_string(),
-            name: "Local Test".to_string(),
-            server_url: "http://127.0.0.1:5174".to_string(),
-            user_id: Some("u1".to_string()),
-            username: Some("admin".to_string()),
-            display_name: None,
-            avatar_url: None,
-            auth_kind: "password".to_string(),
-            token_secret_ref: vault.set_server_profile_token("prof-policy-1", "smu_secret_token").unwrap(),
-            last_verified_at: None,
-            updated_at: now_utc_rfc3339(),
-        };
-        db.upsert_server_profile(&record).await.expect("insert profile");
-        set_active_profile_id(&db, &record.id).await.expect("set active profile");
-
-        let (p, tok) = require_active_profile_and_token_with_policy(&db, &vault, false)
-            .await
-            .expect("cached token resolves without interaction");
-        assert_eq!(p.id, "prof-policy-1");
-        assert_eq!(tok, "smu_secret_token");
-
-        // Missing token under non-interactive policy returns needs_interaction code (not token_missing)
-        vault.delete_server_profile_token("prof-policy-1").unwrap();
-        let err_noninteractive = require_active_profile_and_token_with_policy(&db, &vault, false)
-            .await
-            .expect_err("missing token non-interactive must return guidance");
-        assert_eq!(err_noninteractive.code, "desktop.server_token_needs_interaction");
-
-        // Missing token under interactive policy returns token_missing (prompt to re-login)
-        let err_interactive = require_active_profile_and_token_with_policy(&db, &vault, true)
-            .await
-            .expect_err("missing token interactive must return token_missing");
-        assert_eq!(err_interactive.code, "desktop.server_token_missing");
-    }
-
-    async fn spawn_raw_fake_server<F, Fut>(handler: F) -> (String, JoinHandle<()>)
-    where
-        F: Fn(Method, String, Option<String>, Vec<u8>) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = (StatusCode, &'static str, Vec<u8>)> + Send + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let handler = Arc::new(handler);
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let handler = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(
-                            io,
-                            service_fn(move |req: Request<hyper::body::Incoming>| {
-                                let handler = Arc::clone(&handler);
-                                async move {
-                                    let method = req.method().clone();
-                                    let uri = req.uri().to_string();
-                                    let auth = req
-                                        .headers()
-                                        .get(hyper::header::AUTHORIZATION)
-                                        .and_then(|v| v.to_str().ok())
-                                        .map(str::to_string);
-                                    let body = req
-                                        .into_body()
-                                        .collect()
-                                        .await
-                                        .map(|c| c.to_bytes().to_vec())
-                                        .unwrap_or_default();
-                                    let (status, content_type, bytes) =
-                                        handler(method, uri, auth, body).await;
-                                    Ok::<_, std::convert::Infallible>(
-                                        Response::builder()
-                                            .status(status)
-                                            .header("content-type", content_type)
-                                            .body(Full::new(Bytes::from(bytes)))
-                                            .expect("resp"),
-                                    )
-                                }
-                            }),
-                        )
-                        .await;
-                });
-            }
-        });
-        (format!("http://127.0.0.1:{}", addr.port()), task)
-    }
-
-    #[tokio::test]
-    async fn cloud_project_pull_materializes_nested_assets_is_incremental_and_preserves_local_items()
-    {
+    async fn local_project_publish_with_remote_id_and_empty_baseline_refuses_force_local() {
         let (_dir, db, vault, storage_root) = setup_test_env().await;
-        let common_proto = "syntax = \"proto3\";\npackage demo;\nmessage Meta { string id = 1; }\n";
-        let order_proto = "syntax = \"proto3\";\npackage demo.order;\nimport \"demo/common.proto\";\nmessage OrderReq { demo.Meta meta = 1; }\nmessage OrderResp { string status = 1; }\nservice OrderService { rpc CreateOrder(OrderReq) returns (OrderResp); }\n";
-        let csv_bytes = b"sku,price\nSKU-1,99\n".to_vec();
-        let attach_bytes = b"invoice-binary-content".to_vec();
+        let create_hits = Arc::new(AtomicUsize::new(0));
+        let push_hits = Arc::new(AtomicUsize::new(0));
 
-        let common_sha = format!("{:x}", Sha256::digest(common_proto.as_bytes()));
-        let order_sha = format!("{:x}", Sha256::digest(order_proto.as_bytes()));
-        let csv_sha = format!("{:x}", Sha256::digest(&csv_bytes));
-        let attach_sha = format!("{:x}", Sha256::digest(&attach_bytes));
-
-        let mut remote = sample_project_envelope("ecommerce-demo", "Ecommerce Demo");
-        remote.assets_manifest = vec![
-            simmock_protocol::AssetManifestEntry {
-                asset_key: "common-proto".to_string(),
-                kind: simmock_protocol::AssetKind::Proto,
-                relative_path: "demo/common.proto".to_string(),
-                sha256: common_sha.clone(),
-                size_bytes: common_proto.len() as u64,
-                mime_type: "text/plain; charset=utf-8".to_string(),
-            },
-            simmock_protocol::AssetManifestEntry {
-                asset_key: "order-proto".to_string(),
-                kind: simmock_protocol::AssetKind::Proto,
-                relative_path: "demo/order/order_service.proto".to_string(),
-                sha256: order_sha.clone(),
-                size_bytes: order_proto.len() as u64,
-                mime_type: "text/plain; charset=utf-8".to_string(),
-            },
-            simmock_protocol::AssetManifestEntry {
-                asset_key: "products-csv".to_string(),
-                kind: simmock_protocol::AssetKind::DatasetCsv,
-                relative_path: "data/products.csv".to_string(),
-                sha256: csv_sha.clone(),
-                size_bytes: csv_bytes.len() as u64,
-                mime_type: "text/csv; charset=utf-8".to_string(),
-            },
-            simmock_protocol::AssetManifestEntry {
-                asset_key: "invoice-file".to_string(),
-                kind: simmock_protocol::AssetKind::MockAttachment,
-                relative_path: "files/invoice.txt".to_string(),
-                sha256: attach_sha.clone(),
-                size_bytes: attach_bytes.len() as u64,
-                mime_type: "application/octet-stream".to_string(),
-            },
-        ];
-
-        let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
-        blobs.insert(common_sha.clone(), common_proto.as_bytes().to_vec());
-        blobs.insert(order_sha.clone(), order_proto.as_bytes().to_vec());
-        blobs.insert(csv_sha.clone(), csv_bytes.clone());
-        blobs.insert(attach_sha.clone(), attach_bytes.clone());
-        let blobs = Arc::new(blobs);
-        let blob_hits = Arc::new(AtomicUsize::new(0));
-        let remote_val = serde_json::to_value(&remote).expect("serialize remote");
-
-        let blobs_clone = Arc::clone(&blobs);
-        let hits_clone = Arc::clone(&blob_hits);
-        let (server_url, server_task) = spawn_raw_fake_server(move |method, uri, auth, _body| {
-            let blobs = Arc::clone(&blobs_clone);
-            let hits = Arc::clone(&hits_clone);
-            let remote_val = remote_val.clone();
+        let create_clone = Arc::clone(&create_hits);
+        let push_clone = Arc::clone(&push_hits);
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, _body| {
+            let creates = Arc::clone(&create_clone);
+            let pushes = Arc::clone(&push_clone);
             async move {
                 if method == Method::GET && uri == "/api/auth/me" {
                     return (
                         StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "user": { "id": "u1", "username": "dev" } }))
-                            .unwrap(),
-                    );
-                }
-                if method == Method::GET && uri == "/api/projects/ecommerce-demo/sync/pull" {
-                    assert_eq!(auth.as_deref(), Some("Bearer smu_pull_asset_tok"));
-                    return (
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "project": remote_val })).unwrap(),
-                    );
-                }
-                if method == Method::GET
-                    && uri.starts_with("/api/projects/ecommerce-demo/assets/blobs/")
-                {
-                    assert_eq!(auth.as_deref(), Some("Bearer smu_pull_asset_tok"));
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    let sha = uri
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default();
-                    if let Some(data) = blobs.get(sha) {
-                        return (StatusCode::OK, "application/octet-stream", data.clone());
-                    }
-                    return (
-                        StatusCode::NOT_FOUND,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "error": { "code": "server.not_found", "message_zh": "不存在", "message_en": "missing" } })).unwrap(),
-                    );
-                }
-                (StatusCode::NOT_FOUND, "application/json", b"{}".to_vec())
-            }
-        })
-        .await;
-
-        let mgr = ServerAuthManager::new();
-        mgr.login_token(
-            &db,
-            &vault,
-            TokenLoginRequest {
-                server_url,
-                token: "smu_pull_asset_tok".to_string(),
-                profile_name: Some("Asset Pull Test".to_string()),
-                project_code: None,
-                allow_insecure_http: true,
-            },
-        )
-        .await
-        .expect("login");
-
-        let pulled = mgr
-            .cloud_project_pull(&db, &vault, &storage_root, "ecommerce-demo")
-            .await
-            .expect("first pull");
-        assert_eq!(blob_hits.load(Ordering::SeqCst), 4);
-
-        let proj_root = storage_root.join(&pulled.record.relative_path);
-        let loaded = workspace_store::load_workspace(&proj_root).expect("load pulled workspace");
-        assert!(
-            loaded.parse_errors.is_empty(),
-            "expected zero parse_errors, got: {:?}",
-            loaded.parse_errors
-        );
-        assert_eq!(loaded.proto_sources.len(), 2);
-        assert_eq!(
-            fs::read(proj_root.join("data/products.csv")).expect("csv"),
-            csv_bytes
-        );
-        assert_eq!(
-            fs::read(proj_root.join("files/invoice.txt")).expect("attach"),
-            attach_bytes
-        );
-
-        // Compile pulled multi-file protos (including nested `import "demo/common.proto"`).
-        let registry = simmock_runner::grpc::DynamicProtoRegistry::from_proto_sources(
-            &["demo/order/order_service.proto"],
-            &loaded.proto_sources,
-        )
-        .expect("compile pulled protos");
-        assert!(registry
-            .resolve_method("demo.order.OrderService", Some("CreateOrder"))
-            .is_ok());
-
-        // Add local-only scenario, load plan, and local environment, then re-pull.
-        let mut with_local = loaded.project.clone();
-        with_local.environments.push(EnvironmentSpec {
-            slug: "my-local".to_string(),
-            name: "My Local".to_string(),
-            scope: EnvironmentScope::Local,
-            is_default: false,
-            variables: Vec::new(),
-        });
-        with_local.scenarios.push(simmock_protocol::ScenarioSpec {
-            id: "local-sc".to_string(),
-            name: "Local Scenario".to_string(),
-            description: String::new(),
-            variables: BTreeMap::new(),
-            setup_steps: Vec::new(),
-            main_steps: Vec::new(),
-            teardown_steps: Vec::new(),
-        });
-        with_local.load_plans.push(simmock_protocol::LoadPlanSpec {
-            id: "local-lp".to_string(),
-            name: "Local Load".to_string(),
-            scenario_id: "local-sc".to_string(),
-            target_env_slug: "my-local".to_string(),
-            profile: simmock_protocol::LoadProfileSpec {
-                mode: simmock_protocol::LoadProfileMode::Ramping,
-                max_vus: 1,
-                target_rps: Some(1),
-                duration_sec: Some(1),
-                stages: Vec::new(),
-            },
-            datasets: Vec::new(),
-            sla_rules: Vec::new(),
-            push_report_to_server: false,
-        });
-        workspace_store::save_workspace(&proj_root, &with_local, None).expect("save local items");
-
-        mgr.cloud_project_pull(&db, &vault, &storage_root, "ecommerce-demo")
-            .await
-            .expect("second pull");
-        assert_eq!(
-            blob_hits.load(Ordering::SeqCst),
-            4,
-            "matching SHA-256 blobs must not be re-downloaded"
-        );
-        let reloaded = workspace_store::load_workspace(&proj_root).expect("reload");
-        assert!(reloaded.project.scenarios.iter().any(|s| s.id == "local-sc"));
-        assert!(reloaded.project.load_plans.iter().any(|p| p.id == "local-lp"));
-        assert!(reloaded
-            .project
-            .environments
-            .iter()
-            .any(|e| e.slug == "my-local" && e.scope == EnvironmentScope::Local));
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn cloud_project_pull_rejects_corrupt_missing_and_managed_assets_safely() {
-        let (_dir, db, vault, storage_root) = setup_test_env().await;
-        let token = "smu_secret_err_check_999";
-        let expected_sha = format!("{:x}", Sha256::digest(b"valid-proto"));
-
-        let mode = Arc::new(Mutex::new("tampered"));
-        let mode_clone = Arc::clone(&mode);
-        let sha_clone = expected_sha.clone();
-        let (server_url, server_task) = spawn_raw_fake_server(move |method, uri, _auth, _body| {
-            let mode = Arc::clone(&mode_clone);
-            let expected_sha = sha_clone.clone();
-            async move {
-                if method == Method::GET && uri == "/api/auth/me" {
-                    return (
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "user": { "id": "u1", "username": "dev" } }))
-                            .unwrap(),
-                    );
-                }
-                if method == Method::GET && uri.ends_with("/sync/pull") {
-                    let cur = *mode.lock().unwrap();
-                    let rel = if cur == "managed" {
-                        "simmock.project.json"
-                    } else {
-                        "demo/bad.proto"
-                    };
-                    let mut proj = sample_project_envelope("bad-proj", "Bad Proj");
-                    proj.assets_manifest = vec![simmock_protocol::AssetManifestEntry {
-                        asset_key: "bad-proto".to_string(),
-                        kind: simmock_protocol::AssetKind::Proto,
-                        relative_path: rel.to_string(),
-                        sha256: expected_sha,
-                        size_bytes: 11,
-                        mime_type: "text/plain".to_string(),
-                    }];
-                    return (
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "project": proj })).unwrap(),
-                    );
-                }
-                if uri.contains("/assets/blobs/") {
-                    let cur = *mode.lock().unwrap();
-                    if cur == "missing" {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            "application/json",
-                            serde_json::to_vec(&json!({
-                                "error": {
-                                    "code": "server.not_found",
-                                    "message_zh": format!("missing {token}"),
-                                    "message_en": format!("missing {token}")
-                                }
-                            }))
-                            .unwrap(),
-                        );
-                    }
-                    return (
-                        StatusCode::OK,
-                        "application/octet-stream",
-                        b"tampered-bytes".to_vec(),
-                    );
-                }
-                (StatusCode::NOT_FOUND, "application/json", b"{}".to_vec())
-            }
-        })
-        .await;
-
-        let mgr = ServerAuthManager::new();
-        mgr.login_token(
-            &db,
-            &vault,
-            TokenLoginRequest {
-                server_url,
-                token: token.to_string(),
-                profile_name: Some("Err Test".to_string()),
-                project_code: None,
-                allow_insecure_http: true,
-            },
-        )
-        .await
-        .expect("login");
-
-        // 1. Tampered blob -> integrity error, file not materialized, DB not written.
-        let err_tampered = mgr
-            .cloud_project_pull(&db, &vault, &storage_root, "bad-proj")
-            .await
-            .err()
-            .expect("tampered blob must fail");
-        assert_eq!(err_tampered.code, "desktop.sync_asset_integrity_error");
-        assert!(!storage_root.join("projects/bad-proj/demo/bad.proto").exists());
-        assert!(db.list_mock_projects().await.unwrap().is_empty());
-
-        // 2. Missing blob (404) -> error scrubbed of token, DB still clean.
-        *mode.lock().unwrap() = "missing";
-        let err_missing = mgr
-            .cloud_project_pull(&db, &vault, &storage_root, "bad-proj")
-            .await
-            .err()
-            .expect("404 blob must fail");
-        assert!(!err_missing.message_zh.contains(token));
-        assert!(!err_missing.message_en.contains(token));
-        assert!(db.list_mock_projects().await.unwrap().is_empty());
-
-        // 3. Managed path (`simmock.project.json`) -> rejected before writing.
-        *mode.lock().unwrap() = "managed";
-        let err_managed = mgr
-            .cloud_project_pull(&db, &vault, &storage_root, "bad-proj")
-            .await
-            .err()
-            .expect("managed target path must fail");
-        assert_eq!(err_managed.code, "desktop.invalid_workspace_path");
-        assert!(db.list_mock_projects().await.unwrap().is_empty());
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn local_project_publish_uploads_missing_blobs_and_retries_idempotently() {
-        let (_dir, db, vault, storage_root) = setup_test_env().await;
-        let proto_bytes = b"syntax = \"proto3\";\npackage pubdemo;\nmessage Req {}\n".to_vec();
-        let proto_sha = format!("{:x}", Sha256::digest(&proto_bytes));
-
-        let proj_rel = "projects/pub-proj";
-        let proj_root = storage_root.join(proj_rel);
-        let mut proj = sample_project_envelope("pub-proj", "Pub Proj");
-        proj.assets_manifest = vec![simmock_protocol::AssetManifestEntry {
-            asset_key: "pub-proto".to_string(),
-            kind: simmock_protocol::AssetKind::Proto,
-            relative_path: "demo/pub.proto".to_string(),
-            sha256: proto_sha.clone(),
-            size_bytes: proto_bytes.len() as u64,
-            mime_type: "text/plain; charset=utf-8".to_string(),
-        }];
-        workspace_store::save_workspace(&proj_root, &proj, None).expect("save project");
-        fs::create_dir_all(proj_root.join("demo")).expect("mkdir demo");
-        fs::write(proj_root.join("demo/pub.proto"), &proto_bytes).expect("write proto");
-
-        let rec = MockProjectRecord {
-            id: "mp-pub-1".to_string(),
-            project_code: "pub-proj".to_string(),
-            name: "Pub Proj".to_string(),
-            relative_path: proj_rel.to_string(),
-            enabled: true,
-            standalone_port: None,
-            standalone_keep_prefix: true,
-            remote_server_url: None,
-            remote_project_id: None,
-            last_sync_hashes_json: "{}".to_string(),
-            updated_at: now_utc_rfc3339(),
-        };
-        db.upsert_mock_project(&rec).await.expect("seed project");
-
-        let put_attempts = Arc::new(AtomicUsize::new(0));
-        let uploaded_body = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let last_put_uri = Arc::new(Mutex::new(String::new()));
-        let push_conflict_strategies = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-
-        let expected_hashes = compute_project_entity_hashes(&proj, true).expect("hashes");
-        let pa = Arc::clone(&put_attempts);
-        let ub = Arc::clone(&uploaded_body);
-        let lpu = Arc::clone(&last_put_uri);
-        let pcs = Arc::clone(&push_conflict_strategies);
-        let sha_clone = proto_sha.clone();
-        let (server_url, server_task) = spawn_raw_fake_server(move |method, uri, _auth, body| {
-            let pa = Arc::clone(&pa);
-            let ub = Arc::clone(&ub);
-            let lpu = Arc::clone(&lpu);
-            let pcs = Arc::clone(&pcs);
-            let sha = sha_clone.clone();
-            let hashes = expected_hashes.clone();
-            async move {
-                if method == Method::GET && uri == "/api/auth/me" {
-                    return (
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "user": { "id": "u1", "username": "dev" } }))
-                            .unwrap(),
+                        json!({ "user": { "id": "u-guard", "username": "guard" } }),
                     );
                 }
                 if method == Method::POST && uri == "/api/projects" {
-                    return (
-                        StatusCode::CREATED,
-                        "application/json",
-                        serde_json::to_vec(&json!({ "project": { "id": "remote-pub-1", "code": "pub-proj" } }))
-                            .unwrap(),
-                    );
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::CREATED, json!({ "project": { "id": "unexpected" } }));
                 }
-                if method == Method::POST && uri == "/api/projects/remote-pub-1/sync/push" {
-                    let v: Value = serde_json::from_slice(&body).expect("push json");
-                    pcs.lock()
-                        .unwrap()
-                        .push(v.get("conflict_strategy").and_then(Value::as_str).map(str::to_string));
-                    return (
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&json!({
-                            "ok": true,
-                            "base_hashes": hashes,
-                            "missing_asset_blobs": [sha]
-                        }))
-                        .unwrap(),
-                    );
+                if method == Method::POST && uri.ends_with("/sync/push") {
+                    pushes.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::OK, json!({ "ok": true }));
                 }
-                if method == Method::PUT
-                    && uri.starts_with(&format!("/api/projects/remote-pub-1/assets/blobs/{sha}"))
-                {
-                    let n = pa.fetch_add(1, Ordering::SeqCst);
-                    *lpu.lock().unwrap() = uri;
-                    if n == 0 {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "application/json",
-                            serde_json::to_vec(&json!({ "error": { "code": "server.io", "message_zh": "临时故障", "message_en": "transient" } })).unwrap(),
-                        );
-                    }
-                    *ub.lock().unwrap() = body;
-                    return (StatusCode::OK, "application/json", b"{\"ok\":true}".to_vec());
-                }
-                (StatusCode::NOT_FOUND, "application/json", b"{}".to_vec())
+                (StatusCode::NOT_FOUND, json!({}))
             }
         })
         .await;
@@ -6270,41 +5512,627 @@ mod tests {
             &vault,
             TokenLoginRequest {
                 server_url: server_url.clone(),
-                token: "smu_pub_tok".to_string(),
-                profile_name: Some("Pub Test".to_string()),
+                token: "smu_guard_token".to_string(),
+                profile_name: Some("Guard Server".to_string()),
                 project_code: None,
-                allow_insecure_http: true,
+                allow_insecure_http: false,
             },
         )
         .await
         .expect("login");
 
-        // First publish succeeds on push, fails on transient blob PUT — binding & hashes must already be saved!
-        let first_err = mgr
-            .local_project_publish(&db, &vault, &storage_root, "mp-pub-1")
+        let local_dir = storage_root.join("projects/linked-empty");
+        workspace_store::save_workspace_with_options(
+            &local_dir,
+            &sample_project_envelope("linked-empty", "Linked Empty"),
+            None,
+            true,
+            None,
+            false,
+        )
+        .expect("save linked-empty");
+        let rec = db
+            .upsert_mock_project(&MockProjectRecord {
+                id: "local-linked-empty".to_string(),
+                project_code: "linked-empty".to_string(),
+                name: "Linked Empty".to_string(),
+                relative_path: "projects/linked-empty".to_string(),
+                storage_root: storage_root.to_string_lossy().into_owned(),
+                local_route_slug: "linked-empty".to_string(),
+                enabled: true,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                sort_order: 0,
+                remote_server_url: Some(server_url),
+                remote_project_id: Some("remote-existing-uuid".to_string()),
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: now_utc_rfc3339(),
+            })
             .await
-            .expect_err("first transient PUT failure must surface");
-        assert_eq!(first_err.code, "server.io");
-        let after_first = db.get_mock_project("mp-pub-1").await.unwrap().unwrap();
-        assert_eq!(after_first.remote_project_id.as_deref(), Some("remote-pub-1"));
-        assert!(after_first.last_sync_hashes_json.contains("asset:pub-proto"));
+            .expect("insert linked-empty");
 
-        // Retry publish resumes idempotently without re-creating project or forcing conflict_strategy.
-        let published = mgr
-            .local_project_publish(&db, &vault, &storage_root, "mp-pub-1")
+        let err = mgr
+            .local_project_publish(&db, &vault, &storage_root, &rec.id)
             .await
-            .expect("retry publish should upload blob and succeed");
-        assert_eq!(published.remote_project_id.as_deref(), Some("remote-pub-1"));
-        assert_eq!(put_attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(*uploaded_body.lock().unwrap(), proto_bytes);
-        assert!(last_put_uri
-            .lock()
-            .unwrap()
-            .contains("mime_type=text%2Fplain%3B+charset%3Dutf-8"));
-        let strategies = push_conflict_strategies.lock().unwrap().clone();
-        assert_eq!(strategies, vec![Some("force_local".to_string()), None]);
+            .expect_err("must reject empty baseline for existing remote project");
+        assert_eq!(err.code, "desktop.sync_baseline_missing");
+        assert_eq!(create_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(push_hits.load(Ordering::SeqCst), 0);
 
         server_task.abort();
     }
 
+    #[tokio::test]
+    async fn personal_sync_commit_push_parses_409_confirm_deletes_and_forwards_flags() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_bodies);
+
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, body| {
+            let bodies = Arc::clone(&seen_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-del", "username": "deleter" } }),
+                    );
+                }
+                if method == Method::GET && uri == "/api/health" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "ok": true, "personal_sync_protocol": "incremental-1" }),
+                    );
+                }
+                if method == Method::POST && uri == "/api/personal/sync/push" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let confirmed_replace = v
+                        .get("confirm_replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let count = {
+                        let mut guard = bodies.lock().expect("lock");
+                        guard.push(v.clone());
+                        guard.len()
+                    };
+                    if count == 1 {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": {
+                                    "code": "server.sync_confirm_deletes_required",
+                                    "message_zh": "需要确认删除云端实体",
+                                    "message_en": "Confirmation required before deleting remote entities"
+                                },
+                                "pending_delete_keys": ["request:a", "env:old"]
+                            }),
+                        );
+                    }
+                    if count == 2 {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "error": {
+                                    "code": "server.sync_confirm_replace_required",
+                                    "message_zh": "需要确认替换云端空间",
+                                    "message_en": "Confirmation required before replacing remote space",
+                                    "pending_delete_keys": ["bank_set:legacy"]
+                                }
+                            }),
+                        );
+                    }
+                    assert!(confirmed_replace);
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "space": {
+                                "requests": [],
+                                "environments": [],
+                                "bank": { "datasources": [], "sets": [] },
+                                "updated_at": "2026-12-28T00:00:00Z"
+                            },
+                            "base_hashes": { "bank_set:global": "abc" },
+                            "revision": "rev-after-confirm"
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        mgr.login_token(
+            &db,
+            &vault,
+            TokenLoginRequest {
+                server_url,
+                token: "smu_confirm_token".to_string(),
+                profile_name: Some("Confirm Server".to_string()),
+                project_code: None,
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .expect("login");
+
+        let out1 = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: Some("fail".to_string()),
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("409 confirm_deletes returns structured outcome");
+        assert!(!out1.synced);
+        assert!(out1.confirm_required);
+        assert_eq!(
+            out1.confirm_code.as_deref(),
+            Some("server.sync_confirm_deletes_required")
+        );
+        assert_eq!(out1.pending_delete_keys, vec!["request:a", "env:old"]);
+
+        let out2 = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: Some("fail".to_string()),
+                    confirm_deletes: true,
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("409 confirm_replace returns structured outcome");
+        assert!(!out2.synced);
+        assert!(out2.confirm_required);
+        assert_eq!(
+            out2.confirm_code.as_deref(),
+            Some("server.sync_confirm_replace_required")
+        );
+        assert_eq!(out2.pending_delete_keys, vec!["bank_set:legacy"]);
+
+        let out3 = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    conflict_strategy: Some("fail".to_string()),
+                    confirm_replace: true,
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("confirmed replace succeeds");
+        assert!(out3.synced);
+        assert!(!out3.confirm_required);
+        assert_eq!(out3.revision.as_deref(), Some("rev-after-confirm"));
+
+        let recorded = seen_bodies.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].get("confirm_replace").is_none());
+        assert!(recorded[1].get("confirm_replace").is_none());
+        assert_eq!(recorded[2]["confirm_replace"], json!(true));
+        assert!(recorded[0].get("upserts").is_some());
+        assert!(recorded[0].get("deletes").is_some());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn personal_sync_apply_pull_protects_local_scope_keeps_unpushed_and_handles_tombstones_and_conflicts()
+    {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+
+        // Seed local personal env (scope=local must NEVER be overwritten/deleted),
+        // an unpushed local request, a previously synced request (to be deleted by tombstone),
+        // and a previously synced request (whose local binary_file_path must survive pull update).
+        crate::personal_domain::save_personal_env(
+            &storage_root,
+            EnvironmentSpec {
+                slug: "machine-private".to_string(),
+                name: "Private Local".to_string(),
+                scope: EnvironmentScope::Local,
+                is_default: false,
+                variables: vec![EnvVariableSpec {
+                    key: "LOCAL_PORT".to_string(),
+                    default_value: Some("9999".to_string()),
+                    is_secret: false,
+                    description: String::new(),
+                }],
+            },
+        )
+        .expect("save local env");
+
+        let make_req = |id: &str, name: &str, method: &str, url: &str, bin: &str| {
+            workspace_store::SavedRequestSpec {
+                id: id.to_string(),
+                name: name.to_string(),
+                directory_path: String::new(),
+                sort_order: 0,
+                protocol: ProtocolKind::Http,
+                method: method.to_string(),
+                url: url.to_string(),
+                params: Vec::new(),
+                path_params: Vec::new(),
+                headers: Vec::new(),
+                disabled_auto_headers: Vec::new(),
+                body_mode: RequestBodyMode::None,
+                body_text: String::new(),
+                multipart_fields: Vec::new(),
+                binary_file_path: bin.to_string(),
+                auth: RequestAuthSpec::default(),
+                graphql_query: String::new(),
+                graphql_variables: String::new(),
+                graphql_operation_name: String::new(),
+                grpc_service: String::new(),
+                grpc_method: String::new(),
+                grpc_call_type: GrpcCallType::Unary,
+                grpc_message_json: String::new(),
+                grpc_metadata: Vec::new(),
+                ws_send_text: String::new(),
+                ws_frame_type: WsFrameType::Text,
+                assertions: Vec::new(),
+                extract_rules: Vec::new(),
+                pre_steps: Vec::new(),
+                post_steps: Vec::new(),
+                settings: RequestSettingsSpec::default(),
+                description: String::new(),
+            }
+        };
+        let unpushed_req =
+            make_req("req-local-new", "Local Only", "GET", "http://127.0.0.1:8080/local", "");
+        let to_tombstone_req =
+            make_req("req-tombstone", "Old Synced", "GET", "https://api.example.com/old", "");
+        let to_update_req = make_req(
+            "req-update",
+            "Update V1",
+            "POST",
+            "https://api.example.com/gql",
+            "/local/private/upload.bin",
+        );
+        workspace_store::save_workspace_requests(
+            &storage_root,
+            &[unpushed_req.clone(), to_tombstone_req.clone(), to_update_req.clone()],
+            &[],
+            None,
+            false,
+        )
+        .expect("save initial local reqs");
+
+        // Compute base hashes matching the two previously-synced requests.
+        let (local_initial, _) = load_personal_space_strict(&storage_root).expect("load local");
+        let mut initial_clean = local_initial.clone();
+        initial_clean
+            .requests
+            .retain(|r| r.id == "req-tombstone" || r.id == "req-update");
+        initial_clean
+            .environments
+            .retain(|e| e.scope != EnvironmentScope::Local);
+        sanitize_personal_space_for_sync(&mut initial_clean);
+        let base_hashes = compute_personal_entity_hashes(&initial_clean).expect("base hashes");
+
+        let mut remote_update = initial_clean
+            .requests
+            .iter()
+            .find(|r| r.id == "req-update")
+            .cloned()
+            .unwrap();
+        remote_update.name = "Update V2".to_string();
+        remote_update.graphql_query = Some("query { viewer { id } }".to_string());
+        remote_update.graphql_variables = Some(json!({ "a": 1 }));
+
+        let remote_space = Arc::new(Mutex::new(PersonalSpaceEnvelope {
+            requests: vec![remote_update.clone()],
+            environments: vec![EnvironmentSpec {
+                slug: "cloud-dev".to_string(),
+                name: "Cloud Dev".to_string(),
+                scope: EnvironmentScope::Server,
+                is_default: false,
+                variables: vec![EnvVariableSpec {
+                    key: "API_TOKEN".to_string(),
+                    default_value: Some("SHOULD_NOT_BE_WRITTEN".to_string()),
+                    is_secret: true,
+                    description: String::new(),
+                }],
+            }],
+            bank: BankSpec::default(),
+            updated_at: "2026-12-28T01:00:00Z".to_string(),
+        }));
+        let remote_deleted = Arc::new(Mutex::new(vec!["request:req-tombstone".to_string()]));
+        let rs_clone = Arc::clone(&remote_space);
+        let del_clone = Arc::clone(&remote_deleted);
+
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, _body| {
+            let rs = Arc::clone(&rs_clone);
+            let del = Arc::clone(&del_clone);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-pull", "username": "puller" } }),
+                    );
+                }
+                if method == Method::GET && uri == "/api/personal/sync" {
+                    let mut space = rs.lock().expect("lock").clone();
+                    // Strip secret value so remote passes zero-secret validation.
+                    for e in &mut space.environments {
+                        for v in &mut e.variables {
+                            if v.is_secret {
+                                v.default_value = None;
+                            }
+                        }
+                    }
+                    let tombstones = del.lock().expect("lock").clone();
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "space": space,
+                            "base_hashes": {},
+                            "deleted_entity_keys": tombstones,
+                            "revision": 7
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        let profile = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url,
+                    token: "smu_pull_apply_tok".to_string(),
+                    profile_name: Some("Pull Server".to_string()),
+                    project_code: None,
+                    allow_insecure_http: false,
+                },
+            )
+            .await
+            .expect("login");
+
+        db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: storage_root.to_string_lossy().into_owned(),
+            profile_id: profile.id.clone(),
+            last_sync_hashes_json: serde_json::to_string(&base_hashes).unwrap(),
+            last_revision: Some(3),
+            last_synced_at: Some(now_utc_rfc3339()),
+            updated_at: now_utc_rfc3339(),
+        })
+        .await
+        .expect("seed baseline");
+
+        let pulled = mgr
+            .personal_sync_apply_pull(&db, &vault, &storage_root)
+            .await
+            .expect("apply pull succeeds");
+        assert!(pulled.applied);
+        assert!(pulled.conflicts.is_empty());
+        assert_eq!(pulled.revision.as_deref(), Some("7"));
+        assert!(pulled
+            .applied_deletes
+            .contains(&"request:req-tombstone".to_string()));
+        assert!(pulled
+            .applied_upserts
+            .contains(&"request:req-update".to_string()));
+        assert!(pulled.applied_upserts.contains(&"env:cloud-dev".to_string()));
+
+        // Verify disk state: local env kept, unpushed request kept, tombstone deleted,
+        // binary_file_path preserved and non-HTTP graphql fields applied!
+        let reqs_after = crate::personal_domain::list_personal_requests(&storage_root)
+            .expect("list requests")
+            .requests;
+        assert!(reqs_after.iter().any(|r| r.id == "req-local-new"));
+        assert!(!reqs_after.iter().any(|r| r.id == "req-tombstone"));
+        let updated = reqs_after
+            .iter()
+            .find(|r| r.id == "req-update")
+            .expect("req-update kept");
+        assert_eq!(updated.name, "Update V2");
+        assert_eq!(updated.binary_file_path, "/local/private/upload.bin");
+        assert_eq!(updated.graphql_query, "query { viewer { id } }");
+        assert_eq!(
+            serde_json::from_str::<Value>(&updated.graphql_variables).unwrap(),
+            json!({ "a": 1 })
+        );
+
+        let envs_after = crate::personal_domain::list_personal_envs(&storage_root)
+            .expect("list envs")
+            .environments;
+        assert!(envs_after
+            .iter()
+            .any(|e| e.slug == "machine-private" && e.scope == EnvironmentScope::Local));
+        let cloud_dev = envs_after
+            .iter()
+            .find(|e| e.slug == "cloud-dev")
+            .expect("cloud-dev applied");
+        assert_eq!(cloud_dev.variables[0].default_value, None);
+
+        let st_after = db
+            .get_personal_sync_state(&profile.id)
+            .await
+            .expect("get state")
+            .expect("state exists");
+        assert_eq!(st_after.last_revision, Some(7));
+
+        // Now diverge both local and remote on req-update -> conflict, baseline must NOT advance!
+        let mut local_div = updated.clone();
+        local_div.name = "Update Local Edit".to_string();
+        workspace_store::save_single_request_file(&storage_root, &local_div, None)
+            .expect("save local edit");
+        {
+            let mut guard = remote_space.lock().expect("lock");
+            guard.requests[0].name = "Update Remote Edit".to_string();
+        }
+        remote_deleted.lock().expect("lock").clear();
+
+        let conflict = mgr
+            .personal_sync_apply_pull(&db, &vault, &storage_root)
+            .await
+            .expect("conflict pull returns structured response");
+        assert!(!conflict.applied);
+        assert!(conflict.conflicts.contains(&"request:req-update".to_string()));
+        let st_conflict = db
+            .get_personal_sync_state(&profile.id)
+            .await
+            .expect("get state")
+            .expect("state exists");
+        assert_eq!(st_conflict.last_sync_hashes_json, st_after.last_sync_hashes_json);
+        let reqs_still = crate::personal_domain::list_personal_requests(&storage_root)
+            .expect("list requests")
+            .requests;
+        assert_eq!(
+            reqs_still.iter().find(|r| r.id == "req-update").unwrap().name,
+            "Update Local Edit"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn personal_sync_incremental_push_checks_health_protocol_and_gates_bulk_deletes() {
+        let (_dir, db, vault, storage_root) = setup_test_env().await;
+        let proto_flag = Arc::new(Mutex::new(Some("legacy-0".to_string())));
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let pf = Arc::clone(&proto_flag);
+        let cap = Arc::clone(&captured);
+
+        let (server_url, server_task) = spawn_fake_server(move |method, uri, _auth, body| {
+            let pf = Arc::clone(&pf);
+            let cap = Arc::clone(&cap);
+            async move {
+                if method == Method::GET && uri == "/api/auth/me" {
+                    return (
+                        StatusCode::OK,
+                        json!({ "user": { "id": "u-inc", "username": "inc" } }),
+                    );
+                }
+                if method == Method::GET && uri == "/api/health" {
+                    let p = pf.lock().expect("lock").clone();
+                    return match p {
+                        Some(val) => (
+                            StatusCode::OK,
+                            json!({ "ok": true, "personal_sync_protocol": val }),
+                        ),
+                        None => (StatusCode::OK, json!({ "ok": true })),
+                    };
+                }
+                if method == Method::POST && uri == "/api/personal/sync/push" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    cap.lock().expect("lock").push(v);
+                    return (
+                        StatusCode::OK,
+                        json!({
+                            "space": {
+                                "requests": [],
+                                "environments": [],
+                                "bank": { "datasources": [], "sets": [] },
+                                "updated_at": "2026-12-28T02:00:00Z"
+                            },
+                            "base_hashes": {},
+                            "revision": 5
+                        }),
+                    );
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
+        .await;
+
+        let mgr = ServerAuthManager::new();
+        let profile = mgr
+            .login_token(
+                &db,
+                &vault,
+                TokenLoginRequest {
+                    server_url,
+                    token: "smu_inc_tok".to_string(),
+                    profile_name: Some("Inc Server".to_string()),
+                    project_code: None,
+                    allow_insecure_http: false,
+                },
+            )
+            .await
+            .expect("login");
+
+        // Old or missing protocol header must abort before pushing.
+        let err = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest::default(),
+            )
+            .await
+            .expect_err("old protocol must be rejected");
+        assert_eq!(err.code, "desktop.sync_protocol_unsupported");
+        assert!(captured.lock().unwrap().is_empty());
+
+        *proto_flag.lock().expect("lock") = Some("incremental-1".to_string());
+
+        // Seed baseline with 2 synced requests, keep neither locally -> 100% delete triggers local gate!
+        let mut base = BTreeMap::new();
+        base.insert("request:del-1".to_string(), "hash1".to_string());
+        base.insert("request:del-2".to_string(), "hash2".to_string());
+        db.upsert_personal_sync_state(&PersonalSyncStateRecord {
+            storage_root: storage_root.to_string_lossy().into_owned(),
+            profile_id: profile.id.clone(),
+            last_sync_hashes_json: serde_json::to_string(&base).unwrap(),
+            last_revision: Some(4),
+            last_synced_at: Some(now_utc_rfc3339()),
+            updated_at: now_utc_rfc3339(),
+        })
+        .await
+        .expect("seed base");
+
+        let gated = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest::default(),
+            )
+            .await
+            .expect("bulk delete gated locally");
+        assert!(!gated.synced);
+        assert!(gated.confirm_required);
+        assert_eq!(
+            gated.confirm_code.as_deref(),
+            Some("desktop.sync_confirm_deletes_required")
+        );
+        assert_eq!(gated.pending_delete_keys.len(), 2);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // Confirming deletes proceeds and sends exact incremental deletes + base_revision.
+        let ok = mgr
+            .personal_sync_commit_push(
+                &db,
+                &vault,
+                &storage_root,
+                PersonalSyncPushRequest {
+                    confirm_deletes: true,
+                    ..PersonalSyncPushRequest::default()
+                },
+            )
+            .await
+            .expect("confirmed incremental push succeeds");
+        assert!(ok.synced);
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["base_revision"], json!(4));
+        assert!(sent[0].get("space").is_none());
+        let dels = sent[0]["deletes"].as_array().unwrap();
+        assert_eq!(dels.len(), 2);
+
+        server_task.abort();
+    }
 }

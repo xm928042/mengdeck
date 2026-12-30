@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
-use regex::Regex;
 use serde_json::{json, Value};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
@@ -286,7 +285,7 @@ impl CaptureStore {
             .filter(|s| !s.is_empty());
         let regex_filter = if filter.is_regex {
             if let Some(pat) = kw {
-                Some(Regex::new(pat).map_err(|err| {
+                Some(crate::capture::compile_bounded_regex(pat).map_err(|err| {
                     DesktopHostError::new(
                         "capture.invalid_filter_regex",
                         format!("过滤正则无效：{err}"),
@@ -1167,7 +1166,7 @@ impl CaptureStore {
                 .filter(|s| !s.is_empty());
             let compiled_regex = if eff_filter.is_regex {
                 match keyword {
-                    Some(kw) => Some(regex::Regex::new(kw).map_err(|err| {
+                    Some(kw) => Some(crate::capture::compile_bounded_regex(kw).map_err(|err| {
                         DesktopHostError::new(
                             "capture.invalid_filter_regex",
                             format!("过滤正则无效：{err}"),

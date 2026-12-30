@@ -4395,6 +4395,7 @@ mod tests {
         let mut cert_resp = String::new();
         direct_stream.read_to_string(&mut cert_resp).await.unwrap();
         assert!(cert_resp.contains("200 OK") && cert_resp.contains("BEGIN CERTIFICATE"));
+        assert!(cert_resp.contains("mengdeck-root-ca.crt"));
 
         // 1b. Absolute-form request for non-self host on same port number must NOT be hijacked as /cert page.
         // We point a request at a non-loopback host with own_port (192.0.2.1:<proxy_port>): proxy must attempt

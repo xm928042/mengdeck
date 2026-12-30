@@ -2695,6 +2695,17 @@ watch(
   },
 )
 
+async function handleConfirmDismissStaleProxy(): Promise<void> {
+  const confirmed = await workbench.requestConfirm({
+    title: t('capture.sysProxy.dismissStaleConfirmTitle'),
+    message: t('capture.sysProxy.dismissStaleConfirmMsg'),
+    confirmText: t('capture.sysProxy.dismissStaleConfirmBtn'),
+    tone: 'danger',
+  })
+  if (!confirmed) return
+  await capture.dismissStaleProxy()
+}
+
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeMenus)
   document.removeEventListener('keydown', handleKeyDown)
@@ -2713,6 +2724,32 @@ onBeforeUnmount(() => {
 
 <template>
   <section ref="captureShellRef" class="capture-shell" data-testid="traffic-capture-workbench">
+    <!-- Leftover Crash Proxy Recovery Banner -->
+    <div v-if="capture.status.stale_proxy_snapshot" class="stale-banner" role="alert">
+      <div class="stale-copy">
+        <AlertTriangle :size="15" aria-hidden="true" />
+        <div class="stale-text">
+          <strong>{{ t('capture.sysProxy.staleBannerTitle') }}</strong>
+          <span>
+            {{
+              t('capture.sysProxy.staleBannerDesc', {
+                port: capture.status.stale_proxy_snapshot.captured_port,
+                scope: capture.status.stale_proxy_snapshot.service_or_scope,
+              })
+            }}
+          </span>
+        </div>
+      </div>
+      <div class="stale-actions">
+        <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" @click="capture.restoreStaleProxy()">
+          {{ t('capture.sysProxy.restoreNow') }}
+        </button>
+        <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" data-testid="capture-dismiss-stale-btn" @click="handleConfirmDismissStaleProxy">
+          {{ t('capture.sysProxy.dismissStale') }}
+        </button>
+      </div>
+    </div>
+
     <!-- Layer 1: Primary Control Bar (2 structured rows) -->
     <header class="cap-toolbar">
       <div class="cap-toolbar-row">

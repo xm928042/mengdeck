@@ -32,6 +32,8 @@ import AssertionsEditor from '../api/AssertionsEditor.vue'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useScenariosStore } from '../../stores/scenarios.ts'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -62,6 +64,36 @@ import {
 } from '../../utils/scenarioDraft.ts'
 
 const { t } = useI18n()
+const mockProjects = useMockProjectsStore()
+const storage = useStorageStore()
+const selectedTargetProjectId = ref<string>('')
+const bindingProject = ref(false)
+const bindProjectError = ref('')
+
+const targetProjectOptions = computed<SmSelectOption[]>(() =>
+  mockProjects.projects.map((p) => ({
+    value: p.record.id,
+    label: `${p.record.name || p.record.project_code} (${p.record.project_code})`,
+  })),
+)
+
+async function handleBindTargetProject(): Promise<void> {
+  const id = selectedTargetProjectId.value || mockProjects.projects[0]?.record.id
+  const proj = mockProjects.projects.find((p) => p.record.id === id)
+  if (!proj) return
+  bindingProject.value = true
+  bindProjectError.value = ''
+  try {
+    const snap = await workspace.openMockProjectFolder(storage.root, proj.record.relative_path)
+    if (snap) {
+      mockProjects.editingProjectId = proj.record.id
+    } else if (workspace.lastError) {
+      bindProjectError.value = formatHostError(workspace.lastError, workbench.locale)
+    }
+  } finally {
+    bindingProject.value = false
+  }
+}
 
 const scenarioEnvOptions = computed<SmSelectOption[]>(() => [
   { value: '', label: activeEnvOptionLabel.value },
@@ -1375,21 +1407,43 @@ function stepKindLabel(kind: ScenarioStepKind): string {
 
 <template>
   <section class="sm-scenario-pane" data-testid="scenario-workbench-pane">
-    <!-- No-Workspace Empty State -->
+    <!-- Select Target Mock Project (D-01: Scenarios stay project-scoped) -->
     <div v-if="!workspace.activeWorkspaceId" class="scenario-empty-wrap">
-      <div class="sm-empty-state scenario-empty-card">
+      <div class="sm-empty-state scenario-empty-card" data-testid="scenario-project-picker">
         <GitBranch :size="26" class="scenario-accent-icon" />
-        <h2 class="scenario-empty-title">{{ t('scenarios.noWorkspaceTitle') }}</h2>
-        <p class="scenario-empty-desc">{{ t('scenarios.noWorkspaceDesc') }}</p>
-        <button
-          type="button"
-          class="sm-btn sm-btn--primary"
-          data-testid="scenario-back-collections-btn"
-          @click="workbench.setActiveModule('api_caller')"
-        >
-          <ArrowLeft :size="14" />
-          <span>{{ t('scenarios.backToCollections') }}</span>
-        </button>
+        <h2 class="scenario-empty-title">{{ t('scenarios.selectProjectTitle') }}</h2>
+        <p class="scenario-empty-desc">{{ t('scenarios.selectProjectDesc') }}</p>
+        <template v-if="mockProjects.projects.length > 0">
+          <div class="inline-control-row" style="width: 100%; max-width: 360px; justify-content: center;">
+            <SmSelect
+              v-model="selectedTargetProjectId"
+              :options="targetProjectOptions"
+              :placeholder="t('scenarios.selectProjectPlaceholder')"
+              data-testid="scenario-project-select"
+            />
+            <button
+              type="button"
+              class="sm-btn sm-btn--primary"
+              :disabled="bindingProject"
+              data-testid="scenario-project-bind-btn"
+              @click="handleBindTargetProject"
+            >
+              <span>{{ t('scenarios.openProjectBtn') }}</span>
+            </button>
+          </div>
+          <p v-if="bindProjectError" class="sm-alert sm-alert--danger" role="alert">{{ bindProjectError }}</p>
+        </template>
+        <template v-else>
+          <p class="scenario-empty-desc">{{ t('scenarios.selectProjectEmpty') }}</p>
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary"
+            data-testid="scenario-go-mock-hub-btn"
+            @click="mockProjects.backToHub(); workbench.setActiveModule('mock_service')"
+          >
+            <span>{{ t('scenarios.goMockHubBtn') }}</span>
+          </button>
+        </template>
       </div>
     </div>
 

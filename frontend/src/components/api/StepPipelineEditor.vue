@@ -83,7 +83,7 @@ const STEP_KINDS: Array<{ kind: ScenarioStepKind; labelKey: string }> = [
   { kind: 'delay', labelKey: 'api.stepKindDelay' },
 ]
 
-const EXTRACT_SOURCES = ['body', 'header', 'status', 'result'] as const
+const EXTRACT_SOURCES = ['jsonpath', 'header', 'regex', 'body', 'status', 'latency_ms'] as const
 
 const stepKindOptions = computed<SmSelectOption[]>(() =>
   STEP_KINDS.map((item) => ({
@@ -192,7 +192,7 @@ function handleChangeKind(index: number, kind: ScenarioStepKind): void {
 function handleAddExtract(stepIndex: number): void {
   mutateStep(stepIndex, (step) => {
     const list: ExtractRuleSpec[] = step.extract ? [...step.extract] : []
-    list.push({ var: '', source: 'body', expr: '$.data', target_set_slug: null })
+    list.push({ var: '', source: 'jsonpath', expr: '$.data', target_set_slug: null })
     step.extract = list
   })
 }

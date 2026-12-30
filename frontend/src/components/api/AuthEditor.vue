@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AlertTriangle, KeyRound, ShieldCheck } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
 import { useNotificationsStore } from '../../stores/notifications.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
+import { useStorageStore } from '../../stores/storage.ts'
+import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { ApiKeyLocation, RequestAuthKind, RequestAuthSpec } from '../../types/host.ts'
 import { detectSuspectedPlaintextSecret } from '../../utils/httpDebugHelpers.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
@@ -21,6 +24,11 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const notifications = useNotificationsStore()
+const domainContext = useDomainContextStore()
+const storage = useStorageStore()
+const workspace = useWorkspaceStore()
+const notice = ref('')
+const noticeIsWarn = ref(false)
 
 const authKindOptions = computed<SmSelectOption[]>(() => [
   { value: 'none', label: t('api.authNone') },
@@ -64,17 +72,30 @@ async function handleStoreSecretInKeyring(): Promise<void> {
       : field === 'password'
         ? 'AUTH_BASIC_PASSWORD'
         : 'AUTH_API_KEY'
-  const scope = props.envSlug?.trim() ? `env/${props.envSlug.trim()}` : 'debug-auth'
+  const isPersonal = domainContext.isPersonal || !workspace.activeWorkspaceId
   try {
-    await hostClient.secretSet(scope, keyName, rawValue)
-    updateAuth({ [field]: `\${vars.${keyName}}` } as Partial<RequestAuthSpec>)
-    notifications.notify({
-      level: 'success',
-      source: 'api',
-      title: t('api.authStoredInKeyring'),
+    const res = await hostClient.authSecretStoreAndBind({
+      domain: isPersonal ? 'personal' : 'project',
+      workspace_id: isPersonal ? null : workspace.activeWorkspaceId,
+      env_slug: props.envSlug?.trim() || (isPersonal ? storage.activePersonalEnvSlug : workspace.activeEnvSlug) || null,
+      preferred_key: keyName,
+      secret_value: rawValue,
+      description: `Bound from AuthEditor (${props.modelValue.kind})`,
     })
-  } catch {
-    // Non-fatal in preview environments without OS keyring.
+    updateAuth({ [field]: res.expression } as Partial<RequestAuthSpec>)
+    if (isPersonal) {
+      await storage.refreshPersonalEnvs()
+    } else if (workspace.activeWorkspaceId) {
+      await workspace.selectWorkspace(workspace.activeWorkspaceId)
+    }
+    noticeIsWarn.value = false
+    notice.value = t('api.authStoredInKeyring')
+    setTimeout(() => {
+      notice.value = ''
+    }, 3000)
+  } catch (err: unknown) {
+    noticeIsWarn.value = true
+    notice.value = err instanceof Error ? err.message : String(err)
   }
 }
 </script>
@@ -185,6 +206,11 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           <span>{{ t('api.authStoreInKeyring') }}</span>
         </button>
       </div>
+    </div>
+
+    <div v-if="notice" class="sm-alert" :class="noticeIsWarn ? 'sm-alert--warning' : 'sm-alert--success'">
+      <ShieldCheck :size="14" />
+      <span>{{ notice }}</span>
     </div>
   </div>
 </template>

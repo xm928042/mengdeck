@@ -35,6 +35,7 @@ import {
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useNotificationsStore } from '../../stores/notifications.ts'
 import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import {
@@ -103,6 +104,7 @@ const effectiveEnvSlug = computed(() =>
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const domainContext = useDomainContextStore()
 const undoHistory = useUndoHistoryStore()
 const pendingDiscreteLabelKey = ref<string | null>(null)
 
@@ -707,6 +709,10 @@ async function handleSend(): Promise<void> {
   const tab = activeTab.value
   const state = debugState.value
   if (!tab || !state) return
+  const isPersonal = domainContext.isPersonal || !workspace.activeWorkspaceId
+  const targetDomain: 'personal' | 'project' = isPersonal ? 'personal' : 'project'
+  const targetWorkspaceId = isPersonal ? null : workspace.activeWorkspaceId
+  const targetEnvSlug = isPersonal ? storage.activePersonalEnvSlug : workspace.activeEnvSlug
   if (state.protocol === 'websocket') {
     if (state.wsStatus === 'connected') {
       await debug.sendWebSocketFrame(tab.id, workspace.activeWorkspaceId, effectiveEnvSlug.value)
@@ -716,12 +722,25 @@ async function handleSend(): Promise<void> {
     return
   }
   if (state.running) return
-  await debug.executeActiveProtocol(
+  const persistedMutations = await debug.executeActiveProtocol(
     tab.id,
     workspace.activeWorkspaceId,
     effectiveEnvSlug.value,
     activeAssertions.value,
+    {
+      domain: targetDomain,
+      preSteps: activePreSteps.value,
+      postSteps: activePostSteps.value,
+    },
   )
+  if (persistedMutations.length > 0) {
+    if (isPersonal) {
+      await bank.refreshPersonalSets()
+    } else if (workspace.activeWorkspaceId && !workspace.isDirty) {
+      void workspace.selectWorkspace(workspace.activeWorkspaceId)
+    }
+    showToast('success', t('api.persistedMutationsToast', { n: persistedMutations.length }))
+  }
   const applied = state.httpResult?.extracted_vars?.filter((v) => v.applied) ?? []
   if (applied.length > 0 && workspace.activeWorkspaceId) {
     if (applied.some((v) => v.save_as_secret) && effectiveEnvSlug.value) {

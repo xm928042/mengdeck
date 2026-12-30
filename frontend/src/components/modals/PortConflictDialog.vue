@@ -112,6 +112,18 @@ async function handleStartWithAutoPort(): Promise<void> {
   }
 }
 
+async function handleSuggestPort(): Promise<void> {
+  const session = activeSession.value
+  if (!session || retrying.value) return
+  localError.value = ''
+  try {
+    const freePort = await hostClient.suggestAvailablePort(session.port >= 1024 ? session.port : 9001)
+    newPortInput.value = String(freePort)
+  } catch (err: unknown) {
+    localError.value = formatHostError(err, workbench.locale)
+  }
+}
+
 function handleDismiss(): void {
   if (retrying.value) return
   localError.value = ''
@@ -195,6 +207,16 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="sm-modal-footer conflict-footer">
+          <button
+            type="button"
+            class="sm-btn"
+            :disabled="retrying"
+            data-testid="port-conflict-suggest-btn"
+            @click="handleSuggestPort"
+          >
+            <span>{{ t('mockHub.suggestPortBtn') }}</span>
+          </button>
+
           <button
             type="button"
             class="sm-btn"

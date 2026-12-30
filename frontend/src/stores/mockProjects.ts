@@ -6,12 +6,15 @@ import type {
   DesktopHostError,
   MockProjectCreateParams,
   MockProjectSummary,
+  MockProjectSyncStatus,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
 import {
   buildMockHubEntries,
+  filterMockHubEntries,
   resolveEditingProjectIdForWorkspace,
   type MockHubEntry,
+  type MockHubSourceFilter,
 } from '../utils/mockHub.ts'
 import { useStorageStore } from './storage.ts'
 import { useWorkspaceStore } from './workspace.ts'
@@ -22,21 +25,35 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
 
   const projects = ref<MockProjectSummary[]>([])
   const cloudProjects = ref<CloudProjectItem[]>([])
+  const syncStatuses = ref<MockProjectSyncStatus[]>([])
   const loading = ref(false)
   const cloudLoading = ref(false)
   const busyMap = reactive<Record<string, boolean>>({})
   const searchQuery = ref('')
+  const sourceFilter = ref<MockHubSourceFilter>('all')
   const editingProjectId = ref<string | null>(null)
   const lastError = ref<DesktopHostError | null>(null)
   const cloudError = ref<DesktopHostError | null>(null)
 
+  const syncStatusById = computed<Record<string, MockProjectSyncStatus>>(() => {
+    const out: Record<string, MockProjectSyncStatus> = {}
+    for (const st of syncStatuses.value) {
+      out[st.id] = st
+    }
+    return out
+  })
+
   const hubEntries = computed<MockHubEntry[]>(() =>
     buildMockHubEntries(
-      projects.value,
+      projects.value as MockProjectSummary[],
       cloudProjects.value,
       storage.activeServerProfile?.server_url,
       searchQuery.value,
     ),
+  )
+
+  const filteredHubEntries = computed<MockHubEntry[]>(() =>
+    filterMockHubEntries(hubEntries.value, sourceFilter.value),
   )
 
   const activeEditingProject = computed<MockProjectSummary | null>(() => {
@@ -153,12 +170,43 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     return task
   }
 
+  async function refreshSyncStatuses(): Promise<MockProjectSyncStatus[]> {
+    try {
+      const list = await client.mockProjectSyncStatuses()
+      syncStatuses.value = list
+      return list
+    } catch {
+      return syncStatuses.value
+    }
+  }
+
   async function refreshAll(options?: { forceCloud?: boolean }): Promise<void> {
     await Promise.all([
       storage.refreshGatewayStatus(),
       refreshProjects(),
+      refreshSyncStatuses(),
       refreshCloudProjects(Boolean(options?.forceCloud)),
     ])
+  }
+
+  async function deleteProject(id: string, deleteFiles = false): Promise<boolean> {
+    busyMap[id] = true
+    lastError.value = null
+    try {
+      const ok = await client.mockProjectDelete(id, deleteFiles)
+      if (ok) {
+        if (editingProjectId.value === id) {
+          editingProjectId.value = null
+        }
+        await Promise.all([refreshProjects(), refreshSyncStatuses(), storage.refreshGatewayStatus()])
+      }
+      return ok
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    } finally {
+      busyMap[id] = false
+    }
   }
 
   async function createProject(params: MockProjectCreateParams): Promise<MockProjectSummary | null> {
@@ -304,13 +352,17 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
   return {
     projects,
     cloudProjects,
+    syncStatuses,
+    syncStatusById,
     loading,
     cloudLoading,
     searchQuery,
+    sourceFilter,
     editingProjectId,
     lastError,
     cloudError,
     hubEntries,
+    filteredHubEntries,
     activeEditingProject,
     mountedProjects,
     standaloneProjects,
@@ -318,10 +370,12 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     isProjectBusy,
     clearError,
     refreshProjects,
+    refreshSyncStatuses,
     refreshCloudProjects,
     refreshAll,
     createProject,
     importLegacyProject,
+    deleteProject,
     toggleGateway,
     setStandalone,
     pullCloudProject,

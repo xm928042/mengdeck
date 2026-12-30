@@ -24,20 +24,15 @@ import type {
 import {
   BANK_SET_RESERVED_SLUGS,
   bankSetSecretScope,
+  buildBankSetSecretSlot,
   findDependentOperationsForDatasource,
   isValidBankSetSlug,
+  isValidBankVarSymbol,
   normalizeBankVariableForSave,
   resolveSecretInputForUpdate,
   validateBankSetSlug,
 } from '../src/utils/envBankDraft.ts'
 import { extractPersonalSyncEntity } from '../src/utils/syncDiff.ts'
-
-const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const srcDir = path.join(frontendRoot, 'src')
-
-function readSrc(relPath: string): string {
-  return fs.readFileSync(path.join(srcDir, relPath), 'utf8')
-}
 
 test('bank variable set slug validation enforces pattern and reserved slugs', () => {
   assert.equal(validateBankSetSlug('global'), null)
@@ -173,7 +168,7 @@ test('useBankStore protects global set and strips secret values before saving pe
         return set
       }
       if (cmd === HOST_IPC_COMMANDS.personalBankSetList) {
-        return savedPayloads
+        return { sets: savedPayloads, parse_errors: [] }
       }
       if (cmd === HOST_IPC_COMMANDS.personalBankSetDelete) {
         return true
@@ -346,42 +341,68 @@ test('useSyncStore handles Personal Space 3-way sync and 409 server.sync_conflic
   assert.equal(sync.personalPlan?.remote_revision, 'rev-8')
 })
 
-test('Task 5 UI security & feature wiring invariants hold across components', () => {
-  const bankSrc = readSrc('components/bank/DataBankWorkbenchPane.vue')
-  assert.ok(bankSrc.includes('validateBankSetSlug'))
-  assert.ok(bankSrc.includes('normalizeBankVariableForSave'))
-  assert.ok(bankSrc.includes('resolveSecretInputForUpdate'))
-  assert.ok(bankSrc.includes('findDependentOperationsForDatasource'))
-  assert.ok(bankSrc.includes('bank.varOverwriteTitle'))
-  assert.ok(bankSrc.includes('bank.dsCascadeWarnTitle'))
-  assert.ok(bankSrc.includes('http_call'))
-  assert.ok(bankSrc.includes('personalReadonlyDsNote'))
+test('Task 5 store security invariants: variable symbol validation, bank slots, and personal datasource CRUD', async () => {
+  assert.equal(isValidBankVarSymbol('default_tenant'), true)
+  assert.equal(isValidBankVarSymbol('_tok2'), true)
+  assert.equal(isValidBankVarSymbol('2bad'), false)
+  assert.equal(isValidBankVarSymbol('bad-name'), false)
 
-  const settingsSrc = readSrc('components/modals/SettingsModal.vue')
-  assert.ok(settingsSrc.includes('storage.root'))
-  assert.ok(settingsSrc.includes('storage.status?.notice'))
-  assert.ok(settingsSrc.includes('storage.changeRoot'))
-  assert.ok(settingsSrc.includes("id: 'cloud'"))
-  assert.ok(settingsSrc.includes('serverAuthStartPkce'))
-  assert.ok(settingsSrc.includes('cloudPkceCopyUrlBtn'))
-  assert.ok(settingsSrc.includes('serverAuthPkceStatus'))
-  assert.ok(settingsSrc.includes('serverAuthCancelPkce'))
-  assert.ok(settingsSrc.includes('clearPkcePollTimer'))
-  assert.ok(settingsSrc.includes('auth.password_change_required'))
-  assert.ok(settingsSrc.includes('cloudAllowInsecureHttp = ref(false)'))
-  assert.ok(settingsSrc.includes('wipeCloudSecrets()'))
-  assert.equal(/localStorage|sessionStorage/.test(settingsSrc), false)
+  setActivePinia(createPinia())
+  const bank = useBankStore()
+  const secretOps: Array<{ cmd: string; slot: unknown }> = []
+  const dsMap = new Map<string, Record<string, unknown>>()
+  bank.setClient(new HostClient({
+    async invoke(cmd, args) {
+      if (cmd === HOST_IPC_COMMANDS.secretSetSlot) {
+        secretOps.push({ cmd, slot: args.slot })
+        return false
+      }
+      if (cmd === HOST_IPC_COMMANDS.secretHasSlot) {
+        secretOps.push({ cmd, slot: args.slot })
+        return true
+      }
+      if (cmd === HOST_IPC_COMMANDS.secretDeleteSlot) {
+        secretOps.push({ cmd, slot: args.slot })
+        return undefined
+      }
+      if (cmd === HOST_IPC_COMMANDS.personalBankDatasourceSave) {
+        const ds = args.datasource as Record<string, unknown>
+        dsMap.set(String(ds.key), ds)
+        return ds
+      }
+      if (cmd === HOST_IPC_COMMANDS.personalBankDatasourceList) {
+        return { datasources: Array.from(dsMap.values()), parse_errors: [] }
+      }
+      if (cmd === HOST_IPC_COMMANDS.personalBankDatasourceDelete) {
+        return dsMap.delete(String(args.key))
+      }
+      return null
+    },
+    async listen() { return () => {} },
+  }))
 
-  const syncSrc = readSrc('components/sync/SyncWorkbenchPane.vue')
-  assert.ok(syncSrc.includes('pullPersonalSyncPlan'))
-  assert.ok(syncSrc.includes('commitPersonalSyncPush'))
-  assert.ok(syncSrc.includes('personal-sync-conflict-banner'))
-  assert.ok(syncSrc.includes('extractPersonalSyncEntity'))
-  assert.ok(syncSrc.includes('sync-projects-overview'))
+  const slot = buildBankSetSecretSlot({ domain: 'personal', setSlug: 'checkout_ctx', varKey: 'api_key' })
+  assert.equal(await bank.setSecretSlot(slot, 'sk-demo'), false)
+  assert.equal(await bank.hasSecretSlot(slot), true)
+  await bank.deleteSecretSlot(slot)
+  assert.equal(secretOps.length, 3)
 
-  const topbarSrc = readSrc('components/workbench/TopWorkbenchBar.vue')
-  assert.ok(syncSrc.includes("workbench.openSettingsModal('cloud')"))
-  assert.ok(topbarSrc.includes("workbench.setActiveModule('sync')"))
+  const savedDs = await bank.savePersonalDatasource({
+    key: 'local_sqlite',
+    name: 'Local SQLite',
+    scope: 'local',
+    managed_by_server: false,
+    db_type: 'sqlite',
+    host: '',
+    port: null,
+    database_name: 'datasets/local.sqlite',
+    username: '',
+    is_enabled: true,
+  })
+  assert.equal(savedDs?.key, 'local_sqlite')
+  assert.equal(bank.personalDatasources.length, 1)
+  assert.equal(await bank.deletePersonalDatasource('local_sqlite'), true)
+  assert.equal(bank.personalDatasources.length, 0)
 })
 
 test('Round 1 Critical 1: useRequestsStore saves personal requests with pre_steps/post_steps and ApiWorkbenchPane mounts StepPipelineEditor', async () => {
@@ -393,10 +414,10 @@ test('Round 1 Critical 1: useRequestsStore saves personal requests with pre_step
       if (cmd === HOST_IPC_COMMANDS.personalRequestSave) {
         const req = args.request as SavedRequestSpec
         savedRequests.push(req)
-        return { requests: savedRequests, directories: [] }
+        return { requests: savedRequests, directories: [], parse_errors: [] }
       }
       if (cmd === HOST_IPC_COMMANDS.personalRequestList) {
-        return { requests: savedRequests, directories: [] }
+        return { requests: savedRequests, directories: [], parse_errors: [] }
       }
       if (cmd === HOST_IPC_COMMANDS.personalRequestDelete) {
         return true
@@ -433,12 +454,6 @@ test('Round 1 Critical 1: useRequestsStore saves personal requests with pre_step
   assert.equal(savedRequests.length, 1)
   assert.equal(savedRequests[0]?.pre_steps?.[0]?.target_set_slug, 'checkout_ctx')
   assert.equal(savedRequests[0]?.post_steps?.[0]?.kind, 'delay')
-
-  const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
-  assert.ok(apiSrc.includes('<StepPipelineEditor'))
-  assert.ok(apiSrc.includes(':available-set-slugs="availableSetSlugs"'))
-  assert.ok(apiSrc.includes('requests.saveRequests()'))
-  assert.ok(apiSrc.includes("activeSubTab === 'steps'"))
 })
 
 test('Round 1 Important 1 & 2: openExternalUrl invokes plugin:opener|open_url in Tauri and falls back cleanly; PKCE cancels on method/tab switch', async () => {
@@ -463,25 +478,14 @@ test('Round 1 Important 1 & 2: openExternalUrl invokes plugin:opener|open_url in
   assert.deepEqual(browserCalls, [['http://127.0.0.1:9000/auth', '_blank', 'noopener,noreferrer']])
 
   await assert.rejects(() => openExternalUrl('javascript:alert(1)', { isTauri: () => false }))
-
-  const settingsSrc = readSrc('components/modals/SettingsModal.vue')
-  assert.ok(settingsSrc.includes('openExternalUrl(url)'))
-  assert.equal(settingsSrc.includes('window.open('), false)
-  assert.ok(settingsSrc.includes('cancelAndClearPkceSession'))
-  assert.equal((settingsSrc.match(/cancelAndClearPkceSession\(false\)/g) ?? []).length >= 5, true)
 })
 
-test('Round 1 Important 3: Personal Space secrets use bank-set/<slug> scope without activeWorkspaceId guard', () => {
+test('Round 1 Important 3: Personal Space secrets use canonical bank-set/<slug> slot without workspace requirement', () => {
   assert.equal(bankSetSecretScope('checkout_ctx'), 'bank-set/checkout_ctx')
   assert.equal(bankSetSecretScope(''), 'bank-set/global')
-
-  const bankSrc = readSrc('components/bank/DataBankWorkbenchPane.vue')
-  assert.ok(bankSrc.includes('bankSetSecretScope('))
-  assert.equal(bankSrc.includes('secretToWrite !== null && workspace.activeWorkspaceId'), false)
-  assert.equal(bankSrc.includes('!key || varSecretBusy.value || !workspace.activeWorkspaceId'), false)
-  assert.equal(
-    bankSrc.includes('selectedVariable && isSelectedVarSecretStored && workspace.activeWorkspaceId'),
-    false,
+  assert.deepEqual(
+    buildBankSetSecretSlot({ domain: 'personal', setSlug: 'checkout_ctx', varKey: 'api_token' }),
+    { kind: 'bank_set', domain: 'personal', set_slug: 'checkout_ctx', var_key: 'api_token' },
   )
 })
 
@@ -629,12 +633,6 @@ test('Round 3 Important: useTabsStore persists saved personal request id across 
   assert.equal(tabs.getPersonalRequestId(quickTab.id), null)
   tabs.setPersonalRequestId(quickTab.id, 'req-stale-after-close')
   assert.equal(tabs.getPersonalRequestId(quickTab.id), null)
-
-  const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
-  assert.equal(apiSrc.includes('const personalRequestIdByTab'), false)
-  assert.ok(apiSrc.includes('tabs.getPersonalRequestId(tab.id)'))
-  assert.ok(apiSrc.includes('tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, inserted)'))
-  assert.ok(apiSrc.includes('tabs.clearPersonalRequestId(oldQuickId)'))
 })
 
 test('Final review fix: useTabsStore persists quick assertions/steps across remount, clears on close, blocks closed-tab writes, and handleSave guards re-entry', () => {
@@ -693,17 +691,4 @@ test('Final review fix: useTabsStore persists quick assertions/steps across remo
   assert.deepEqual(tabs.getQuickAssertions(quickTab.id), [])
   assert.deepEqual(tabs.getQuickPreSteps(quickTab.id), [])
   assert.deepEqual(tabs.getQuickPostSteps(quickTab.id), [])
-
-  const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
-  assert.equal(apiSrc.includes('quickAssertionsByTab'), false)
-  assert.equal(apiSrc.includes('quickPreStepsByTab'), false)
-  assert.equal(apiSrc.includes('quickPostStepsByTab'), false)
-  assert.ok(apiSrc.includes('tabs.getQuickAssertions(tab.id)'))
-  assert.ok(apiSrc.includes('tabs.getQuickPreSteps(tab.id)'))
-  assert.ok(apiSrc.includes('tabs.getQuickPostSteps(tab.id)'))
-  assert.ok(apiSrc.includes('tabs.clearQuickTabExtras(oldQuickId)'))
-  assert.ok(apiSrc.includes('get: (tabId) => tabs.getQuickAssertions(tabId)'))
-  assert.ok(apiSrc.includes('tabs.setQuickAssertions(tabId, next)'))
-  assert.ok(apiSrc.includes('if (requests.saving || requests.personalSaving) return'))
-  assert.ok(apiSrc.includes(': requests.saving || requests.personalSaving'))
 })

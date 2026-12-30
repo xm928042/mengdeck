@@ -12,12 +12,12 @@
 3. **响应一键「转存到 Mock 服务」**：在 `API 调用` 获得任意协议响应后，点击响应区顶部 **「转存到 Mock 服务」**：
    - 可选择 **「原样响应（Raw）」** 或对 JSON 响应执行 **「智能模板化（Templatize）」** 逆向生成动态 Faker/模板；
    - 自动按协议/方法/路径匹配已有 Mock 路由，支持 **「追加为新分身」** 或 **「新建 Mock 路由」**，写入 `apis/` 并热更新运行中的本地 Mock 服务；保存后可点击 **「前往 Mock 服务查看」** 直达对应分身。
-4. **在「Mock 服务」管理路由、分身与反向调试**：左侧切换至独立的 **Mock 服务**工作台，集中控制本地监听启停、端口切换、`127.0.0.1` 基址复制、全局 `upstream_proxy` 透传与录屏配置；使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式编写多 Stub 匹配规则与前后置步骤（SSE Mock 原生支持 `Last-Event-ID` 请求头自动续推），并可点击 **「在 API 调用中调试」** 直接生成预填本地 Mock 地址与示例参数的调试 Tab 发起验证。
+4. **在「Mock 服务」管理多项目网关与路由**：在 **Mock 项目中心** 统一管理本地、已同步与云端项目，项目编码校验严格匹配 `^[a-z0-9][a-z0-9_-]{1,62}$` 并拦截系统保留字；统一多项目网关基于 `local_route_slug` 挂载地址（`http://127.0.0.1:<port>/mock/<local_route_slug>`），支持同名项目本机共存、一键复制完整地址、保存后按热重载状态即时反馈及端口冲突时 **「一键更换建议空闲端口」**；进入单个项目后可使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式编写多 Stub 匹配规则与前后置步骤（SSE Mock 原生支持 `Last-Event-ID` 请求头自动续推），并可点击 **「在 API 调用中调试」** 发起验证。
 5. **集合导入导出（目标可选）**：在导入导出弹窗中，支持 SimMock JSON、Postman、OpenAPI、cURL、HAR、`.proto` 与 `websocat`（WebSocket 命令）等格式导入，可按需选择 **「仅导入为 Mock 路由」**、**「同时导入为 Mock 路由与 API 请求集合」** 或 **「仅导入为 API 请求集合」**（请求集合通过 Mock 契约映射生成初始请求，与已有路由互不误伤）。
-6. **三段式场景、独立压测与双向同步**：
-   - 在 **场景** 编排 `Setup` -> `Main` -> `Teardown` 三段步骤，并结合 **数据银行**（MySQL / PostgreSQL / SQLite / Redis）提取环境变量；
-   - 在 **压测** 通过独立子进程 `simmock-cli worker --stdio-ipc` 运行 `fixed_vu` / `constant_rps` / `ramping` / `spike` 压测（非回环目标需二次确认）；导出目录亦完全兼容 `simmock-cli load --remote-workers` 分布式集群发压；
-   - 在 **环境变量** 与 **同步** 管理 `Local` / `Server` 双轨环境并与 **SimMock Server** 执行三路哈希对比同步。
+6. **数据银行、三段式场景（D-01）、独立压测与增量同步**：
+   - 在 **数据银行** 管理 `global` 与自定义变量集合，变量标识需符合 `^[a-zA-Z_][a-zA-Z0-9_]*$`（用于 `${vars.<set>.<标识>}`），支持填写中文说明；个人与项目数据源均支持增删改测，密码写入结构化 OS 钥匙串槽位（回退文件时弹出明确警示，可在 **设置 → 钥匙串** 查看状态并尝试迁回系统钥匙串）；
+   - 在 **场景** 与 **压测** 中维持 **D-01** 项目级归属：未绑定项目时页面直接提供 **「选择目标 Mock 项目」** 下拉选择器一键绑定进入；场景编排 `Setup` -> `Main` -> `Teardown` 三段步骤，压测通过独立子进程 `simmock-cli worker --stdio-ipc` 运行 `fixed_vu` / `constant_rps` / `ramping` / `spike`（非回环目标需二次确认）；
+   - 在 **环境变量** 与 **同步** 管理 `local`（本机专用）与 `server`（可云同步）双轨环境，通过 `smu_` Token 或 PKCE 登录 **SimMock Server** 执行三路增量同步（支持 **「拉取并合并」** 真落盘与明文密钥阻断时一键存入钥匙串并替换为 `${env.*}` 后自动重试）。
 
 ## 2. 唯一本地存储区目录结构
 

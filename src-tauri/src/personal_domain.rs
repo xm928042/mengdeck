@@ -96,6 +96,29 @@ pub struct StorageStatus {
     /// Optional non-blocking bilingual notice (for example when fallback occurred).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<DesktopHostError>,
+    /// External or broken symlinks skipped during migration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_symlinks: Vec<String>,
+}
+
+/// Snapshot of Personal Domain environments and isolated parse errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalEnvsSnapshot {
+    /// Loaded valid environments from `<storage_root>/environments/`.
+    pub environments: Vec<EnvironmentSpec>,
+    /// Non-fatal single-file parse or validation diagnostics (files left untouched).
+    #[serde(default)]
+    pub parse_errors: Vec<WorkspaceParseError>,
+}
+
+/// Snapshot of Personal Domain Data Bank variable sets and isolated parse errors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalBankSetsSnapshot {
+    /// Loaded valid variable sets from `<storage_root>/bank/sets/` with runtime overrides overlaid.
+    pub sets: Vec<BankVariableSetSpec>,
+    /// Non-fatal single-file parse or validation diagnostics (files left untouched).
+    #[serde(default)]
+    pub parse_errors: Vec<WorkspaceParseError>,
 }
 
 /// Snapshot of Personal Domain saved requests and collection folders.
@@ -105,7 +128,7 @@ pub struct PersonalRequestsSnapshot {
     pub requests: Vec<SavedRequestSpec>,
     /// Loaded logical folder list from `<storage_root>/requests/collection.json`.
     pub directories: Vec<String>,
-    /// Non-fatal per-file parse diagnostics collected while reading `<storage_root>/requests/`.
+    /// Non-fatal single-file parse or validation diagnostics (files left untouched).
     #[serde(default)]
     pub parse_errors: Vec<WorkspaceParseError>,
 }
@@ -122,21 +145,55 @@ pub fn runtime_var_overrides_project_key(project_id: &str) -> String {
     )
 }
 
-/// Reads non-secret local runtime variable overrides from SQLite `app_settings`.
+/// Special `set_slug` sentinel storing environment runtime variable overrides inside `runtime_var_overrides`.
+pub const ENV_OVERRIDE_SET_SLUG: &str = "__env__";
+
+fn normalize_domain_key(setting_or_domain: &str) -> String {
+    let trimmed = setting_or_domain.trim();
+    if let Some(rest) = trimmed.strip_prefix("runtime_var_overrides:") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Reads non-secret local runtime variable overrides from SQLite `runtime_var_overrides`.
 pub async fn load_runtime_var_overrides(
     db: &RuntimeDb,
     setting_key: &str,
 ) -> Result<RuntimeVarOverrides, DesktopHostError> {
-    let Some(rec) = db.get_app_setting(setting_key).await? else {
-        return Ok(BTreeMap::new());
-    };
-    let parsed: RuntimeVarOverrides = serde_json::from_str(&rec.value_json).map_err(|err| {
-        DesktopHostError::internal(
-            format!("解析本地运行时变量覆盖 `{setting_key}` 失败：{err}"),
-            format!("Failed to decode local runtime var overrides `{setting_key}`: {err}"),
-        )
-    })?;
-    Ok(parsed)
+    let domain_key = normalize_domain_key(setting_key);
+    db.get_runtime_var_overrides(&domain_key, "").await
+}
+
+/// Reads non-secret local runtime environment overrides for `(domain_key, env_slug)`.
+pub async fn load_runtime_env_overrides(
+    db: &RuntimeDb,
+    domain_key: &str,
+    env_slug: &str,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let grouped = db
+        .get_runtime_var_overrides(&normalize_domain_key(domain_key), env_slug.trim())
+        .await?;
+    Ok(grouped.get(ENV_OVERRIDE_SET_SLUG).cloned().unwrap_or_default())
+}
+
+/// Persists a single non-secret local runtime environment override (without modifying `.env.json`).
+pub async fn set_runtime_env_override(
+    db: &RuntimeDb,
+    domain_key: &str,
+    env_slug: &str,
+    var_key: &str,
+    value: &str,
+) -> Result<(), DesktopHostError> {
+    db.set_runtime_var_override(
+        &normalize_domain_key(domain_key),
+        env_slug.trim(),
+        ENV_OVERRIDE_SET_SLUG,
+        var_key.trim(),
+        value,
+    )
+    .await
 }
 
 /// Applies non-secret local runtime overrides onto mutable `sets` in memory, skipping any
@@ -167,14 +224,15 @@ pub fn apply_runtime_var_overrides_to_sets(
                     value: Some(value.clone()),
                     is_secret: false,
                     source: "extracted".to_string(),
+                    description: None,
                 });
             }
         }
     }
 }
 
-/// Persists non-secret captured mutations into SQLite `app_settings` without modifying disk
-/// `.set.json` files (so canonical cloud sync hashes remain strictly unchanged).
+/// Persists non-secret captured mutations into SQLite `runtime_var_overrides` without modifying
+/// disk `.set.json` files (so canonical cloud sync hashes remain strictly unchanged).
 ///
 /// Any variable marked `is_secret == true` or containing `smp_`/`smu_` tokens or PEM private key
 /// headers is silently skipped to uphold the zero-plaintext-secret invariant.
@@ -188,7 +246,8 @@ pub async fn persist_runtime_captured_mutations(
         return Ok(false);
     }
 
-    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
+    let domain_key = normalize_domain_key(setting_key);
+    let existing = db.get_runtime_var_overrides(&domain_key, "").await?;
     let mut changed = false;
 
     for mutation in mutations {
@@ -206,23 +265,22 @@ pub async fn persist_runtime_captured_mutations(
         if contains_forbidden_plaintext_secret(&val_str) {
             continue;
         }
-        let entry = overrides
-            .entry(mutation.target_set_slug.clone())
-            .or_default();
-        if entry.get(&mutation.key).map(String::as_str) != Some(val_str.as_str()) {
-            entry.insert(mutation.key.clone(), val_str);
+        let already_same = existing
+            .get(&mutation.target_set_slug)
+            .and_then(|m| m.get(&mutation.key))
+            .map(String::as_str)
+            == Some(val_str.as_str());
+        if !already_same {
+            db.set_runtime_var_override(
+                &domain_key,
+                "",
+                &mutation.target_set_slug,
+                &mutation.key,
+                &val_str,
+            )
+            .await?;
             changed = true;
         }
-    }
-
-    if changed {
-        let encoded = serde_json::to_string(&overrides).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化运行时变量覆盖失败：{err}"),
-                format!("Failed to encode runtime var overrides: {err}"),
-            )
-        })?;
-        db.set_app_setting(setting_key, &encoded).await?;
     }
 
     Ok(changed)
@@ -235,34 +293,25 @@ pub async fn prune_runtime_overrides_for_saved_set(
     setting_key: &str,
     saved_set: &BankVariableSetSpec,
 ) -> Result<(), DesktopHostError> {
-    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
-    let Some(set_map) = overrides.get_mut(&saved_set.slug) else {
+    let domain_key = normalize_domain_key(setting_key);
+    let overrides = db.get_runtime_var_overrides(&domain_key, "").await?;
+    let Some(set_map) = overrides.get(&saved_set.slug) else {
         return Ok(());
     };
-    let before = set_map.len();
-    set_map.retain(|k, _| {
-        match saved_set
+    for key in set_map.keys() {
+        let keep = match saved_set
             .variables
             .iter()
-            .find(|v| v.name == *k || v.key == *k)
+            .find(|v| v.name == *key || v.key == *key)
         {
             Some(var) if var.is_secret => false,
             Some(var) => var.source == "extracted",
             None => false,
+        };
+        if !keep {
+            db.delete_runtime_var_override(&domain_key, "", &saved_set.slug, key)
+                .await?;
         }
-    });
-    let changed = set_map.len() != before;
-    if set_map.is_empty() {
-        overrides.remove(&saved_set.slug);
-    }
-    if changed {
-        let encoded = serde_json::to_string(&overrides).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化运行时变量覆盖失败：{err}"),
-                format!("Failed to encode runtime var overrides: {err}"),
-            )
-        })?;
-        db.set_app_setting(setting_key, &encoded).await?;
     }
     Ok(())
 }
@@ -274,17 +323,9 @@ pub async fn remove_runtime_overrides_for_set(
     setting_key: &str,
     slug: &str,
 ) -> Result<(), DesktopHostError> {
-    let mut overrides = load_runtime_var_overrides(db, setting_key).await?;
-    if overrides.remove(slug.trim()).is_some() {
-        let encoded = serde_json::to_string(&overrides).map_err(|err| {
-            DesktopHostError::internal(
-                format!("序列化运行时变量覆盖失败：{err}"),
-                format!("Failed to encode runtime var overrides: {err}"),
-            )
-        })?;
-        db.set_app_setting(setting_key, &encoded).await?;
-    }
-    Ok(())
+    let domain_key = normalize_domain_key(setting_key);
+    db.delete_runtime_var_overrides_for_set(&domain_key, slug.trim())
+        .await
 }
 
 fn json_value_to_bank_string(val: &Value) -> String {
@@ -379,10 +420,15 @@ pub fn compute_personal_space_canonical_hash(
 }
 
 /// Lists all Personal Domain environments from `<storage_root>/environments/*.env.json`.
-pub fn list_personal_envs(storage_root: &Path) -> Result<Vec<EnvironmentSpec>, DesktopHostError> {
+pub fn list_personal_envs(storage_root: &Path) -> Result<PersonalEnvsSnapshot, DesktopHostError> {
     let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
     let mut parse_errors = Vec::new();
-    workspace_store::load_split_environments(&canonical_root, &mut parse_errors)
+    let environments =
+        workspace_store::load_split_environments(&canonical_root, &mut parse_errors)?;
+    Ok(PersonalEnvsSnapshot {
+        environments,
+        parse_errors,
+    })
 }
 
 /// Validates and atomically writes a Personal Domain environment file.
@@ -423,7 +469,35 @@ pub fn delete_personal_env(storage_root: &Path, slug: &str) -> Result<bool, Desk
     if !path.exists() {
         return Ok(false);
     }
-    fs::remove_file(&path).map_err(|err| {
+    let meta = fs::symlink_metadata(&path).map_err(|err| {
+        DesktopHostError::io(
+            format!("检查个人环境文件元数据失败 `{rel}`"),
+            format!("Failed to inspect personal environment metadata `{rel}`"),
+            err,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(DesktopHostError::new(
+            "desktop.invalid_workspace_path",
+            format!("拒绝删除非普通文件或符号链接 `{rel}`"),
+            format!("Refusing to delete non-regular file or symlink `{rel}`"),
+        ));
+    }
+    let canonical_target = fs::canonicalize(&path).map_err(|err| {
+        DesktopHostError::io(
+            format!("解析个人环境文件路径失败 `{rel}`"),
+            format!("Failed to canonicalize personal environment path `{rel}`"),
+            err,
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(DesktopHostError::new(
+            "desktop.invalid_workspace_path",
+            format!("拒绝删除存储目录外的路径 `{rel}`"),
+            format!("Refusing to delete path outside storage root `{rel}`"),
+        ));
+    }
+    fs::remove_file(&canonical_target).map_err(|err| {
         DesktopHostError::io(
             format!("删除个人环境文件失败 `{rel}`"),
             format!("Failed to delete personal environment file `{rel}`"),
@@ -438,14 +512,14 @@ pub fn delete_personal_env(storage_root: &Path, slug: &str) -> Result<bool, Desk
 pub async fn list_personal_bank_sets(
     storage_root: &Path,
     db: &RuntimeDb,
-) -> Result<Vec<BankVariableSetSpec>, DesktopHostError> {
+) -> Result<PersonalBankSetsSnapshot, DesktopHostError> {
     let root = storage_root.to_path_buf();
-    let mut sets = tokio::task::spawn_blocking(move || {
+    let (mut sets, parse_errors) = tokio::task::spawn_blocking(move || {
         workspace_store::ensure_global_bank_set_file(&root, None)?;
         let canonical = workspace_store::canonicalize_workspace_root(&root)?;
         let mut parse_errors = Vec::new();
         let bank = workspace_store::load_split_bank(&canonical, &mut parse_errors)?;
-        Ok::<_, DesktopHostError>(bank.sets)
+        Ok::<_, DesktopHostError>((bank.sets, parse_errors))
     })
     .await
     .map_err(|err| {
@@ -457,7 +531,7 @@ pub async fn list_personal_bank_sets(
 
     let overrides = load_runtime_var_overrides(db, SETTING_RUNTIME_VAR_OVERRIDES_PERSONAL).await?;
     apply_runtime_var_overrides_to_sets(&mut sets, &overrides);
-    Ok(sets)
+    Ok(PersonalBankSetsSnapshot { sets, parse_errors })
 }
 
 /// Validates and atomically persists a Personal Domain Data Bank variable set.
@@ -525,70 +599,256 @@ pub fn save_personal_requests(
     directories: &[String],
 ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
     let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
-    workspace_store::save_workspace_requests(&canonical_root, requests, directories, None)?;
+    workspace_store::save_workspace_requests(&canonical_root, requests, directories, None, true)?;
     list_personal_requests(&canonical_root)
 }
 
-/// Validates and atomically upserts a Personal Domain saved request (including `pre_steps`/`post_steps`).
+/// Validates and atomically upserts a single Personal Domain saved request (including
+/// `pre_steps`/`post_steps`) without scanning or deleting any unlisted/corrupted files.
 pub fn save_personal_request(
     storage_root: &Path,
     request: SavedRequestSpec,
 ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
-    let trimmed_id = request.id.trim();
-    if trimmed_id.is_empty() {
-        return Err(DesktopHostError::invalid_input(
-            "个人请求缺少有效的 id",
-            "Personal saved request is missing a non-empty id",
-        ));
-    }
-    let display_rel = if request.name.trim().is_empty() {
-        format!("requests/{trimmed_id}.req.json")
-    } else {
-        format!("requests/{} ({trimmed_id})", request.name.trim())
-    };
-    workspace_store::validate_saved_request_secrets(&request, &display_rel)?;
-
-    let mut snap = list_personal_requests(storage_root)?;
-    if let Some(pos) = snap.requests.iter().position(|r| r.id == trimmed_id) {
-        snap.requests[pos] = request.clone();
-    } else {
-        snap.requests.push(request.clone());
-    }
-    let dir = request.directory_path.trim().to_string();
-    if !dir.is_empty() {
-        let mut seen: HashSet<String> = snap.directories.iter().cloned().collect();
-        if seen.insert(dir.clone()) {
-            snap.directories.push(dir);
-        }
-    }
-    workspace_store::save_workspace_requests(
-        storage_root,
-        &snap.requests,
-        &snap.directories,
-        None,
-    )?;
+    workspace_store::save_single_request_file(storage_root, &request, None)?;
     list_personal_requests(storage_root)
 }
 
-/// Deletes a Personal Domain saved request by `id`.
+/// Deletes only the Personal Domain saved request file matching `id`.
 pub fn delete_personal_request(storage_root: &Path, id: &str) -> Result<bool, DesktopHostError> {
-    let trimmed_id = id.trim();
-    if trimmed_id.is_empty() {
-        return Ok(false);
+    workspace_store::delete_single_request_by_id(storage_root, id, None)
+}
+
+fn normalize_non_empty_request_dir(raw: &str) -> Result<String, DesktopHostError> {
+    let segs = workspace_store::sanitize_logical_directory_segments(raw)?;
+    if segs.is_empty() {
+        return Err(DesktopHostError::invalid_input(
+            "请求目录路径不能为空",
+            "Request directory path must not be empty",
+        ));
     }
-    let mut snap = list_personal_requests(storage_root)?;
-    let before = snap.requests.len();
-    snap.requests.retain(|r| r.id != trimmed_id);
-    if snap.requests.len() == before {
-        return Ok(false);
+    Ok(segs.join("/"))
+}
+
+fn dir_matches_or_is_descendant(candidate: &str, prefix: &str) -> bool {
+    candidate == prefix
+        || candidate
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn rewrite_dir_prefix(current: &str, old_prefix: &str, new_prefix: &str) -> String {
+    if current == old_prefix {
+        new_prefix.to_string()
+    } else if let Some(rest) = current.strip_prefix(old_prefix) {
+        if rest.starts_with('/') {
+            format!("{new_prefix}{rest}")
+        } else {
+            current.to_string()
+        }
+    } else {
+        current.to_string()
     }
-    workspace_store::save_workspace_requests(
-        storage_root,
-        &snap.requests,
-        &snap.directories,
-        None,
+}
+
+fn remove_empty_request_dir_if_safe(canonical_root: &Path, logical_dir: &str) {
+    let Ok(requests_dir) = workspace_store::resolve_safe_workspace_path(canonical_root, "requests")
+    else {
+        return;
+    };
+    let Ok(canon_requests) = fs::canonicalize(&requests_dir) else {
+        return;
+    };
+    let rel = format!("requests/{logical_dir}");
+    let Ok(target) = workspace_store::resolve_safe_workspace_path(canonical_root, &rel) else {
+        return;
+    };
+    if !target.is_dir() {
+        return;
+    }
+    let Ok(canon_target) = fs::canonicalize(&target) else {
+        return;
+    };
+    if !canon_target.starts_with(&canon_requests) || canon_target == canon_requests {
+        return;
+    }
+    // Non-recursive removal guarantees non-empty folders (e.g. holding broken.req.json) stay intact.
+    let _ = fs::remove_dir(&canon_target);
+}
+
+/// Validates and saves `directories` to `<storage_root>/requests/collection.json` without touching
+/// any `.req.json` files.
+pub fn save_personal_request_directories(
+    storage_root: &Path,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    workspace_store::save_request_directories_manifest(storage_root, &directories, None)?;
+    list_personal_requests(storage_root)
+}
+
+/// Batch-saves Personal Domain requests (updating `sort_order` / `directory_path` and moving each
+/// request's own superseded file) and persists `directories` to `requests/collection.json`.
+///
+/// Strictly preserves all unlisted and corrupted `.req.json` files (`allow_delete_unlisted = false`).
+pub fn save_personal_request_batch(
+    storage_root: &Path,
+    requests: Vec<SavedRequestSpec>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    // Fail closed before touching disk if any request or directory is invalid / contains secrets.
+    workspace_store::validate_saved_request_batch(&requests)?;
+    workspace_store::save_request_directories_manifest(storage_root, &directories, None)?;
+    for req in &requests {
+        workspace_store::save_single_request_file(storage_root, req, None)?;
+    }
+    list_personal_requests(storage_root)
+}
+
+/// Creates a Personal Domain request directory in `requests/collection.json` and on disk.
+pub fn create_personal_request_directory(
+    storage_root: &Path,
+    path: &str,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let normalized = normalize_non_empty_request_dir(path)?;
+    let mut dirs = list_personal_requests(storage_root)?.directories;
+    if !dirs.iter().any(|d| d == &normalized) {
+        dirs.push(normalized.clone());
+    }
+    workspace_store::save_request_directories_manifest(storage_root, &dirs, None)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    let abs_dir = workspace_store::resolve_safe_workspace_path(
+        &canonical_root,
+        &format!("requests/{normalized}"),
     )?;
-    Ok(true)
+    workspace_store::ensure_dir_all_tracked(&abs_dir, None)?;
+    list_personal_requests(storage_root)
+}
+
+/// Renames a Personal Domain request directory (and its descendant entries), updating
+/// `directory_path` on all valid requests inside it while leaving corrupted `.req.json` untouched.
+pub fn rename_personal_request_directory(
+    storage_root: &Path,
+    old_path: &str,
+    new_path: &str,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let old_norm = normalize_non_empty_request_dir(old_path)?;
+    let new_norm = normalize_non_empty_request_dir(new_path)?;
+    if dir_matches_or_is_descendant(&new_norm, &old_norm) && new_norm != old_norm {
+        return Err(DesktopHostError::invalid_input(
+            format!("不能将目录 `{old_norm}` 重命名到其子目录 `{new_norm}` 内"),
+            format!("Cannot rename directory `{old_norm}` into its descendant `{new_norm}`"),
+        ));
+    }
+    if old_norm == new_norm {
+        return list_personal_requests(storage_root);
+    }
+
+    let snapshot = list_personal_requests(storage_root)?;
+    let mut next_dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut old_dirs_to_cleanup = Vec::new();
+    for dir in &snapshot.directories {
+        let segs = match workspace_store::sanitize_logical_directory_segments(dir) {
+            Ok(s) if !s.is_empty() => s.join("/"),
+            _ => continue,
+        };
+        if dir_matches_or_is_descendant(&segs, &old_norm) {
+            old_dirs_to_cleanup.push(segs.clone());
+            let rewritten = rewrite_dir_prefix(&segs, &old_norm, &new_norm);
+            if seen.insert(rewritten.clone()) {
+                next_dirs.push(rewritten);
+            }
+        } else if seen.insert(segs.clone()) {
+            next_dirs.push(segs);
+        }
+    }
+    if seen.insert(new_norm.clone()) {
+        next_dirs.push(new_norm.clone());
+    }
+    if !old_dirs_to_cleanup.iter().any(|d| d == &old_norm) {
+        old_dirs_to_cleanup.push(old_norm.clone());
+    }
+
+    for mut req in snapshot.requests {
+        let req_dir = workspace_store::sanitize_logical_directory_segments(&req.directory_path)
+            .map(|s| s.join("/"))
+            .unwrap_or_default();
+        if dir_matches_or_is_descendant(&req_dir, &old_norm) {
+            req.directory_path = rewrite_dir_prefix(&req_dir, &old_norm, &new_norm);
+            workspace_store::save_single_request_file(storage_root, &req, None)?;
+        }
+    }
+
+    workspace_store::save_request_directories_manifest(storage_root, &next_dirs, None)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    let abs_new = workspace_store::resolve_safe_workspace_path(
+        &canonical_root,
+        &format!("requests/{new_norm}"),
+    )?;
+    workspace_store::ensure_dir_all_tracked(&abs_new, None)?;
+
+    old_dirs_to_cleanup.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for old_d in &old_dirs_to_cleanup {
+        remove_empty_request_dir_if_safe(&canonical_root, old_d);
+    }
+    list_personal_requests(storage_root)
+}
+
+/// Deletes a Personal Domain request directory (and descendant entries) from
+/// `requests/collection.json`.
+///
+/// When `delete_requests == false`, valid requests inside the deleted subtree are moved safely to
+/// the parent directory (or root `""`). When `delete_requests == true`, only managed `.req.json`
+/// files strictly inside `<storage_root>/requests/` are deleted (corrupted files are preserved).
+pub fn delete_personal_request_directory(
+    storage_root: &Path,
+    path: &str,
+    delete_requests: bool,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let norm = normalize_non_empty_request_dir(path)?;
+    let parent_dir = norm
+        .rsplit_once('/')
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_default();
+
+    let snapshot = list_personal_requests(storage_root)?;
+    let mut removed_dirs = vec![norm.clone()];
+    let mut next_dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in &snapshot.directories {
+        let segs = match workspace_store::sanitize_logical_directory_segments(dir) {
+            Ok(s) if !s.is_empty() => s.join("/"),
+            _ => continue,
+        };
+        if dir_matches_or_is_descendant(&segs, &norm) {
+            if !removed_dirs.iter().any(|d| d == &segs) {
+                removed_dirs.push(segs);
+            }
+        } else if seen.insert(segs.clone()) {
+            next_dirs.push(segs);
+        }
+    }
+
+    for mut req in snapshot.requests {
+        let req_dir = workspace_store::sanitize_logical_directory_segments(&req.directory_path)
+            .map(|s| s.join("/"))
+            .unwrap_or_default();
+        if dir_matches_or_is_descendant(&req_dir, &norm) {
+            if delete_requests {
+                let _ = workspace_store::delete_single_request_by_id(storage_root, &req.id, None)?;
+            } else {
+                req.directory_path = parent_dir.clone();
+                workspace_store::save_single_request_file(storage_root, &req, None)?;
+            }
+        }
+    }
+
+    workspace_store::save_request_directories_manifest(storage_root, &next_dirs, None)?;
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    removed_dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for old_d in &removed_dirs {
+        remove_empty_request_dir_if_safe(&canonical_root, old_d);
+    }
+    list_personal_requests(storage_root)
 }
 
 /// Executes a Personal Domain Data Bank operation (`db_query`, `redis_cmd`, or `http_call`) under
@@ -731,11 +991,23 @@ pub async fn run_personal_bank_operation(
             if key.is_empty() && symbol.is_empty() {
                 continue;
             }
-            let mut candidates = Vec::with_capacity(4);
+            let mut candidates = Vec::with_capacity(6);
             if !key.is_empty() {
+                candidates.push(simmock_protocol::bank_set_secret_ref(
+                    "personal",
+                    None,
+                    &set.slug,
+                    key,
+                ));
                 candidates.push(format!("bank-set/{}/{key}", set.slug));
             }
             if !symbol.is_empty() && symbol != key {
+                candidates.push(simmock_protocol::bank_set_secret_ref(
+                    "personal",
+                    None,
+                    &set.slug,
+                    symbol,
+                ));
                 candidates.push(format!("bank-set/{}/{symbol}", set.slug));
             }
             if !key.is_empty() {
@@ -810,7 +1082,7 @@ pub async fn run_personal_bank_operation(
         .await;
     manager.close_all().await;
 
-    let result = res.map_err(|err| {
+    let mut result = res.map_err(|err| {
         let mut host_err = DesktopHostError::from(err);
         for secret in &secrets {
             if !secret.is_empty() {
@@ -823,6 +1095,18 @@ pub async fn run_personal_bank_operation(
         }
         host_err
     })?;
+
+    // Workaround for simmock-core 6f6d2c5 bank_manager.rs:939 moving `http.body` into
+    // `result_json["body"]` without restoring it.
+    if let Some(http_res) = result.http.as_mut() {
+        if http_res.body.is_null() {
+            if let Some(moved_body) = result.result_json.get("body") {
+                if !moved_body.is_null() {
+                    http_res.body = moved_body.clone();
+                }
+            }
+        }
+    }
 
     persist_runtime_captured_mutations(
         db,
@@ -838,29 +1122,27 @@ pub async fn run_personal_bank_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace_store::{
-        RequestAuthSpec, RequestBodyMode, RequestKvItem, RequestSettingsSpec,
-    };
+    use crate::workspace_store::{RequestAuthSpec, RequestBodyMode, RequestSettingsSpec};
     use simmock_protocol::{GrpcCallType, ProtocolKind, WsFrameType};
 
-    fn sample_req(id: &str, name: &str, dir: &str, url: &str) -> SavedRequestSpec {
+    fn sample_req(id: &str, name: &str, url: &str, dir: &str) -> SavedRequestSpec {
         SavedRequestSpec {
             id: id.to_string(),
             name: name.to_string(),
+            protocol: ProtocolKind::Http,
             directory_path: dir.to_string(),
             sort_order: 0,
-            protocol: ProtocolKind::Http,
             method: "GET".to_string(),
             url: url.to_string(),
             params: Vec::new(),
             path_params: Vec::new(),
             headers: Vec::new(),
             disabled_auto_headers: Vec::new(),
+            auth: RequestAuthSpec::default(),
             body_mode: RequestBodyMode::None,
             body_text: String::new(),
             multipart_fields: Vec::new(),
             binary_file_path: String::new(),
-            auth: RequestAuthSpec::default(),
             graphql_query: String::new(),
             graphql_variables: String::new(),
             graphql_operation_name: String::new(),
@@ -880,75 +1162,194 @@ mod tests {
         }
     }
 
-    #[test]
-    fn save_personal_requests_persists_tree_empty_dirs_renames_and_deletes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+    #[tokio::test]
+    async fn save_and_delete_personal_request_preserve_broken_and_manual_files_and_report_parse_errors()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let req_dir = root.join("requests");
+        fs::create_dir_all(&req_dir).expect("mkdir requests");
 
-        let req_a = sample_req("req-a", "List Orders", "orders", "https://api.example.com/orders");
-        let req_b = sample_req("req-b", "Health", "", "https://api.example.com/health");
-        let saved = save_personal_requests(
-            root,
-            &[req_a.clone(), req_b],
-            &["orders".to_string(), "empty-folder".to_string()],
+        let good_req = sample_req("good-id", "Good", "https://example.com/v1", "");
+        let good_path = req_dir.join("good.req.json");
+        fs::write(
+            &good_path,
+            serde_json::to_vec_pretty(&good_req).expect("serialize good"),
         )
-        .expect("bulk save should succeed");
-        assert!(saved.parse_errors.is_empty());
-        assert_eq!(saved.requests.len(), 2);
-        assert_eq!(saved.directories, vec!["orders", "empty-folder"]);
+        .expect("write good.req.json");
 
-        // Rename directory and remove req-b.
-        let mut moved = req_a;
-        moved.directory_path = "billing".to_string();
-        let updated = save_personal_requests(root, &[moved], &["billing".to_string()])
-            .expect("rename/delete bulk save should succeed");
-        assert!(updated.parse_errors.is_empty());
-        assert_eq!(updated.requests.len(), 1);
-        assert_eq!(updated.requests[0].id, "req-a");
-        assert_eq!(updated.requests[0].directory_path, "billing");
-        assert_eq!(updated.directories, vec!["billing"]);
+        let broken_bytes = b"{ invalid json syntax !!!".to_vec();
+        let broken_path = req_dir.join("broken.req.json");
+        fs::write(&broken_path, &broken_bytes).expect("write broken.req.json");
+
+        let manual_req = sample_req("manual-id", "Manual", "https://example.com/manual", "");
+        let manual_bytes = serde_json::to_vec_pretty(&manual_req).expect("serialize manual");
+        let manual_path = req_dir.join("manual.req.json");
+        fs::write(&manual_path, &manual_bytes).expect("write manual.req.json");
+
+        // Also seed a broken env and broken bank set file to verify parse_errors passthrough.
+        fs::create_dir_all(root.join("environments")).expect("mkdir envs");
+        fs::write(root.join("environments/broken.env.json"), "{ bad env").expect("write bad env");
+        fs::create_dir_all(root.join("bank/sets")).expect("mkdir bank sets");
+        fs::write(root.join("bank/sets/broken.set.json"), "{ bad set").expect("write bad set");
+
+        // Save modified `good` request -> broken & manual must remain byte-for-byte intact.
+        let updated_good = sample_req("good-id", "Good Updated", "https://example.com/v2", "");
+        let snap = save_personal_request(root, updated_good).expect("save updated good");
+        assert_eq!(fs::read(&broken_path).expect("read broken"), broken_bytes);
+        assert_eq!(fs::read(&manual_path).expect("read manual"), manual_bytes);
+        assert!(snap
+            .requests
+            .iter()
+            .any(|r| r.id == "good-id" && r.url == "https://example.com/v2"));
+        assert!(snap
+            .requests
+            .iter()
+            .any(|r| r.id == "manual-id"));
+        assert!(snap
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "requests/broken.req.json"));
+
+        // Verify env & bank list functions also surface parse_errors.
+        let env_snap = list_personal_envs(root).expect("list envs");
+        assert!(env_snap
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "environments/broken.env.json"));
+
+        let db = RuntimeDb::open(&root.join("runtime.db")).await.expect("open db");
+        let bank_snap = list_personal_bank_sets(root, &db).await.expect("list bank sets");
+        assert!(bank_snap
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "bank/sets/broken.set.json"));
+
+        // Delete `good-id` -> only `good.req.json` is deleted; broken & manual stay untouched.
+        let deleted = delete_personal_request(root, "good-id").expect("delete good");
+        assert!(deleted);
+        assert!(!good_path.exists());
+        assert_eq!(fs::read(&broken_path).expect("read broken after del"), broken_bytes);
+        assert_eq!(fs::read(&manual_path).expect("read manual after del"), manual_bytes);
     }
 
     #[test]
-    fn save_personal_requests_rejects_plaintext_secret_without_mutating_disk() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+    fn personal_request_directories_crud_rename_delete_batch_reorder_and_preserve_broken() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
 
-        let clean = sample_req("req-clean", "Clean", "safe", "https://api.example.com/ok");
-        save_personal_requests(root, &[clean], &["safe".to_string()]).expect("initial save");
+        // 1. Create directories (including nested).
+        let snap = create_personal_request_directory(root, "orders").expect("create orders");
+        assert_eq!(snap.directories, vec!["orders"]);
+        let snap =
+            create_personal_request_directory(root, "orders/admin").expect("create orders/admin");
+        assert_eq!(snap.directories, vec!["orders", "orders/admin"]);
+        assert!(root.join("requests/orders/admin").is_dir());
 
-        let mut bad = sample_req("req-bad", "Bad", "safe", "https://api.example.com/bad");
-        bad.headers.push(RequestKvItem {
+        // 2. Save requests into nested directory + seed root & nested broken `.req.json`.
+        let mut r1 = sample_req("req-1", "First", "https://example.com/1", "orders/admin");
+        r1.sort_order = 1;
+        let mut r2 = sample_req("req-2", "Second", "https://example.com/2", "orders/admin");
+        r2.sort_order = 2;
+        save_personal_request(root, r1.clone()).expect("save r1");
+        save_personal_request(root, r2.clone()).expect("save r2");
+
+        let broken_root = root.join("requests/broken.req.json");
+        let broken_nested = root.join("requests/orders/admin/broken-nested.req.json");
+        let broken_bytes = b"{ not valid json".to_vec();
+        fs::write(&broken_root, &broken_bytes).expect("write broken root");
+        fs::write(&broken_nested, &broken_bytes).expect("write broken nested");
+
+        // 3. Batch save reorders sort_order & moves r2 to parent `orders`; broken files survive!
+        r2.directory_path = "orders".to_string();
+        r2.sort_order = 0;
+        r1.sort_order = 1;
+        let after_batch = save_personal_request_batch(
+            root,
+            vec![r1.clone(), r2.clone()],
+            vec!["orders".to_string(), "orders/admin".to_string()],
+        )
+        .expect("batch save");
+        assert_eq!(fs::read(&broken_root).unwrap(), broken_bytes);
+        assert_eq!(fs::read(&broken_nested).unwrap(), broken_bytes);
+        assert!(after_batch
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "requests/broken.req.json"));
+        assert!(after_batch
+            .parse_errors
+            .iter()
+            .any(|e| e.relative_path == "requests/orders/admin/broken-nested.req.json"));
+        let b_r1 = after_batch.requests.iter().find(|r| r.id == "req-1").unwrap();
+        let b_r2 = after_batch.requests.iter().find(|r| r.id == "req-2").unwrap();
+        assert_eq!(b_r1.directory_path, "orders/admin");
+        assert_eq!(b_r1.sort_order, 1);
+        assert_eq!(b_r2.directory_path, "orders");
+        assert_eq!(b_r2.sort_order, 0);
+
+        // 4. Rename `orders` -> `billing`: updates directories & request directory_path!
+        let renamed = rename_personal_request_directory(root, "orders", "billing")
+            .expect("rename orders -> billing");
+        assert_eq!(renamed.directories, vec!["billing", "billing/admin"]);
+        assert_eq!(
+            renamed
+                .requests
+                .iter()
+                .find(|r| r.id == "req-1")
+                .unwrap()
+                .directory_path,
+            "billing/admin"
+        );
+        assert_eq!(
+            renamed
+                .requests
+                .iter()
+                .find(|r| r.id == "req-2")
+                .unwrap()
+                .directory_path,
+            "billing"
+        );
+        assert_eq!(fs::read(&broken_nested).unwrap(), broken_bytes);
+
+        // 5. Delete `billing/admin` with delete_requests=false -> moves req-1 to parent `billing`.
+        let moved = delete_personal_request_directory(root, "billing/admin", false)
+            .expect("delete billing/admin without deleting requests");
+        assert_eq!(moved.directories, vec!["billing"]);
+        assert_eq!(
+            moved
+                .requests
+                .iter()
+                .find(|r| r.id == "req-1")
+                .unwrap()
+                .directory_path,
+            "billing"
+        );
+
+        // 6. Delete `billing` with delete_requests=true -> deletes req-1 & req-2, keeps broken!
+        let purged = delete_personal_request_directory(root, "billing", true)
+            .expect("delete billing with requests");
+        assert!(purged.directories.is_empty());
+        assert!(purged.requests.is_empty());
+        assert_eq!(fs::read(&broken_root).unwrap(), broken_bytes);
+        assert_eq!(fs::read(&broken_nested).unwrap(), broken_bytes);
+
+        // 7. Validation guards: traversal, rename into descendant, duplicate ID, plaintext secret.
+        assert!(create_personal_request_directory(root, "../escape").is_err());
+        assert!(rename_personal_request_directory(root, "a", "a/b").is_err());
+        let dup_err = save_personal_request_batch(root, vec![r1.clone(), r1.clone()], vec![])
+            .expect_err("duplicate IDs must fail");
+        assert_eq!(dup_err.code, "desktop.invalid_input");
+
+        let mut bad_sec = sample_req("bad-sec", "Bad", "https://example.com", "secret-dir");
+        bad_sec.headers.push(crate::workspace_store::RequestKvItem {
             key: "Authorization".to_string(),
-            value: "Bearer smp_live_secret_value_123456".to_string(),
+            value: "Bearer real-plaintext-secret-token".to_string(),
             enabled: true,
             description: String::new(),
         });
-        let err = save_personal_requests(root, &[bad], &["safe".to_string()])
-            .expect_err("plaintext secret must be blocked");
-        assert!(
-            err.code.contains("secret") || err.message_zh.contains("明文"),
-            "unexpected error: {err:?}"
-        );
-
-        let after = list_personal_requests(root).expect("reload");
-        assert_eq!(after.requests.len(), 1);
-        assert_eq!(after.requests[0].id, "req-clean");
-    }
-
-    #[test]
-    fn list_personal_requests_reports_corrupt_file_in_parse_errors_without_blocking_healthy() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-
-        let healthy = sample_req("req-ok", "Healthy", "", "https://api.example.com/ok");
-        save_personal_requests(root, &[healthy], &[]).expect("save healthy");
-        fs::write(root.join("requests/broken.req.json"), "{ invalid json").expect("write broken");
-
-        let listed = list_personal_requests(root).expect("list should still succeed");
-        assert_eq!(listed.requests.len(), 1);
-        assert_eq!(listed.requests[0].id, "req-ok");
-        assert_eq!(listed.parse_errors.len(), 1);
-        assert!(listed.parse_errors[0].relative_path.ends_with("broken.req.json"));
+        let sec_err = save_personal_request_batch(root, vec![bad_sec], vec!["secret-dir".to_string()])
+            .expect_err("plaintext secret must fail closed");
+        assert_eq!(sec_err.code, "protocol.secret_plaintext_forbidden");
+        assert!(!root.join("requests/secret-dir").exists());
     }
 }

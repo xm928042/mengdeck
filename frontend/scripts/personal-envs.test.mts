@@ -67,7 +67,10 @@ function createFakeTransport(initial: EnvironmentSpec[]) {
   const transport: HostTransport = {
     async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
       if (cmd === HOST_IPC_COMMANDS.personalEnvList) {
-        return Array.from(envs.values()).map((e) => structuredClone(e)) as T
+        return {
+          environments: Array.from(envs.values()).map((e) => structuredClone(e)),
+          parse_errors: [],
+        } as T
       }
       if (cmd === HOST_IPC_COMMANDS.personalEnvSave) {
         const env = structuredClone(args?.env as EnvironmentSpec)

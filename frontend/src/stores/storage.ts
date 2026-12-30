@@ -7,6 +7,7 @@ import type {
   ServerProfileSummary,
   StorageStatus,
   UnifiedGatewayStatus,
+  WorkspaceParseError,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
 import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from './requests.ts'
@@ -59,10 +60,12 @@ export const useStorageStore = defineStore('storage', () => {
   const profilesLoading = ref(false)
 
   const personalEnvs = ref<EnvironmentSpec[]>([])
+  const personalEnvParseErrors = ref<WorkspaceParseError[]>([])
   const activePersonalEnvSlug = ref<string | null>(null)
   const explicitlyClearedPersonalEnv = ref<boolean>(
     readStoredPersonalEnvPref() === PERSONAL_ENV_NONE_SENTINEL,
   )
+  const rootInvalidNotice = ref<DesktopHostError | null>(null)
 
   const root = computed(() => status.value?.root ?? '')
   const initialized = computed(() => Boolean(status.value?.initialized))
@@ -85,14 +88,21 @@ export const useStorageStore = defineStore('storage', () => {
     gatewayError.value = null
   }
 
+  function applyStorageStatus(next: StorageStatus): void {
+    status.value = next
+    rootInvalidNotice.value = next.used_fallback && next.notice ? next.notice : null
+  }
+
   async function refreshStorageStatus(): Promise<StorageStatus | null> {
     loading.value = true
     try {
       const next = await client.storageGetStatus()
-      status.value = next
+      applyStorageStatus(next)
       return next
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      const parsed = parseHostError(err)
+      lastError.value = parsed
+      rootInvalidNotice.value = parsed
       return status.value
     } finally {
       loading.value = false
@@ -104,7 +114,7 @@ export const useStorageStore = defineStore('storage', () => {
     lastError.value = null
     try {
       const next = await client.storageChangeRoot(targetPath, migrate)
-      status.value = next
+      applyStorageStatus(next)
       const tabsStore = useTabsStore()
       const undoStore = useUndoHistoryStore()
       const requestsStore = useRequestsStore()
@@ -119,6 +129,27 @@ export const useStorageStore = defineStore('storage', () => {
     } finally {
       changing.value = false
     }
+  }
+
+  async function resetToDefault(): Promise<StorageStatus | null> {
+    changing.value = true
+    lastError.value = null
+    try {
+      const next = await client.storageResetToDefault()
+      applyStorageStatus(next)
+      activePersonalEnvSlug.value = null
+      rootInvalidNotice.value = null
+      return next
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    } finally {
+      changing.value = false
+    }
+  }
+
+  function dismissRootInvalidNotice(): void {
+    rootInvalidNotice.value = null
   }
 
   async function refreshGatewayStatus(): Promise<UnifiedGatewayStatus | null> {
@@ -193,8 +224,10 @@ export const useStorageStore = defineStore('storage', () => {
 
   async function refreshPersonalEnvs(): Promise<EnvironmentSpec[]> {
     try {
-      const list = await client.personalEnvList()
+      const snap = await client.personalEnvList()
+      const list = snap.environments ?? []
       personalEnvs.value = list
+      personalEnvParseErrors.value = snap.parse_errors ?? []
       if (
         activePersonalEnvSlug.value &&
         list.some((env) => env.slug === activePersonalEnvSlug.value)
@@ -274,6 +307,42 @@ export const useStorageStore = defineStore('storage', () => {
     }
   }
 
+  async function savePersonalEnv(
+    env: EnvironmentSpec,
+    previousSlug?: string | null,
+    renamedKeys?: Record<string, string> | null,
+  ): Promise<EnvironmentSpec | null> {
+    lastError.value = null
+    try {
+      const saved = await client.personalEnvSave(env, previousSlug ?? null, renamedKeys ?? null)
+      await refreshPersonalEnvs()
+      if (previousSlug && activePersonalEnvSlug.value === previousSlug) {
+        activePersonalEnvSlug.value = saved.slug
+      }
+      return saved
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    }
+  }
+
+  async function deletePersonalEnv(slug: string): Promise<boolean> {
+    lastError.value = null
+    try {
+      const ok = await client.personalEnvDelete(slug)
+      if (ok) {
+        if (activePersonalEnvSlug.value === slug) {
+          activePersonalEnvSlug.value = null
+        }
+        await refreshPersonalEnvs()
+      }
+      return ok
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
+  }
+
   async function initialize(): Promise<void> {
     await Promise.all([
       refreshStorageStatus(),
@@ -294,7 +363,9 @@ export const useStorageStore = defineStore('storage', () => {
     serverProfiles,
     profilesLoading,
     personalEnvs,
+    personalEnvParseErrors,
     activePersonalEnvSlug,
+    rootInvalidNotice,
     root,
     initialized,
     isGatewayRunning,
@@ -304,8 +375,11 @@ export const useStorageStore = defineStore('storage', () => {
     isServerSignedIn,
     setClient,
     clearErrors,
+    applyStorageStatus,
     refreshStorageStatus,
     changeRoot,
+    resetToDefault,
+    dismissRootInvalidNotice,
     refreshGatewayStatus,
     startGateway,
     stopGateway,
@@ -314,6 +388,8 @@ export const useStorageStore = defineStore('storage', () => {
     refreshPersonalEnvs,
     setActivePersonalEnvSlug,
     savePersonalEnvBatch,
+    savePersonalEnv,
+    deletePersonalEnv,
     initialize,
   }
 })

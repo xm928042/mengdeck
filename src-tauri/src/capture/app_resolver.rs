@@ -495,7 +495,7 @@ pub(crate) fn parse_windows_tasklist_image(output: &str) -> Option<String> {
 
 /// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` text to locate the socket inode matching
 /// `(client_ip, client_port) -> (_, proxy_port)` (client perspective).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_proc_net_tcp_inode(
     content: &str,
     client_ip: IpAddr,

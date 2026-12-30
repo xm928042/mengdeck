@@ -92,6 +92,45 @@ jobs:
           cargo install --git https://github.com/xm928042/simmock-core.git \
             --rev "${core_rev}" simmock-cli --locked
 
+      - name: Verify Cargo.lock matches git rev
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+
+          toml_text = open("src-tauri/Cargo.toml", encoding="utf-8").read()
+          m = re.search(
+              r'simmock-core\.git"[^}\n]*\brev\s*=\s*"([0-9a-f]{7,40})"',
+              toml_text,
+          )
+          assert m, "simmock-core rev not found in src-tauri/Cargo.toml"
+          expected_rev = m.group(1)
+
+          lock_text = open("src-tauri/Cargo.lock", encoding="utf-8").read()
+          expected_prefix = "git+https://github.com/xm928042/simmock-core.git"
+          found = {}
+          for block in re.split(r'\n(?=\[\[package\]\])', lock_text):
+              nm = re.search(r'^name\s*=\s*"([^"]+)"', block, re.M)
+              if not nm:
+                  continue
+              name = nm.group(1)
+              if not name.startswith("simmock-") or name in ("mengdeck", "mengdeck_lib"):
+                  continue
+              sm = re.search(r'^source\s*=\s*"([^"]+)"', block, re.M)
+              src = sm.group(1) if sm else ""
+              if not src.startswith(expected_prefix):
+                  sys.exit(f"ERROR: {name} source {src!r} does not start with {expected_prefix!r}")
+              found[name] = src
+
+          assert "simmock-protocol" in found, "simmock-protocol not found in src-tauri/Cargo.lock"
+          proto_src = found["simmock-protocol"]
+          assert expected_rev in proto_src, (
+              f"ERROR: simmock-protocol source {proto_src!r} does not contain expected rev {expected_rev!r}"
+          )
+          print(f"OK: {len(found)} simmock-* packages locked to {proto_src}")
+          PY
+
       - name: Check Rust host targets
         working-directory: src-tauri
         run: cargo check --all-targets --locked
@@ -102,4 +141,4 @@ jobs:
 
       - name: Run Rust host tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast

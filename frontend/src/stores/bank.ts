@@ -5,8 +5,11 @@ import type {
   BankOperationResult,
   BankVariableSetSpec,
   DataSourceHealthReport,
+  DataSourceSpec,
   DesktopHostError,
   JsonValue,
+  SecretSlotDescriptor,
+  WorkspaceParseError,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
 import { useWorkspaceStore } from './workspace.ts'
@@ -28,10 +31,14 @@ export const useBankStore = defineStore('bank', () => {
   const opVarsDraftByKey = ref<Record<string, string>>({})
   const lastError = ref<DesktopHostError | null>(null)
 
-  // Personal Domain variable sets & operations
-  const bankMode = ref<'workspace' | 'personal'>('workspace')
+  // Personal Domain variable sets, datasources & operations
+  const bankMode = ref<'workspace' | 'personal'>('personal')
   const personalSets = ref<BankVariableSetSpec[]>([])
+  const personalBankParseErrors = ref<WorkspaceParseError[]>([])
+  const personalDatasources = ref<DataSourceSpec[]>([])
+  const personalDatasourceParseErrors = ref<DesktopHostError[]>([])
   const personalLoading = ref(false)
+  const personalDsLoading = ref(false)
   const personalSaving = ref(false)
   const personalError = ref<DesktopHostError | null>(null)
 
@@ -52,9 +59,10 @@ export const useBankStore = defineStore('bank', () => {
     personalLoading.value = true
     personalError.value = null
     try {
-      const list = await client.personalBankSetList()
-      personalSets.value = list
-      return list
+      const snap = await client.personalBankSetList()
+      personalSets.value = snap.sets ?? []
+      personalBankParseErrors.value = snap.parse_errors ?? []
+      return personalSets.value
     } catch (err: unknown) {
       personalError.value = parseHostError(err)
       return personalSets.value
@@ -63,7 +71,11 @@ export const useBankStore = defineStore('bank', () => {
     }
   }
 
-  async function savePersonalSet(set: BankVariableSetSpec): Promise<BankVariableSetSpec | null> {
+  async function savePersonalSet(
+    set: BankVariableSetSpec,
+    previousSlug?: string | null,
+    renamedKeys?: Record<string, string> | null,
+  ): Promise<BankVariableSetSpec | null> {
     personalSaving.value = true
     personalError.value = null
     try {
@@ -74,7 +86,11 @@ export const useBankStore = defineStore('bank', () => {
         ),
         operations: set.operations ?? [],
       }
-      const saved = await client.personalBankSetSave(sanitized)
+      const saved = await client.personalBankSetSave(
+        sanitized,
+        previousSlug ?? null,
+        renamedKeys ?? null,
+      )
       await refreshPersonalSets()
       return saved
     } catch (err: unknown) {
@@ -83,6 +99,86 @@ export const useBankStore = defineStore('bank', () => {
     } finally {
       personalSaving.value = false
     }
+  }
+
+  async function refreshPersonalDatasources(): Promise<DataSourceSpec[]> {
+    personalDsLoading.value = true
+    try {
+      const snap = await client.personalBankDatasourceList()
+      personalDatasources.value = snap.datasources ?? []
+      personalDatasourceParseErrors.value = snap.parse_errors ?? []
+      return personalDatasources.value
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return personalDatasources.value
+    } finally {
+      personalDsLoading.value = false
+    }
+  }
+
+  async function savePersonalDatasource(
+    datasource: DataSourceSpec,
+    password?: string | null,
+  ): Promise<DataSourceSpec | null> {
+    personalSaving.value = true
+    personalError.value = null
+    try {
+      const saved = await client.personalBankDatasourceSave(datasource, password ?? null)
+      await refreshPersonalDatasources()
+      return saved
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return null
+    } finally {
+      personalSaving.value = false
+    }
+  }
+
+  async function deletePersonalDatasource(key: string): Promise<boolean> {
+    personalSaving.value = true
+    personalError.value = null
+    try {
+      const ok = await client.personalBankDatasourceDelete(key)
+      if (ok) await refreshPersonalDatasources()
+      return ok
+    } catch (err: unknown) {
+      personalError.value = parseHostError(err)
+      return false
+    } finally {
+      personalSaving.value = false
+    }
+  }
+
+  async function testPersonalDatasource(key: string): Promise<DataSourceHealthReport | null> {
+    const cleanKey = key.trim()
+    if (!cleanKey) return null
+    testingByKey.value = { ...testingByKey.value, [cleanKey]: true }
+    testErrorByKey.value = { ...testErrorByKey.value, [cleanKey]: null }
+    personalError.value = null
+    try {
+      const report = await client.personalBankDatasourceTest(cleanKey)
+      healthByKey.value = { ...healthByKey.value, [cleanKey]: report }
+      return report
+    } catch (err: unknown) {
+      const parsed = parseHostError(err)
+      testErrorByKey.value = { ...testErrorByKey.value, [cleanKey]: parsed }
+      personalError.value = parsed
+      return null
+    } finally {
+      testingByKey.value = { ...testingByKey.value, [cleanKey]: false }
+    }
+  }
+
+  async function setSecretSlot(slot: SecretSlotDescriptor, value: string): Promise<boolean> {
+    return client.secretSetSlot(slot, value)
+  }
+
+  async function hasSecretSlot(slot: SecretSlotDescriptor): Promise<boolean> {
+    return client.secretHasSlot(slot)
+  }
+
+  async function deleteSecretSlot(slot: SecretSlotDescriptor): Promise<void> {
+    await client.secretDeleteSlot(slot)
   }
 
   async function deletePersonalSet(slug: string): Promise<boolean> {
@@ -279,7 +375,11 @@ export const useBankStore = defineStore('bank', () => {
     lastError,
     bankMode,
     personalSets,
+    personalBankParseErrors,
+    personalDatasources,
+    personalDatasourceParseErrors,
     personalLoading,
+    personalDsLoading,
     personalSaving,
     personalError,
     setClient,
@@ -288,6 +388,13 @@ export const useBankStore = defineStore('bank', () => {
     refreshPersonalSets,
     savePersonalSet,
     deletePersonalSet,
+    refreshPersonalDatasources,
+    savePersonalDatasource,
+    deletePersonalDatasource,
+    testPersonalDatasource,
+    setSecretSlot,
+    hasSecretSlot,
+    deleteSecretSlot,
     runPersonalOperation,
     resetForWorkspace,
     setOpVarsDraft,

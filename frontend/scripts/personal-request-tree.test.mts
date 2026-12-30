@@ -41,7 +41,7 @@ function setup() {
         return structuredClone(remoteCollection) as T
       }
       if (cmd === HOST_IPC_COMMANDS.personalEnvList) {
-        return structuredClone(remotePersonalEnvs) as T
+        return { environments: structuredClone(remotePersonalEnvs), parse_errors: [] } as T
       }
       if (cmd === HOST_IPC_COMMANDS.personalRequestSaveAll) {
         const res = await demo.invoke<PersonalRequestsSnapshot>(cmd, args)

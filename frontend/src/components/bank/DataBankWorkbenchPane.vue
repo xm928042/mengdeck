@@ -21,6 +21,7 @@ import {
   Trash2,
   Variable,
 } from 'lucide-vue-next'
+import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
@@ -45,13 +46,15 @@ import { cloneValue } from '../../utils/apiDraft.ts'
 import type { RichTooltipMetaItem, RichTooltipPayload } from '../../utils/globalTooltip.ts'
 import {
   bankSetSecretScope,
-  bankVarSecretScope,
+  buildBankSetSecretSlot,
+  buildDatasourceSecretSlot,
   createDefaultBankOperation,
   createDefaultBankVariable,
   createDefaultDataSource,
   defaultDatasourceSecretRef,
   defaultPortForDbType,
   findDependentOperationsForDatasource,
+  isValidBankVarSymbol,
   isValidEntityKey,
   normalizeBankVariableForSave,
   parseSecretRefCandidates,
@@ -154,7 +157,7 @@ const opTypeOptions = computed<SmSelectOption[]>(() => [
 // =============================================================================
 
 const datasources = computed<DataSourceSpec[]>(() =>
-  isPersonalMode.value ? [] : workspace.activeBank.datasources,
+  isPersonalMode.value ? bank.personalDatasources : workspace.activeBank.datasources,
 )
 
 const activeSets = computed<BankVariableSetSpec[]>(() => {
@@ -225,11 +228,16 @@ const selectedDsSecretCandidates = computed(() => {
   return parseSecretRefCandidates(raw)
 })
 
+const dsSecretFallbackWarn = ref('')
+const dsSlotSecretExists = ref<Record<string, boolean>>({})
+
 const selectedDsSecretStatus = computed<
   'none' | 'invalid' | 'stored' | 'missing' | 'server_managed'
 >(() => {
-  const raw = selectedDs.value?.secret_ref?.trim() ?? ''
+  const ds = selectedDs.value
+  const raw = ds?.secret_ref?.trim() ?? ''
   if (!raw) return 'none'
+  if (ds && dsSlotSecretExists.value[ds.key]) return 'stored'
   const candidates = selectedDsSecretCandidates.value
   if (candidates.length === 0) {
     return isReadOnlyDs.value ? 'server_managed' : 'invalid'
@@ -239,6 +247,24 @@ const selectedDsSecretStatus = computed<
   )
   return found ? 'stored' : 'missing'
 })
+
+function buildCurrentDsSlot(dsKey: string) {
+  return buildDatasourceSecretSlot({
+    domain: isPersonalMode.value ? 'personal' : 'project',
+    projectCode: isPersonalMode.value ? null : workspace.snapshot?.record.project_code ?? null,
+    datasourceKey: dsKey,
+  })
+}
+
+async function refreshDsSlotPresence(ds: DataSourceSpec | null): Promise<void> {
+  if (!ds || !ds.secret_ref?.trim()) return
+  try {
+    const exists = await bank.hasSecretSlot(buildCurrentDsSlot(ds.key))
+    dsSlotSecretExists.value = { ...dsSlotSecretExists.value, [ds.key]: exists }
+  } catch {
+    dsSlotSecretExists.value = { ...dsSlotSecretExists.value, [ds.key]: false }
+  }
+}
 
 const selectedDsHealth = computed(() => {
   const ds = selectedDs.value
@@ -342,6 +368,13 @@ function updateSelectedDatasource(mutator: (draft: DataSourceSpec) => void): voi
   saveActionError.value = ''
   const next = cloneValue(ds)
   mutator(next)
+  if (isPersonalMode.value) {
+    const idx = bank.personalDatasources.findIndex((item) => item.key === ds.key)
+    if (idx >= 0) {
+      bank.personalDatasources.splice(idx, 1, next)
+    }
+    return
+  }
   workspace.upsertDatasource(next, ds.key)
 }
 
@@ -359,7 +392,11 @@ function handleDsDbTypeChange(nextType: DataSourceType): void {
       next.host = ''
       next.username = ''
     } else if (!next.secret_ref) {
-      next.secret_ref = defaultDatasourceSecretRef(next.key)
+      next.secret_ref = defaultDatasourceSecretRef(
+        next.key,
+        isPersonalMode.value ? 'personal' : 'project',
+        workspace.snapshot?.record.project_code ?? null,
+      )
     }
   })
 }
@@ -391,7 +428,7 @@ function handleDsPortInput(raw: string): void {
   })
 }
 
-function handleAddDatasource(): void {
+async function handleAddDatasource(): Promise<void> {
   dsNotice.value = ''
   dsError.value = ''
   const created = createDefaultDataSource(
@@ -399,16 +436,52 @@ function handleAddDatasource(): void {
     'local',
     datasources.value.map((item) => item.key),
   )
+  if (isPersonalMode.value) {
+    created.secret_ref = defaultDatasourceSecretRef(created.key, 'personal')
+    const saved = await bank.savePersonalDatasource(created)
+    if (saved) {
+      loadDatasourceIntoEditor(saved)
+      dsNotice.value = t('bank.dsSavedMsg', { key: saved.key })
+    } else if (bank.personalError) {
+      dsError.value = formatHostError(bank.personalError, workbench.locale)
+    }
+    return
+  }
   const inserted = workspace.upsertDatasource(created)
   if (inserted) {
     loadDatasourceIntoEditor(inserted)
   }
 }
 
+async function handleSavePersonalDatasource(): Promise<void> {
+  const ds = selectedDs.value
+  if (!ds || ds.managed_by_server || !isPersonalMode.value) return
+  dsNotice.value = ''
+  dsError.value = ''
+  const trimmedKey = draftDsKey.value.trim()
+  if (!isValidEntityKey(trimmedKey)) {
+    dsKeyError.value = t('bank.dsKeyInvalid')
+    return
+  }
+  const next = cloneValue(ds)
+  next.key = trimmedKey
+  if (next.db_type !== 'sqlite' && !next.secret_ref) {
+    next.secret_ref = defaultDatasourceSecretRef(trimmedKey, 'personal')
+  }
+  const saved = await bank.savePersonalDatasource(next)
+  if (saved) {
+    loadDatasourceIntoEditor(saved)
+    await refreshDsSlotPresence(saved)
+    dsNotice.value = t('bank.dsSavedMsg', { key: saved.key })
+  } else if (bank.personalError) {
+    dsError.value = formatHostError(bank.personalError, workbench.locale)
+  }
+}
+
 async function handleDeleteDatasource(ds: DataSourceSpec): Promise<void> {
   if (ds.managed_by_server) return
   const dependentOps = findDependentOperationsForDatasource(
-    workspace.activeBank.sets ?? [],
+    isPersonalMode.value ? bank.personalSets : (workspace.activeBank.sets ?? []),
     ds.key,
   )
   const detail =
@@ -427,6 +500,18 @@ async function handleDeleteDatasource(ds: DataSourceSpec): Promise<void> {
   if (!confirmed) return
   dsNotice.value = ''
   dsError.value = ''
+  if (isPersonalMode.value) {
+    const deleted = await bank.deletePersonalDatasource(ds.key)
+    if (deleted) {
+      dsNotice.value = t('bank.dsDeletedMsg', { key: ds.key })
+      if (selectedDsKey.value === ds.key) {
+        loadDatasourceIntoEditor(datasources.value[0] ?? null)
+      }
+    } else if (bank.personalError) {
+      dsError.value = formatHostError(bank.personalError, workbench.locale)
+    }
+    return
+  }
   const deleted = workspace.deleteDatasource(ds.key)
   if (deleted && selectedDsKey.value === ds.key) {
     loadDatasourceIntoEditor(datasources.value[0] ?? null)
@@ -438,7 +523,11 @@ function handleFillDefaultDsSecretRef(): void {
   if (!ds || ds.managed_by_server) return
   const keyForRef = committedDsKey.value || ds.key
   updateSelectedDatasource((next) => {
-    next.secret_ref = defaultDatasourceSecretRef(keyForRef)
+    next.secret_ref = defaultDatasourceSecretRef(
+      keyForRef,
+      isPersonalMode.value ? 'personal' : 'project',
+      workspace.snapshot?.record.project_code ?? null,
+    )
   })
 }
 
@@ -458,14 +547,9 @@ async function handleSaveDsPassword(): Promise<void> {
 
   dsNotice.value = ''
   dsError.value = ''
+  dsSecretFallbackWarn.value = ''
   if (rawRef.startsWith('env://')) {
     dsError.value = t('bank.dsSecretReadonlyRefErr')
-    wipeDsSecretBuffer()
-    return
-  }
-  const target = parseSecretRefTarget(rawRef)
-  if (!target) {
-    dsError.value = t('bank.dsSecretInvalidRefErr')
     wipeDsSecretBuffer()
     return
   }
@@ -473,10 +557,10 @@ async function handleSaveDsPassword(): Promise<void> {
   const seq = ++dsSecretOpSeq
   const opWsId = workspace.activeWorkspaceId
   const opDsKey = ds.key
-  const candidates = parseSecretRefCandidates(rawRef)
+  const slot = buildCurrentDsSlot(opDsKey)
   dsSecretBusy.value = true
   try {
-    await workspace.setSecretValue(target.scope, target.key, password)
+    const storedInOs = await bank.setSecretSlot(slot, password)
     if (
       seq !== dsSecretOpSeq ||
       workspace.activeWorkspaceId !== opWsId ||
@@ -484,12 +568,16 @@ async function handleSaveDsPassword(): Promise<void> {
     ) {
       return
     }
-    if (workspace.lastError) {
-      dsError.value = formatHostError(workspace.lastError, workbench.locale)
-      return
+    dsSlotSecretExists.value = { ...dsSlotSecretExists.value, [opDsKey]: true }
+    if (!storedInOs) {
+      dsSecretFallbackWarn.value = t('bank.secretFallbackWarning')
     }
-    await refreshCandidateScopes(candidates)
-    dsNotice.value = t('bank.dsSecretSavedMsg', { scope: target.scope, key: target.key })
+    dsNotice.value = t('bank.dsSecretSavedMsg', {
+      scope: `${isPersonalMode.value ? 'personal' : 'project'}/ds/${opDsKey}`,
+      key: 'password',
+    })
+  } catch (err: unknown) {
+    dsError.value = formatHostError(err, workbench.locale)
   } finally {
     wipeDsSecretBuffer()
     if (seq === dsSecretOpSeq) {
@@ -505,23 +593,19 @@ async function handleDeleteDsPassword(): Promise<void> {
 
   dsNotice.value = ''
   dsError.value = ''
+  dsSecretFallbackWarn.value = ''
   if (rawRef.startsWith('env://')) {
     dsError.value = t('bank.dsSecretReadonlyRefErr')
-    return
-  }
-  const target = parseSecretRefTarget(rawRef)
-  if (!target) {
-    dsError.value = t('bank.dsSecretInvalidRefErr')
     return
   }
 
   const seq = ++dsSecretOpSeq
   const opWsId = workspace.activeWorkspaceId
   const opDsKey = ds.key
-  const candidates = parseSecretRefCandidates(rawRef)
+  const slot = buildCurrentDsSlot(opDsKey)
   dsSecretBusy.value = true
   try {
-    const ok = await workspace.deleteSecretValue(target.scope, target.key)
+    await bank.deleteSecretSlot(slot)
     if (
       seq !== dsSecretOpSeq ||
       workspace.activeWorkspaceId !== opWsId ||
@@ -529,12 +613,13 @@ async function handleDeleteDsPassword(): Promise<void> {
     ) {
       return
     }
-    if (!ok && workspace.lastError) {
-      dsError.value = formatHostError(workspace.lastError, workbench.locale)
-      return
-    }
-    await refreshCandidateScopes(candidates)
-    dsNotice.value = t('bank.dsSecretDeletedMsg', { scope: target.scope, key: target.key })
+    dsSlotSecretExists.value = { ...dsSlotSecretExists.value, [opDsKey]: false }
+    dsNotice.value = t('bank.dsSecretDeletedMsg', {
+      scope: `${isPersonalMode.value ? 'personal' : 'project'}/ds/${opDsKey}`,
+      key: 'password',
+    })
+  } catch (err: unknown) {
+    dsError.value = formatHostError(err, workbench.locale)
   } finally {
     if (seq === dsSecretOpSeq) {
       dsSecretBusy.value = false
@@ -547,6 +632,12 @@ async function handleTestDatasource(): Promise<void> {
   if (!ds) return
   dsNotice.value = ''
   dsError.value = ''
+  if (isPersonalMode.value) {
+    await handleSavePersonalDatasource()
+    if (dsError.value) return
+    await bank.testPersonalDatasource(selectedDs.value?.key ?? ds.key)
+    return
+  }
   if (!ds.managed_by_server && !commitDsKeyRename()) {
     dsError.value = dsKeyError.value || t('bank.validationPendingKeyError')
     return
@@ -792,6 +883,7 @@ async function handleDeleteSelectedSet(): Promise<void> {
 const selectedVarKey = ref<string | null>(null)
 const draftVarKey = ref('')
 const draftVarName = ref('')
+const draftVarDesc = ref('')
 const draftVarValue = ref('')
 const draftVarSource = ref('manual')
 const draftVarIsSecret = ref(false)
@@ -799,7 +891,15 @@ const varSecretInput = ref('')
 const varSecretBusy = ref(false)
 const varNotice = ref('')
 const varError = ref('')
+const varSecretFallbackWarn = ref('')
+const varSlotSecretExists = ref<Record<string, boolean>>({})
 const batchVarModalOpen = ref(false)
+
+const draftVarSymbolError = computed<string>(() => {
+  const trimmed = draftVarName.value.trim()
+  if (!trimmed) return ''
+  return isValidBankVarSymbol(trimmed) ? '' : t('bank.varSymbolInvalid')
+})
 
 const selectedVariable = computed<BankVariableSpec | null>(() => {
   const list = selectedSetVariables.value
@@ -812,16 +912,35 @@ const selectedVariable = computed<BankVariableSpec | null>(() => {
 })
 
 const activeVarSecretScope = computed<string>(() =>
-  isPersonalMode.value
-    ? bankSetSecretScope(selectedSet.value?.slug ?? 'global')
-    : bankVarSecretScope(),
+  bankSetSecretScope(selectedSet.value?.slug ?? 'global'),
 )
+
+function buildCurrentVarSlot(varKey: string) {
+  return buildBankSetSecretSlot({
+    domain: isPersonalMode.value ? 'personal' : 'project',
+    projectCode: isPersonalMode.value ? null : workspace.snapshot?.record.project_code ?? null,
+    setSlug: selectedSet.value?.slug ?? 'global',
+    varKey,
+  })
+}
 
 const isSelectedVarSecretStored = computed<boolean>(() => {
   const key = selectedVariable.value?.key.trim()
   if (!key) return false
-  return (workspace.secretKeyCache[activeVarSecretScope.value] ?? []).includes(key)
+  return Boolean(varSlotSecretExists.value[key]) ||
+    (workspace.secretKeyCache[activeVarSecretScope.value] ?? []).includes(key)
 })
+
+async function refreshVarSlotPresence(varKey: string | null): Promise<void> {
+  const clean = varKey?.trim()
+  if (!clean) return
+  try {
+    const exists = await bank.hasSecretSlot(buildCurrentVarSlot(clean))
+    varSlotSecretExists.value = { ...varSlotSecretExists.value, [clean]: exists }
+  } catch {
+    varSlotSecretExists.value = { ...varSlotSecretExists.value, [clean]: false }
+  }
+}
 
 function wipeVarSecretBuffer(): void {
   varSecretInput.value = ''
@@ -831,10 +950,12 @@ function loadVariableIntoEditor(v: BankVariableSpec | null): void {
   wipeVarSecretBuffer()
   varNotice.value = ''
   varError.value = ''
+  varSecretFallbackWarn.value = ''
   if (!v) {
     selectedVarKey.value = null
     draftVarKey.value = ''
     draftVarName.value = ''
+    draftVarDesc.value = ''
     draftVarValue.value = ''
     draftVarSource.value = 'manual'
     draftVarIsSecret.value = false
@@ -843,9 +964,13 @@ function loadVariableIntoEditor(v: BankVariableSpec | null): void {
   selectedVarKey.value = v.key
   draftVarKey.value = v.key
   draftVarName.value = v.name
+  draftVarDesc.value = v.description ?? ''
   draftVarValue.value = v.is_secret ? '' : (v.value ?? '')
   draftVarSource.value = v.source || 'manual'
   draftVarIsSecret.value = Boolean(v.is_secret)
+  if (v.is_secret) {
+    void refreshVarSlotPresence(v.key)
+  }
 }
 
 function selectVariable(key: string): void {
@@ -879,6 +1004,12 @@ async function handleSaveVariable(): Promise<void> {
     wipeVarSecretBuffer()
     return
   }
+  const cleanSymbol = draftVarName.value.trim()
+  if (cleanSymbol && !isValidBankVarSymbol(cleanSymbol)) {
+    varError.value = t('bank.varSymbolInvalid')
+    wipeVarSecretBuffer()
+    return
+  }
 
   const existingByKey = currentSet.variables.find((v) => v.key === cleanKey) ?? null
   const isRenamingIntoExisting =
@@ -898,13 +1029,16 @@ async function handleSaveVariable(): Promise<void> {
   }
 
   // Strictly normalize secrets: never write value: "" for an existing or newly flagged secret.
-  const normalized = normalizeBankVariableForSave(existingByKey, {
-    key: cleanKey,
-    name: draftVarName.value.trim() || cleanKey,
-    value: draftVarIsSecret.value ? null : draftVarValue.value,
-    is_secret: draftVarIsSecret.value,
-    source: draftVarSource.value.trim() || 'manual',
-  })
+  const normalized: BankVariableSpec = {
+    ...normalizeBankVariableForSave(existingByKey, {
+      key: cleanKey,
+      name: draftVarName.value.trim() || cleanKey,
+      value: draftVarIsSecret.value ? null : draftVarValue.value,
+      is_secret: draftVarIsSecret.value,
+      source: draftVarSource.value.trim() || 'manual',
+    }),
+    description: draftVarDesc.value.trim() || null,
+  }
 
   const secretToWrite = draftVarIsSecret.value
     ? resolveSecretInputForUpdate(varSecretInput.value)
@@ -931,12 +1065,11 @@ async function handleSaveVariable(): Promise<void> {
     const ok = await persistSetMutation(nextSet, currentSet.slug)
     if (!ok) return
     if (secretToWrite !== null) {
-      const targetScope = activeVarSecretScope.value
-      const fallbackActive = await workspace.setSecretValue(targetScope, cleanKey, secretToWrite)
-      void fallbackActive
-      if (workspace.lastError) {
-        varError.value = formatHostError(workspace.lastError, workbench.locale)
-        return
+      varSecretFallbackWarn.value = ''
+      const storedInOs = await bank.setSecretSlot(buildCurrentVarSlot(cleanKey), secretToWrite)
+      varSlotSecretExists.value = { ...varSlotSecretExists.value, [cleanKey]: true }
+      if (!storedInOs) {
+        varSecretFallbackWarn.value = t('bank.secretFallbackWarning')
       }
       varNotice.value = t('bank.varSecretSavedMsg', { key: cleanKey })
     }
@@ -971,17 +1104,16 @@ async function handleDeleteVariable(v: BankVariableSpec): Promise<void> {
 async function handleDeleteVarSecret(): Promise<void> {
   const key = selectedVariable.value?.key.trim()
   if (!key || varSecretBusy.value) return
-  const targetScope = activeVarSecretScope.value
   varSecretBusy.value = true
   varNotice.value = ''
   varError.value = ''
+  varSecretFallbackWarn.value = ''
   try {
-    const ok = await workspace.deleteSecretValue(targetScope, key)
-    if (!ok && workspace.lastError) {
-      varError.value = formatHostError(workspace.lastError, workbench.locale)
-      return
-    }
+    await bank.deleteSecretSlot(buildCurrentVarSlot(key))
+    varSlotSecretExists.value = { ...varSlotSecretExists.value, [key]: false }
     varNotice.value = t('bank.varSecretDeletedMsg', { key })
+  } catch (err: unknown) {
+    varError.value = formatHostError(err, workbench.locale)
   } finally {
     varSecretBusy.value = false
   }
@@ -1422,8 +1554,7 @@ async function handleSwitchBankMode(mode: 'workspace' | 'personal'): Promise<voi
   saveActionError.value = ''
   bank.setBankMode(mode)
   if (mode === 'personal') {
-    activeSubTab.value = 'sets'
-    await bank.refreshPersonalSets()
+    await Promise.all([bank.refreshPersonalSets(), bank.refreshPersonalDatasources()])
   }
   reconcileSelections()
 }
@@ -1436,8 +1567,8 @@ watch(
     }
     if (!nextWsId && bank.bankMode === 'workspace') {
       bank.setBankMode('personal')
-      activeSubTab.value = 'sets'
       void bank.refreshPersonalSets()
+      void bank.refreshPersonalDatasources()
     }
     clearAllSecretBuffers()
     saveNotice.value = ''
@@ -1458,6 +1589,7 @@ watch(
     if (mod === 'bank') {
       if (isPersonalMode.value) {
         void bank.refreshPersonalSets()
+        void bank.refreshPersonalDatasources()
       }
       void workspace.refreshSecretKeys(activeVarSecretScope.value)
     } else {
@@ -1572,8 +1704,14 @@ onBeforeUnmount(() => {
 
       <div v-if="isPersonalMode" class="sm-alert sm-alert--info" data-testid="bank-personal-note">
         <ShieldAlert :size="14" class="banner-icon" />
-        <span>{{ t('bank.personalReadonlyDsNote') }}</span>
+        <span>{{ t('bank.personalDatasourceNote') }}</span>
       </div>
+
+      <PersonalParseErrorsBanner
+        v-if="isPersonalMode"
+        :errors="bank.personalBankParseErrors"
+        :locale="workbench.locale"
+      />
 
       <div
         v-if="hasValidationErrors"
@@ -1607,7 +1745,6 @@ onBeforeUnmount(() => {
         </button>
 
         <button
-          v-if="!isPersonalMode"
           type="button"
           role="tab"
           class="sm-subtab"
@@ -1807,6 +1944,19 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <div v-if="varSecretFallbackWarn" class="sm-alert sm-alert--warning" role="alert" data-testid="bank-var-secret-fallback-warn">
+              <AlertTriangle :size="14" class="banner-icon" />
+              <span>{{ varSecretFallbackWarn }}</span>
+            </div>
+            <div v-if="varNotice" class="sm-alert sm-alert--success">
+              <CheckCircle2 :size="14" class="banner-icon" />
+              <span>{{ varNotice }}</span>
+            </div>
+            <div v-if="varError" class="sm-alert sm-alert--danger" role="alert">
+              <AlertTriangle :size="14" class="banner-icon" />
+              <span>{{ varError }}</span>
+            </div>
+
             <div class="bank-inline-grid">
               <div class="inline-list sm-scroll">
                 <div v-if="selectedSetVariables.length === 0" class="bank-list-empty">
@@ -1852,13 +2002,26 @@ onBeforeUnmount(() => {
                     />
                   </div>
                   <div class="sm-field">
-                    <label class="sm-field-label" for="sm-bank-var-name">{{ t('bank.varNameLabel') }}</label>
+                    <label class="sm-field-label" for="sm-bank-var-name">{{ t('bank.varSymbolLabel') }}</label>
                     <input
                       id="sm-bank-var-name"
                       v-model="draftVarName"
                       type="text"
+                      class="sm-input sm-mono"
+                      placeholder="default_tenant"
+                      data-testid="bank-var-symbol-input"
+                    />
+                    <span v-if="draftVarSymbolError" class="field-error-text">{{ draftVarSymbolError }}</span>
+                  </div>
+                  <div class="sm-field">
+                    <label class="sm-field-label" for="sm-bank-var-desc">{{ t('bank.varDescLabel') }}</label>
+                    <input
+                      id="sm-bank-var-desc"
+                      v-model="draftVarDesc"
+                      type="text"
                       class="sm-input"
-                      :placeholder="t('bank.varNamePlaceholder')"
+                      :placeholder="t('bank.varDescPlaceholder')"
+                      data-testid="bank-var-desc-input"
                     />
                   </div>
                   <div class="sm-field">
@@ -2404,6 +2567,17 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <div class="detail-header-actions">
+                <button
+                  v-if="isPersonalMode"
+                  type="button"
+                  class="sm-btn sm-btn--sm"
+                  :disabled="isReadOnlyDs || bank.personalSaving"
+                  data-testid="bank-ds-save-btn"
+                  @click="handleSavePersonalDatasource"
+                >
+                  <Save :size="12" />
+                  <span>{{ t('bank.saveWorkspaceBtn') }}</span>
+                </button>
                 <button
                   type="button"
                   class="sm-btn sm-btn--primary sm-btn--sm"

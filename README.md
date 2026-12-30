@@ -18,11 +18,11 @@
   - 高并发性能压测通过独立 Rust 子进程 `simmock-cli worker --stdio-ipc` 执行，隔离 CPU/内存与连接池资源，确保桌面 UI 与本地 Mock 服务持续流畅；工作区目录与计划模型亦直接兼容 `simmock-cli load --remote-workers` 分布式集群压测与 `simmock-cli worker --grpc-listen` 无头节点。
 - **全新自研 MengDeck 五区工作台前端 (`frontend/`)**：
   - 采用 **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor**，100% 原生自研轻量组件，无重型第三方 UI 框架包袱。
-  - **多协议调试与动态 Mock 融合工作台 (`Collections` & `History`)**：支持 HTTP / GraphQL / SSE / WebSocket / gRPC 全协议调试、统一 10 模式 Body 下拉（含 `multipart` 文件上传、`urlencoded` 与 `binary`）、自动生成默认请求头（支持显隐/开关/同名覆盖划线提示与 Header 键/值智能联想下拉）、全工作台原生 `${...}` 变量/表达式联想与脱敏悬浮预览（直连 `simmock-core` 74 条内置函数与 Faker 方法真源）、`Auth` 鉴权、`Settings`（超时/重定向/自动解压/自签名 TLS）与在途取消、自动提取 `:id`/`{id}` 路径变量、零 JS 声明式 `Extract` 提取至本地环境/OS 钥匙串、只读 Monaco 响应检视（含图片与严格 `sandbox=""` HTML 预览、二进制下载保存、`Cookies` 标签）、SQLite WAL 客户端调试历史与底部出站调试控制台，以及 Stub 分身规则、`Schema Diff` 与一键 `Templatize`。
-  - **双轨环境与三路同步冲突对比 (`Environment Manager` & `Sync & History`)**：区分 `Local`（个人）与 `Server`（团队）环境作用域；支持与 SimMock Server 进行五态三路哈希对比、行级 Diff 裁决（保留本地 / 采用远端）及原子的 `sync_commit_resolution` 基线推进，默认跳过个人 `Local` 环境并强制保护 `managed_by_server` 服务端只读数据源预设。
-  - **数据银行工作台 (`Data Bank`)**：管理 MySQL / PostgreSQL / SQLite / Redis 数据源（含一键连通性探测）、多作用域共享变量（`global` / `api` / `scenario`）以及只读默认 SQL / Redis 操作与实时变量捕获预览。
-  - **三段式场景编排画布 (`Scenarios`)**：可视化 `Setup` → `Main` → `Teardown` 三段泳道拖拽/跨阶段迁移编排，实时监测并高危提示 `Main` 阶段包含数据库/Redis 操作的隐患，提供步骤级耗时、断言明细与提取变量诊断。
-  - **独立子进程性能压测工作台 (`Load Runner`)**：支持 `fixed_vu` / `constant_rps` / `ramping` / `spike` 四种加压曲线预览、CSV 参数化资产预览与上传、13 项 SLA 规则校验、非回环目标二次安全确认流（`desktop.load_confirm_required`）、每秒实时 KPI 与 SVG 双图监控、以及历史压测报告检索与基线对比。
+  - **默认个人存储区与个人请求树**：启动即进入 `[个人空间]`，在 `<storage_root>/requests/`、`environments/` 与 `bank/` 下直接管理请求目录树（CRUD/重命名/拖拽排序）、`local`（本机专用）/`server`（可云同步）双轨环境及个人数据源，无需先建工作区。
+  - **多协议调试与统一网关 Mock 项目中心 (`Mock Hub`)**：支持 HTTP / GraphQL / SSE / WebSocket / gRPC 全协议调试、`pre_steps` / `post_steps` 步骤、`persisted_mutations` 集合回写与统一 10 模式 Body 下拉；**Mock 项目中心**支持按来源筛选（全部 / 仅本地 / 已同步 / 仅云端）、查看真实同步基线状态、基于 `local_route_slug` 共存挂载 (`/mock/<local_route_slug>`)、热重载提示、建议空闲端口与二次确认删除。
+  - **双轨环境与增量同步 (`Environment Manager` & `Sync`)**：支持 `smu_` Token / PKCE 登录与三路增量同步（含 **「拉取并合并」** 真落盘与 `protocol.secret_plaintext_forbidden` 一键迁入钥匙串并重试），严格隔离 `local` 环境与 `managed_by_server` 服务端只读数据源预设。
+  - **数据银行工作台 (`Data Bank`)**：管理个人与项目 MySQL / PostgreSQL / SQLite / Redis 数据源（密码写入结构化 OS 钥匙串槽位，回退加密文件时显式预警并支持一键迁回系统钥匙串）、变量集合（变量标识 `^[a-zA-Z_][a-zA-Z0-9_]*$` 用于 `${vars.<set>.<标识>}` + 说明字段）与可执行 SQL / Redis / HTTP 操作。
+  - **三段式场景编排与隔离压测（维持 D-01）**：场景与压测资产保留在项目目录，未绑定项目时直接提供 **「选择目标 Mock 项目」** 下拉选择器一键绑定进入。
   - **可折叠实时流量与持久化日志抽屉 (`Live Traffic & SQLite WAL`)**：支持实时流量暂停/缓冲与 SQLite WAL 持久化日志检索、协议/命中来源/状态分档/关键字四维筛选、分栏详情检视（含响应 `Schema Diff`）、一键复制 `cURL`、`Save as Stub` 及 `Templatize` 动态模板化生成 Stub。
   - 遵循 Dark-First 与高对比度 Light 双主题令牌体系（`Inter` + `JetBrains Mono`），所有核心前景色与协议徽标满足 WCAG >= 4.5:1。
 

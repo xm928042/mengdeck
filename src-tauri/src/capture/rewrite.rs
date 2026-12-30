@@ -74,7 +74,7 @@ impl RewriteEngine {
                         is_regex: true,
                         ..
                     } => {
-                        let re = Regex::new(search).map_err(|err| {
+                        let re = crate::capture::compile_bounded_regex(search).map_err(|err| {
                             DesktopHostError::new(
                                 "capture.invalid_rewrite_rule",
                                 format!("Body 替换正则无效：{err}"),
@@ -248,7 +248,7 @@ impl RewriteEngine {
                                 ));
                             }
                             if *is_regex {
-                                Regex::new(search).map_err(|err| {
+                                crate::capture::compile_bounded_regex(search).map_err(|err| {
                                     DesktopHostError::new(
                                         "capture.invalid_rewrite_rule",
                                         format!("Body 替换正则无效：{err}"),
@@ -612,7 +612,7 @@ fn apply_response_actions_inner(
 fn compile_pattern(pattern: &str, is_regex: bool) -> Result<Regex, DesktopHostError> {
     let trimmed = pattern.trim();
     if is_regex {
-        Regex::new(trimmed).map_err(|err| {
+        crate::capture::compile_bounded_regex(trimmed).map_err(|err| {
             DesktopHostError::new(
                 "capture.invalid_rewrite_rule",
                 format!("改包规则正则无效：{err}"),
@@ -621,7 +621,7 @@ fn compile_pattern(pattern: &str, is_regex: bool) -> Result<Regex, DesktopHostEr
         })
     } else {
         let escaped = regex::escape(trimmed).replace(r"\*", ".*");
-        Regex::new(&format!("(?i)^{escaped}$")).map_err(|err| {
+        crate::capture::compile_bounded_regex(&format!("(?i)^{escaped}$")).map_err(|err| {
             DesktopHostError::new(
                 "capture.invalid_rewrite_rule",
                 format!("改包规则通配符编译失败：{err}"),
@@ -672,7 +672,7 @@ fn apply_text_replace(
         if let Some(re) = compiled {
             return re.replace_all(text, replacement).into_owned();
         }
-        if let Ok(re) = Regex::new(search) {
+        if let Ok(re) = crate::capture::compile_bounded_regex(search) {
             return re.replace_all(text, replacement).into_owned();
         }
         text.to_string()

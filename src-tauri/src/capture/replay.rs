@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use chrono::Utc;
 use reqwest::{Client, Method, Proxy};
+use simmock_template::{OutboundCaller, OutboundContext, OutboundPolicy};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
@@ -136,9 +137,47 @@ fn validate_replay_source(source: &CaptureEntryRecord) -> Result<(Method, Url), 
     Ok((method, parsed_url))
 }
 
+async fn check_replay_outbound(
+    parsed_url: &Url,
+    outbound_policy: &dyn OutboundPolicy,
+) -> Result<(), DesktopHostError> {
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(DesktopHostError::new(
+            "capture.outbound_blocked",
+            format!(
+                "重放目标协议 `{}` 被出站策略拦截（仅支持 HTTP/HTTPS）",
+                parsed_url.scheme()
+            ),
+            format!(
+                "Replay target scheme `{}` blocked by outbound policy (HTTP/HTTPS only)",
+                parsed_url.scheme()
+            ),
+        ));
+    }
+    let ctx = OutboundContext {
+        caller: Some(OutboundCaller::RunnerStep),
+        local_mock_port: None,
+        hop_count: 0,
+    };
+    outbound_policy
+        .check_url(parsed_url, &ctx)
+        .await
+        .map_err(|blocked| {
+            DesktopHostError::new(
+                "capture.outbound_blocked",
+                format!("重放请求被出站策略拦截：{}", blocked.error.zh),
+                format!(
+                    "Replay request blocked by outbound policy: {}",
+                    blocked.error.en
+                ),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_replay_request(
     client: &Client,
+    outbound_policy: &Arc<dyn OutboundPolicy>,
     source: &CaptureEntryRecord,
     method: Method,
     parsed_url: Url,
@@ -148,6 +187,80 @@ async fn execute_replay_request(
     next_seq: i64,
 ) -> (CaptureEntryDetail, CaptureEntryRecord) {
     let src_sum = &source.detail.summary;
+    let started_at_ms = Utc::now().timestamp_millis();
+    let started = Instant::now();
+
+    if let Err(blocked) = check_replay_outbound(&parsed_url, outbound_policy.as_ref()).await {
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let detail = CaptureEntryDetail {
+            summary: CaptureEntrySummary {
+                id: Uuid::new_v4().to_string(),
+                seq_no: next_seq,
+                scheme: src_sum.scheme.clone(),
+                host: src_sum.host.clone(),
+                port: src_sum.port,
+                method: src_sum.method.clone(),
+                path: src_sum.path.clone(),
+                query_string: src_sum.query_string.clone(),
+                status_code: None,
+                content_type: String::new(),
+                resource_type: classify_resource_type_with_context(
+                    &src_sum.method,
+                    &src_sum.path,
+                    &source.detail.request_headers,
+                    "",
+                ),
+                tls_state: if src_sum.scheme == "https" {
+                    TlsCaptureState::MitmDecrypted
+                } else {
+                    TlsCaptureState::PlainHttp
+                },
+                is_replay: true,
+                intercepted_phase: None,
+                error_code: Some(blocked.code),
+                request_size: source.request_body_blob.len() as u64,
+                response_size: 0,
+                duration_ms: total_ms,
+                started_at_ms,
+                req_truncated: false,
+                resp_truncated: false,
+                is_binary: false,
+                matched_rule: None,
+                ws_frame_count: 0,
+                client_app_id: Some(crate::capture::app_resolver::REPLAY_CLIENT_APP_ID.to_string()),
+                client_app_name: Some(
+                    crate::capture::app_resolver::REPLAY_CLIENT_APP_NAME.to_string(),
+                ),
+                client_pid: Some(std::process::id()),
+                client_app_kind: crate::capture::types::ClientAppKind::Replay,
+            },
+            reason: String::new(),
+            protocol: "HTTP/1.1".to_string(),
+            client_addr: "replay".to_string(),
+            remote_ip: String::new(),
+            upstream_proxy_used: upstream_proxy_url.map(str::to_string),
+            timing: CaptureTiming {
+                total_ms,
+                ttfb_ms: total_ms,
+                ..Default::default()
+            },
+            request_headers: source.detail.request_headers.clone(),
+            response_headers: BTreeMap::new(),
+            request_body_preview: source.detail.request_body_preview.clone(),
+            response_body_preview: String::new(),
+            request_body_is_base64: source.detail.request_body_is_base64,
+            response_body_is_base64: false,
+            error_message: Some(blocked.message_en),
+            ws_frames: Vec::new(),
+        };
+        let record = CaptureEntryRecord {
+            detail: detail.clone(),
+            request_body_blob: source.request_body_blob.clone(),
+            response_body_blob: Vec::new(),
+        };
+        return (detail, record);
+    }
+
     let mut req_builder = client.request(method, parsed_url);
     let mut forwarded_headers = BTreeMap::new();
     for (k, v) in &source.detail.request_headers {
@@ -173,8 +286,6 @@ async fn execute_replay_request(
         req_builder = req_builder.body(source.request_body_blob.clone());
     }
 
-    let started_at_ms = Utc::now().timestamp_millis();
-    let started = Instant::now();
     let resp_result = req_builder.send().await;
 
     let preview_limit = settings.body_preview_max_bytes;
@@ -360,6 +471,7 @@ pub async fn replay_single_entry(
     upstream_proxy_url: Option<&str>,
     root_ca_pem: Option<&str>,
     vault: Option<&KeyringVault>,
+    outbound_policy: Arc<dyn OutboundPolicy>,
     entry_id: &str,
     skip_breakpoints: bool,
     next_seq: impl Fn() -> i64,
@@ -370,6 +482,7 @@ pub async fn replay_single_entry(
         .ok_or_else(|| DesktopHostError::not_found("抓包记录", "Capture entry"))?;
 
     let (method, parsed_url) = validate_replay_source(&source)?;
+    check_replay_outbound(&parsed_url, outbound_policy.as_ref()).await?;
     let (client, via_capture_proxy) = build_replay_client(
         settings,
         capture_proxy_url,
@@ -381,6 +494,7 @@ pub async fn replay_single_entry(
 
     Ok(execute_replay_request(
         &client,
+        &outbound_policy,
         &source,
         method,
         parsed_url,
@@ -402,6 +516,7 @@ pub async fn replay_advanced(
     upstream_proxy_url: Option<String>,
     root_ca_pem: Option<String>,
     vault: Option<KeyringVault>,
+    outbound_policy: Arc<dyn OutboundPolicy>,
     req: ReplayAdvancedRequest,
     next_seq: Arc<dyn Fn() -> i64 + Send + Sync>,
     on_record: Arc<dyn Fn(CaptureEntryRecord) + Send + Sync>,
@@ -459,6 +574,7 @@ pub async fn replay_advanced(
         .await?
         .ok_or_else(|| DesktopHostError::not_found("抓包记录", "Capture entry"))?;
     let (method, parsed_url) = validate_replay_source(&source)?;
+    check_replay_outbound(&parsed_url, outbound_policy.as_ref()).await?;
     let (client, via_capture_proxy) = build_replay_client(
         &settings,
         capture_proxy_url.as_deref(),
@@ -481,6 +597,7 @@ pub async fn replay_advanced(
         let mut worker_set: JoinSet<Vec<(String, f64, bool)>> = JoinSet::new();
         for _ in 0..req.concurrency {
             let client_c = Arc::clone(&client);
+            let policy_c = Arc::clone(&outbound_policy);
             let source_c = Arc::clone(&source);
             let settings_c = Arc::clone(&settings);
             let method_c = method.clone();
@@ -499,6 +616,7 @@ pub async fn replay_advanced(
                     }
                     let (detail, rec) = execute_replay_request(
                         &client_c,
+                        &policy_c,
                         &source_c,
                         method_c.clone(),
                         url_c.clone(),
@@ -566,6 +684,7 @@ pub async fn replay_advanced(
                 DesktopHostError::internal("重放信号量已关闭", "Replay semaphore closed")
             })?;
             let client_c = Arc::clone(&client);
+            let policy_c = Arc::clone(&outbound_policy);
             let source_c = Arc::clone(&source);
             let settings_c = Arc::clone(&settings);
             let method_c = method.clone();
@@ -578,6 +697,7 @@ pub async fn replay_advanced(
                 let _permit = permit;
                 let (detail, rec) = execute_replay_request(
                     &client_c,
+                    &policy_c,
                     &source_c,
                     method_c,
                     url_c,
@@ -645,5 +765,202 @@ fn build_entry_url(s: &CaptureEntrySummary) -> String {
         format!("{}://{}{}", s.scheme, authority, s.path)
     } else {
         format!("{}://{}{}?{}", s.scheme, authority, s.path, s.query_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simmock_template::DesktopLocalPolicy;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_entry(id: &str, scheme: &str, host: &str, port: u16, path: &str) -> CaptureEntryRecord {
+        let detail = CaptureEntryDetail {
+            summary: CaptureEntrySummary {
+                id: id.to_string(),
+                seq_no: 1,
+                scheme: scheme.to_string(),
+                host: host.to_string(),
+                port,
+                method: "GET".to_string(),
+                path: path.to_string(),
+                query_string: String::new(),
+                status_code: Some(200),
+                content_type: "application/json".to_string(),
+                resource_type: "fetch".to_string(),
+                tls_state: TlsCaptureState::PlainHttp,
+                is_replay: false,
+                intercepted_phase: None,
+                error_code: None,
+                request_size: 0,
+                response_size: 0,
+                duration_ms: 1.0,
+                started_at_ms: 0,
+                req_truncated: false,
+                resp_truncated: false,
+                is_binary: false,
+                matched_rule: None,
+                ws_frame_count: 0,
+                client_app_id: None,
+                client_app_name: None,
+                client_pid: None,
+                client_app_kind: crate::capture::types::ClientAppKind::Unknown,
+            },
+            reason: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            client_addr: "127.0.0.1:1".to_string(),
+            remote_ip: "127.0.0.1".to_string(),
+            upstream_proxy_used: None,
+            timing: CaptureTiming::default(),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body_preview: String::new(),
+            response_body_preview: String::new(),
+            request_body_is_base64: false,
+            response_body_is_base64: false,
+            error_message: None,
+            ws_frames: Vec::new(),
+        };
+        CaptureEntryRecord {
+            detail,
+            request_body_blob: Vec::new(),
+            response_body_blob: Vec::new(),
+        }
+    }
+
+    async fn init_memory_store() -> CaptureStore {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory pool");
+        CaptureStore::init(pool).await.expect("init capture store")
+    }
+
+    async fn spawn_ok_server() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nreplay-pong";
+                    let _ = socket.write_all(resp).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn replay_blocks_denylisted_host_and_disallowed_scheme_with_outbound_blocked() {
+        let store = init_memory_store().await;
+        let blocked_entry = sample_entry("blocked-1", "http", "blocked.example", 80, "/secret");
+        store
+            .insert_entries_batch(std::slice::from_ref(&blocked_entry), 100)
+            .await
+            .expect("insert blocked entry");
+
+        let policy: Arc<dyn OutboundPolicy> = Arc::new(
+            DesktopLocalPolicy::new().with_deny_hosts(["blocked.example"]),
+        );
+        let settings = CaptureSettings::default();
+
+        let single_err = replay_single_entry(
+            &store,
+            &settings,
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&policy),
+            "blocked-1",
+            true,
+            || 10,
+        )
+        .await
+        .expect_err("denylisted host must fail single replay");
+        assert_eq!(single_err.code, "capture.outbound_blocked");
+
+        let batch_err = replay_advanced(
+            store.clone(),
+            settings.clone(),
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&policy),
+            ReplayAdvancedRequest {
+                entry_id: "blocked-1".to_string(),
+                count: 2,
+                concurrency: 1,
+                per_worker: false,
+                interval_ms: 0,
+                skip_breakpoints: true,
+            },
+            Arc::new(|| 11),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("denylisted host must fail batch replay");
+        assert_eq!(batch_err.code, "capture.outbound_blocked");
+
+        let client = Client::new();
+        let (exec_detail, _) = execute_replay_request(
+            &client,
+            &policy,
+            &blocked_entry,
+            Method::GET,
+            Url::parse("file:///etc/passwd").expect("file url"),
+            &settings,
+            None,
+            false,
+            12,
+        )
+        .await;
+        assert_eq!(
+            exec_detail.summary.error_code.as_deref(),
+            Some("capture.outbound_blocked")
+        );
+        assert_eq!(exec_detail.summary.status_code, None);
+    }
+
+    #[tokio::test]
+    async fn replay_allows_loopback_with_desktop_local_policy() {
+        let port = spawn_ok_server().await;
+        let store = init_memory_store().await;
+        let ok_entry = sample_entry("loopback-1", "http", "127.0.0.1", port, "/ping");
+        store
+            .insert_entries_batch(&[ok_entry], 100)
+            .await
+            .expect("insert loopback entry");
+
+        let policy: Arc<dyn OutboundPolicy> = Arc::new(DesktopLocalPolicy::new());
+        let (detail, _) = replay_single_entry(
+            &store,
+            &CaptureSettings::default(),
+            None,
+            None,
+            None,
+            None,
+            policy,
+            "loopback-1",
+            true,
+            || 2,
+        )
+        .await
+        .expect("loopback replay must succeed");
+
+        assert!(detail.summary.is_replay);
+        assert_eq!(detail.summary.status_code, Some(200));
+        assert_eq!(detail.summary.error_code, None);
+        assert_eq!(detail.response_body_preview, "replay-pong");
     }
 }

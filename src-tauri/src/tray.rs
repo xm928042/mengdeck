@@ -552,7 +552,7 @@ mod tests {
             assert_eq!(t_rgba[idx + 3], 0, "template corner ({x},{y}) must be transparent");
         }
         let mut t_opaque = 0usize;
-        for px in t_rgba.chunks_exact(4) {
+        for px in t_rgba.as_chunks::<4>().0 {
             if px[3] > 0 {
                 assert_eq!(
                     (px[0], px[1], px[2]),
@@ -574,7 +574,12 @@ mod tests {
             let idx = (y * 64 + x) * 4;
             assert_eq!(c_rgba[idx + 3], 0, "color tray corner ({x},{y}) must be transparent");
         }
-        let c_opaque = c_rgba.chunks_exact(4).filter(|px| px[3] >= 200).count();
+        let c_opaque = c_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] >= 200)
+            .count();
         assert!(c_opaque > 1000, "color tray icon must contain rounded badge foreground");
     }
 }

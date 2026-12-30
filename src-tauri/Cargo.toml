@@ -2,7 +2,7 @@
 name = "mengdeck"
 version = "1.0.0"
 default-run = "MengDeck"
-description = "MengDeck - Local-first programmable API Mock, Debugger & Load Studio"
+description = "MengDeck - Local-first API Debugger, Multi-Protocol Mock, Scenario & Load Workbench"
 authors = ["SimMock Contributors"]
 edition = "2021"
 
@@ -18,11 +18,11 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
-simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
-simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
-simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
-simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
+simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
+simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
+simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
+simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
+simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
 
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"

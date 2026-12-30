@@ -1556,9 +1556,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function setSecretValue(scope: string, key: string, value: string): Promise<boolean> {
     lastError.value = null
     try {
-      const fallbackActive = await client.secretSet(scope, key, value)
+      // Returns true when stored in OS Keychain, false when written to AES-256-GCM fallback file.
+      const storedInOs = await client.secretSet(scope, key, value)
       await refreshSecretKeys(scope)
-      return fallbackActive
+      return storedInOs
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
       return false

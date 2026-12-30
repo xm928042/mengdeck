@@ -593,7 +593,7 @@ fn compile_rule_pattern(pattern: &str, is_regex: bool) -> Result<Regex, DesktopH
         }
         buf
     };
-    Regex::new(&expr).map_err(|err| {
+    crate::capture::compile_bounded_regex(&expr).map_err(|err| {
         DesktopHostError::new(
             "capture.invalid_breakpoint_rule",
             format!("断点匹配正则无效：{err}"),

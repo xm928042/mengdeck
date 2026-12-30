@@ -42,6 +42,7 @@ import { hostClient } from './services/hostClient.ts'
 import { useBankStore } from './stores/bank.ts'
 import { useCaptureStore } from './stores/capture.ts'
 import { useDebugStore } from './stores/debug.ts'
+import { useDomainContextStore } from './stores/domainContext.ts'
 import { useLoadStore } from './stores/load.ts'
 import { useMockProjectsStore } from './stores/mockProjects.ts'
 import { useNotificationsStore, type LiveIssueDescriptor } from './stores/notifications.ts'
@@ -97,6 +98,7 @@ const notifications = useNotificationsStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const domainContext = useDomainContextStore()
 const sync = useSyncStore()
 const bank = useBankStore()
 const capture = useCaptureStore()
@@ -696,6 +698,13 @@ async function handleOpenStorageFolder(): Promise<void> {
   }
 }
 
+async function handleOpenMockProjectFromWelcome(projectRecordId: string): Promise<void> {
+  const target = mockProjects.projects.find((item) => item.record.id === projectRecordId)
+  if (!target) return
+  mockProjects.editingProjectId = target.record.id
+  workbench.setActiveModule('mock_service')
+}
+
 async function handleAcceptExternalReload(): Promise<void> {
   if (reloadingExternal.value) return
   reloadingExternal.value = true
@@ -1124,6 +1133,32 @@ async function registerHostListeners(): Promise<void> {
   } catch {
     // Non-fatal outside Tauri runtime.
   }
+
+async function refreshAfterStorageRootChanged(): Promise<void> {
+  sync.resetForStorageRootChange()
+  storage.setActivePersonalEnvSlug(null)
+  await Promise.all([
+    requests.loadPersonalCollection(true),
+    storage.refreshPersonalEnvs(),
+    bank.refreshPersonalSets(),
+    bank.refreshPersonalDatasources(),
+    mockProjects.refreshAll(),
+  ])
+}
+
+  try {
+    const unlistenRoot = await hostClient.onStorageRootChanged((nextStatus) => {
+      storage.applyStorageStatus(nextStatus)
+      void refreshAfterStorageRootChanged()
+    })
+    if (unmounted) {
+      unlistenRoot()
+    } else {
+      unlistenFns.push(unlistenRoot)
+    }
+  } catch {
+    // Non-fatal outside Tauri runtime.
+  }
 }
 
 onMounted(async () => {
@@ -1163,14 +1198,22 @@ onMounted(async () => {
   void capture.hydrate()
   void capture.subscribeEvents()
 
+  domainContext.enterPersonal()
   await storage.initialize()
-  await requests.loadPersonalCollection(true)
-  await mockProjects.refreshProjects()
+  await Promise.all([
+    requests.loadPersonalCollection(true),
+    storage.refreshPersonalEnvs(),
+    bank.refreshPersonalSets(),
+    bank.refreshPersonalDatasources(),
+    mockProjects.refreshProjects(),
+    mockProjects.refreshSyncStatuses(),
+  ])
   if (!unmounted && storage.isServerSignedIn) {
     void mockProjects.refreshCloudProjects()
   }
 
   await workspace.refreshWorkspaces()
+  await workspace.refreshMockStatuses()
 })
 
 onBeforeUnmount(() => {

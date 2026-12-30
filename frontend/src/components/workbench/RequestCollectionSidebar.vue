@@ -23,8 +23,10 @@ import {
   X,
   Zap,
 } from 'lucide-vue-next'
+import PersonalParseErrorsBanner from '../common/PersonalParseErrorsBanner.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore } from '../../stores/debug.ts'
+import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useNotificationsStore } from '../../stores/notifications.ts'
 import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
 import { useStorageStore } from '../../stores/storage.ts'
@@ -77,6 +79,7 @@ import { httpMethodTone, protocolTone, type SmSelectOption } from '../../utils/s
 import SmSelect from '../common/SmSelect.vue'
 import SidebarItemHoverCard from './SidebarItemHoverCard.vue'
 import {
+  buildPersonalRequestTree,
   buildRequestCollectionTree,
   flattenRequestTree,
   generateUniqueDirectoryPath,
@@ -168,6 +171,15 @@ const tabs = useTabsStore()
 const debug = useDebugStore()
 const notifications = useNotificationsStore()
 const undoHistory = useUndoHistoryStore()
+
+const domainContext = useDomainContextStore()
+const isPersonalMode = computed(() => domainContext.isPersonal || !workspace.activeWorkspaceId)
+const sidebarRequests = computed<SavedRequestSpec[]>(() =>
+  isPersonalMode.value ? requests.personalRequests : requests.activeRequests,
+)
+const sidebarDirectories = computed<string[]>(() =>
+  isPersonalMode.value ? requests.personalDirectories : requests.activeDirectories,
+)
 
 function recordTreeChange(
   before: ReturnType<typeof requests.captureTreeSnapshot>,
@@ -460,10 +472,10 @@ const isFiltering = computed<boolean>(
 )
 
 const filteredRequests = computed<SavedRequestSpec[]>(() => {
-  const all = requests.activeRequests
+  const all = sidebarRequests.value
   const proto = protocolFilter.value
   const q = debouncedQuery.value.toLowerCase()
-  const remoteIds = remoteMatchedRequestIds.value
+  const remoteIds = isPersonalMode.value ? null : remoteMatchedRequestIds.value
 
   return all.filter((req) => {
     if (proto !== 'all' && req.protocol !== proto) return false
@@ -477,9 +489,13 @@ const filteredRequests = computed<SavedRequestSpec[]>(() => {
 })
 
 const requestTree = computed(() =>
-  buildRequestCollectionTree(requests.activeDirectories, filteredRequests.value, {
-    includeEmptyDirectories: !isFiltering.value,
-  }),
+  isPersonalMode.value
+    ? buildPersonalRequestTree(sidebarDirectories.value, filteredRequests.value, {
+        includeEmptyDirectories: !isFiltering.value,
+      })
+    : buildRequestCollectionTree(sidebarDirectories.value, filteredRequests.value, {
+        includeEmptyDirectories: !isFiltering.value,
+      }),
 )
 
 const flattenedRows = computed<FlattenedTreeRow[]>(() =>
@@ -488,7 +504,7 @@ const flattenedRows = computed<FlattenedTreeRow[]>(() =>
     showRootWhenEmpty:
       requestTree.value.folders.length === 0 &&
       !isFiltering.value &&
-      requests.activeRequests.length > 0,
+      sidebarRequests.value.length > 0,
   }),
 )
 
@@ -558,6 +574,24 @@ function migrateCollapsedDirKeys(oldPrefix: string, newPrefix: string): void {
   for (const [key, val] of updates) {
     collapsedDirs[key] = val
   }
+}
+
+function openPersonalRequestInTab(req: SavedRequestSpec): void {
+  const existing = tabs.tabs.find((tab) => tabs.getPersonalRequestId(tab.id) === req.id)
+  if (existing) {
+    tabs.activeTabId = existing.id
+    return
+  }
+  const tab = tabs.openQuickRequestTab(req.protocol, {
+    title: req.name || req.url,
+    method: req.method,
+  })
+  tabs.setPersonalRequestId(tab.id, req.id)
+  tabs.setQuickAssertions(tab.id, req.assertions ?? [])
+  tabs.setQuickPreSteps(tab.id, req.pre_steps ?? [])
+  tabs.setQuickPostSteps(tab.id, req.post_steps ?? [])
+  debug.hydrateFromSavedRequest(tab.id, req)
+  tabs.markTabDirty(tab.id, false)
 }
 
 function isRequestActive(req: SavedRequestSpec): boolean {
@@ -1000,6 +1034,18 @@ function cancelRenameRequest(): void {
 }
 
 function commitRenameRequest(reqId: string): void {
+  if (isPersonalMode.value) {
+    const nextName = renameRequestInput.value
+    void requests.renamePersonalRequest(reqId, nextName).then((updated) => {
+      if (updated) {
+        for (const tab of tabs.tabs.filter((item) => tabs.getPersonalRequestId(item.id) === reqId)) {
+          tab.title = updated.name || updated.url
+        }
+      }
+    })
+    cancelRenameRequest()
+    return
+  }
   const beforeTree = requests.captureTreeSnapshot()
   const updated = requests.renameRequest(reqId, renameRequestInput.value)
   if (updated) {
@@ -1121,6 +1167,19 @@ function commitRenameDir(oldDirPath: string): void {
   const nextPath = normalizeDirectoryPath(parent ? `${parent}/${rawNextLeaf}` : rawNextLeaf)
   if (!nextPath || nextPath === oldDirPath) {
     cancelRenameDir()
+    return
+  }
+  if (isPersonalMode.value) {
+    void requests.renamePersonalDirectory(oldDirPath, nextPath).then((renamed) => {
+      if (renamed) {
+        migrateCollapsedDirKeys(oldDirPath, nextPath)
+        collapsedDirs[nextPath] = false
+        clearSidebarError()
+        cancelRenameDir()
+      } else {
+        showSidebarError(t('workbench.dirConflictError'))
+      }
+    })
     return
   }
   const beforeTree = requests.captureTreeSnapshot()
@@ -1463,6 +1522,31 @@ function onTreePointerUp(): void {
   }
 
   if (state.kind === 'request') {
+    if (isPersonalMode.value) {
+      if (target.kind === 'root' || target.kind === 'root_group') {
+        void requests.movePersonalRequest(state.requestId, '').then((moved) => {
+          if (moved) collapsedDirs['__root__'] = false
+        })
+      } else if (target.kind === 'dir') {
+        void requests.movePersonalRequest(state.requestId, target.dirPath).then((moved) => {
+          if (moved) expandDirAndAncestors(target.dirPath)
+        })
+      } else if (target.kind === 'request') {
+        const pos: 'before' | 'after' = target.position === 'before' ? 'before' : 'after'
+        void requests
+          .movePersonalRequest(state.requestId, target.dirPath, {
+            requestId: target.requestId,
+            position: pos,
+          })
+          .then((moved) => {
+            if (moved) {
+              if (target.dirPath) expandDirAndAncestors(target.dirPath)
+              else collapsedDirs['__root__'] = false
+            }
+          })
+      }
+      return
+    }
     const beforeTree = requests.captureTreeSnapshot()
     if (target.kind === 'root' || target.kind === 'root_group') {
       const moved = requests.moveRequest(state.requestId, '')
@@ -1579,6 +1663,22 @@ function onTreePointerUp(): void {
       }
     }
 
+    if (isPersonalMode.value) {
+      void requests.movePersonalDirectory(state.dirPath, destParent, anchor).then((res) => {
+        if (res.ok && res.newPath) {
+          if (res.reason !== 'noop') {
+            migrateCollapsedDirKeys(state.dirPath, res.newPath)
+            if (destParent) expandDirAndAncestors(destParent)
+            clearSidebarError()
+          }
+        } else if (res.reason === 'cycle') {
+          showSidebarError(t('workbench.dirMoveCycleError'))
+        } else if (res.reason === 'conflict') {
+          showSidebarError(t('workbench.dirConflictError'))
+        }
+      })
+      return
+    }
     const beforeTree = requests.captureTreeSnapshot()
     const res = requests.moveDirectory(state.dirPath, destParent, anchor)
     if (res.ok && res.newPath) {

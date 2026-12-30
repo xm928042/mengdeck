@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
+use simmock_template::{DesktopLocalPolicy, OutboundPolicy};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
@@ -243,6 +244,7 @@ pub struct InterceptPendingEvent {
 struct CaptureManagerInner {
     store: CaptureStore,
     os_backend: Arc<dyn OsProxyBackend>,
+    outbound_policy: Arc<dyn OutboundPolicy>,
     app: Option<AppHandle>,
     shared: Arc<ProxySharedContext>,
     server: AsyncMutex<Option<ProxyServerHandle>>,
@@ -275,6 +277,26 @@ impl CaptureManager {
         ca: Arc<MitmCaManager>,
         vault: KeyringVault,
         os_backend: Arc<dyn OsProxyBackend>,
+        app: Option<AppHandle>,
+    ) -> Result<Self, DesktopHostError> {
+        Self::new_with_outbound_policy(
+            store,
+            ca,
+            vault,
+            os_backend,
+            Arc::new(DesktopLocalPolicy::new()),
+            app,
+        )
+        .await
+    }
+
+    /// Initializes `CaptureManager` with an explicit host [`OutboundPolicy`] for replay enforcement.
+    pub async fn new_with_outbound_policy(
+        store: CaptureStore,
+        ca: Arc<MitmCaManager>,
+        vault: KeyringVault,
+        os_backend: Arc<dyn OsProxyBackend>,
+        outbound_policy: Arc<dyn OutboundPolicy>,
         app: Option<AppHandle>,
     ) -> Result<Self, DesktopHostError> {
         let settings = store.load_settings().await.unwrap_or_default();
@@ -343,6 +365,7 @@ impl CaptureManager {
         let inner = Arc::new(CaptureManagerInner {
             store: store.clone(),
             os_backend,
+            outbound_policy,
             app: app.clone(),
             shared: Arc::clone(&shared),
             server: AsyncMutex::new(None),
@@ -1763,6 +1786,7 @@ impl CaptureManager {
             upstream_proxy_url.as_deref(),
             ca_pem.as_deref(),
             Some(&self.inner.shared.vault),
+            Arc::clone(&self.inner.outbound_policy),
             entry_id,
             skip_breakpoints,
             move || shared.next_seq_no.fetch_add(1, Ordering::SeqCst) + 1,
@@ -1806,6 +1830,7 @@ impl CaptureManager {
             upstream_proxy_url,
             ca_pem,
             vault,
+            Arc::clone(&self.inner.outbound_policy),
             req,
             Arc::new(move || shared_seq.next_seq_no.fetch_add(1, Ordering::SeqCst) + 1),
             Arc::new(move |rec| match shared_emit.record_tx.try_send(rec) {

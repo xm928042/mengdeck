@@ -1,11 +1,10 @@
 //! Dual-layer credential vault backed by OS keychain with AES-256-GCM encrypted file fallback.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -22,40 +21,183 @@ use crate::error::DesktopHostError;
 
 pub const SERVICE_PREFIX: &str = "dev.mengdeck.desktop";
 
-/// Cooldown window during which passive SecretProvider lookups will not re-prompt after a denial.
-const PASSIVE_KEYCHAIN_DENIAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Structured Keychain slot descriptor used by `secret_set_slot` / `secret_has_slot` /
+/// `secret_delete_slot` to avoid ad-hoc caller-constructed scope strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretSlotDescriptor {
+    Env {
+        domain: String,
+        #[serde(default)]
+        project_code: Option<String>,
+        env_slug: String,
+        var_key: String,
+    },
+    BankSet {
+        domain: String,
+        #[serde(default)]
+        project_code: Option<String>,
+        set_slug: String,
+        var_key: String,
+    },
+    Datasource {
+        domain: String,
+        #[serde(default)]
+        project_code: Option<String>,
+        datasource_key: String,
+    },
+    ServerProfile {
+        profile_id: String,
+    },
+}
 
+impl SecretSlotDescriptor {
+    /// Returns the canonical `simmock-protocol` secret reference for this slot.
+    pub fn canonical_ref(&self) -> Result<String, DesktopHostError> {
+        match self {
+            Self::Env {
+                domain,
+                project_code,
+                env_slug,
+                var_key,
+            } => {
+                let d = validate_domain_name(domain)?;
+                let code = validate_optional_project_code(&d, project_code.as_deref())?;
+                let env = validate_slot_segment("env_slug", env_slug)?;
+                let key = validate_slot_segment("var_key", var_key)?;
+                Ok(simmock_protocol::env_secret_ref(&d, code.as_deref(), &env, &key))
+            }
+            Self::BankSet {
+                domain,
+                project_code,
+                set_slug,
+                var_key,
+            } => {
+                let d = validate_domain_name(domain)?;
+                let code = validate_optional_project_code(&d, project_code.as_deref())?;
+                let set = validate_slot_segment("set_slug", set_slug)?;
+                let key = validate_slot_segment("var_key", var_key)?;
+                Ok(simmock_protocol::bank_set_secret_ref(
+                    &d,
+                    code.as_deref(),
+                    &set,
+                    &key,
+                ))
+            }
+            Self::Datasource {
+                domain,
+                project_code,
+                datasource_key,
+            } => {
+                let d = validate_domain_name(domain)?;
+                let code = validate_optional_project_code(&d, project_code.as_deref())?;
+                let ds = validate_slot_segment("datasource_key", datasource_key)?;
+                Ok(simmock_protocol::datasource_secret_ref(&d, code.as_deref(), &ds))
+            }
+            Self::ServerProfile { profile_id } => server_profile_secret_ref(profile_id),
+        }
+    }
+
+    /// Maps this descriptor to its canonical `(scope, key)` OS Keychain slot.
+    pub fn to_slot(&self) -> Result<(String, String), DesktopHostError> {
+        let canonical = self.canonical_ref()?;
+        canonical_ref_to_slot(&canonical)
+    }
+}
+
+fn validate_domain_name(raw: &str) -> Result<String, DesktopHostError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "personal" | "project") {
+        Ok(lower)
+    } else {
+        Err(DesktopHostError::invalid_input(
+            format!("非法的凭据域 `{raw}`：仅支持 `personal` 或 `project`"),
+            format!("Invalid credential domain `{raw}`: expected `personal` or `project`"),
+        ))
+    }
+}
+
+fn validate_optional_project_code(
+    domain: &str,
+    project_code: Option<&str>,
+) -> Result<Option<String>, DesktopHostError> {
+    if domain == "personal" {
+        return Ok(None);
+    }
+    let Some(raw) = project_code.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(DesktopHostError::invalid_input(
+            "项目域凭据槽位必须提供 `project_code`",
+            "Project-domain credential slot requires `project_code`",
+        ));
+    };
+    Ok(Some(validate_slot_segment("project_code", raw)?))
+}
+
+/// Returns `true` if `scope` targets the reserved `server-profile` credential namespace.
+#[must_use]
+pub fn is_reserved_server_profile_scope(scope: &str) -> bool {
+    let lower = scope.trim().to_ascii_lowercase();
+    lower == "server-profile"
+        || lower.starts_with("server-profile/")
+        || lower.starts_with("server-profile:")
+}
 
 /// Returns the canonical Keychain secret reference (`server-profile/<id>`) for a server profile.
 pub fn server_profile_secret_ref(profile_id: &str) -> Result<String, DesktopHostError> {
     let id = validate_slot_segment("profile_id", profile_id)?;
-    Ok(format!("server-profile/{id}"))
+    Ok(simmock_protocol::server_profile_secret_ref(&id))
 }
 
-/// Returns the `(scope, key)` Keychain slot for a Team Server profile token.
+/// Returns the canonical `(scope, key)` Keychain slot `("server-profile/<id>", "token")`.
 pub fn server_profile_slot(profile_id: &str) -> Result<(String, String), DesktopHostError> {
     let id = validate_slot_segment("profile_id", profile_id)?;
-    Ok(("server-profile".to_string(), id))
+    Ok((format!("server-profile/{id}"), "token".to_string()))
 }
 
-/// Returns the `(scope, key)` Keychain slot for a Data Bank variable set secret.
+/// Returns the `(scope, key)` Keychain slot for a Data Bank variable set secret in personal domain.
 pub fn bank_set_slot(slug: &str, var_name: &str) -> Result<(String, String), DesktopHostError> {
     let clean_slug = validate_slot_segment("slug", slug)?;
     let clean_var = validate_slot_segment("var_name", var_name)?;
-    Ok((format!("bank-set/{clean_slug}"), clean_var))
+    let canonical = simmock_protocol::bank_set_secret_ref("personal", None, &clean_slug, &clean_var);
+    canonical_ref_to_slot(&canonical)
 }
 
-/// Returns the `(scope, key)` Keychain slot for a Data Bank datasource password.
+/// Returns the `(scope, key)` Keychain slot for a Data Bank datasource password in personal domain.
 pub fn bank_ds_slot(key: &str) -> Result<(String, String), DesktopHostError> {
     let clean_key = validate_slot_segment("key", key)?;
-    Ok((format!("bank-ds/{clean_key}"), "password".to_string()))
+    let canonical = simmock_protocol::datasource_secret_ref("personal", None, &clean_key);
+    canonical_ref_to_slot(&canonical)
 }
 
-/// Returns the `(scope, key)` Keychain slot for an environment secret variable.
+/// Returns the `(scope, key)` Keychain slot for an environment secret variable in personal domain.
 pub fn env_slot(slug: &str, var_name: &str) -> Result<(String, String), DesktopHostError> {
     let clean_slug = validate_slot_segment("slug", slug)?;
     let clean_var = validate_slot_segment("var_name", var_name)?;
-    Ok((format!("env/{clean_slug}"), clean_var))
+    let canonical = simmock_protocol::env_secret_ref("personal", None, &clean_slug, &clean_var);
+    canonical_ref_to_slot(&canonical)
+}
+
+/// Maps a canonical `simmock-protocol` secret ref to its `(scope, key)` Keychain slot.
+pub fn canonical_ref_to_slot(canonical_ref: &str) -> Result<(String, String), DesktopHostError> {
+    let parts = validate_slash_segments(canonical_ref.trim(), canonical_ref)?;
+    if parts.len() == 2 && parts[0] == "server-profile" {
+        return Ok((format!("server-profile/{}", parts[1]), "token".to_string()));
+    }
+    if parts.len() == 3 && parts[0] == "personal" && parts[1] == "ds" {
+        return Ok((format!("personal/ds/{}", parts[2]), "password".to_string()));
+    }
+    if parts.len() == 4 && parts[0] == "project" && parts[2] == "ds" {
+        return Ok((
+            format!("project/{}/ds/{}", parts[1], parts[3]),
+            "password".to_string(),
+        ));
+    }
+    if parts.len() < 2 {
+        return Err(invalid_secret_ref(canonical_ref));
+    }
+    let key = parts[parts.len() - 1];
+    let scope = parts[..parts.len() - 1].join("/");
+    Ok((scope, key.to_string()))
 }
 
 fn validate_slot_segment(label: &str, raw: &str) -> Result<String, DesktopHostError> {
@@ -78,13 +220,14 @@ const VAULT_CIPHER: &str = "aes-256-gcm";
 const VAULT_FILE_NAME: &str = "vault.enc";
 const VAULT_KEY_NAME: &str = "vault.key";
 const VAULT_INDEX_NAME: &str = "vault-index.json";
+const VAULT_META_NAME: &str = "vault-meta.json";
 const MASTER_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
 /// Controls whether [`KeyringVault`] attempts OS keychain first or isolates to encrypted files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyringBackendMode {
-    /// Production default: try OS native keychain, automatically falling back to AES-256-GCM file.
+    /// Production default: try OS native keychain; only Linux without Secret Service may auto-fallback.
     OsWithEncryptedFallback,
     /// Isolated mode (used in tests and headless sandboxes): only read/write AES-256-GCM file.
     EncryptedFileOnly,
@@ -102,60 +245,65 @@ struct VaultKeyIndex {
     scopes: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// Persistent metadata protecting fallback-period secret writes from being shadowed by stale OS
+/// keychain entries and tracking OS probe lock diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct VaultMeta {
+    #[serde(default)]
+    fallback_authoritative: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    last_os_error: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+/// Read-only status snapshot exposed to the desktop UI via `keyring_get_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyringStatus {
+    pub backend: String,
+    pub fallback_active: bool,
+    pub keychain_locked: bool,
+    pub fallback_secret_count: usize,
+    pub last_os_error: Option<String>,
+}
+
+/// Result of attempting to migrate encrypted-file fallback secrets back into the OS keychain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultMigrationReport {
+    pub migrated_count: usize,
+    pub remaining_fallback_count: usize,
+    pub warnings: Vec<String>,
+}
+
 type SecretStoreMap = BTreeMap<String, BTreeMap<String, String>>;
 
 struct VaultState {
     fallback_active: bool,
+    keychain_locked: bool,
+    last_os_error: Option<String>,
     index: VaultKeyIndex,
-    /// Session cache of OS keychain lookups (`None` is a negative cache entry for `errSecItemNotFound`).
-    os_cache: HashMap<(String, String), Option<String>>,
-    /// Slots whose non-interactive background read could not obtain the value without user auth.
-    /// Skipped by non-interactive lookups (zero OS calls, zero prompts) until user-initiated auth or write.
-    os_pending_auth: HashSet<(String, String)>,
-    /// Timestamp of last interactive keychain denial (throttles passive SecretProvider lookups).
-    os_last_denied_at: Option<Instant>,
-    /// Monotonic counter bumped on `set_secret` / `delete_secret` to invalidate in-flight OS reads.
-    cache_epoch: u64,
+    meta: VaultMeta,
 }
 
-/// Abstraction over OS keychain operations so unit tests never touch the real OS keychain.
-pub(crate) trait OsKeychainBackend: Send + Sync {
-    fn get_password(
-        &self,
-        service: &str,
-        key: &str,
-        allow_interaction: bool,
-    ) -> keyring::Result<String>;
-    fn set_password(&self, service: &str, key: &str, value: &str) -> keyring::Result<()>;
-    fn delete_password(&self, service: &str, key: &str) -> keyring::Result<()>;
+/// Abstraction over the OS native keychain so fallback lifecycles can be tested deterministically.
+pub(crate) trait OsKeyringBackend: Send + Sync {
+    fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error>;
+    fn set_password(&self, service: &str, key: &str, value: &str) -> Result<(), keyring::Error>;
+    fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error>;
 }
 
-struct NativeOsKeychainBackend;
+struct NativeOsKeyringBackend;
 
-impl OsKeychainBackend for NativeOsKeychainBackend {
-    fn get_password(
-        &self,
-        service: &str,
-        key: &str,
-        allow_interaction: bool,
-    ) -> keyring::Result<String> {
-        let entry = keyring::Entry::new(service, key)?;
-        #[cfg(target_os = "macos")]
-        if !allow_interaction {
-            let _interaction_guard = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
-                .map_err(|err| keyring::Error::PlatformFailure(Box::new(err)))?;
-            return entry.get_password();
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = allow_interaction;
-        entry.get_password()
+impl OsKeyringBackend for NativeOsKeyringBackend {
+    fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error> {
+        keyring::Entry::new(service, key)?.get_password()
     }
 
-    fn set_password(&self, service: &str, key: &str, value: &str) -> keyring::Result<()> {
+    fn set_password(&self, service: &str, key: &str, value: &str) -> Result<(), keyring::Error> {
         keyring::Entry::new(service, key)?.set_password(value)
     }
 
-    fn delete_password(&self, service: &str, key: &str) -> keyring::Result<()> {
+    fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error> {
         keyring::Entry::new(service, key)?.delete_credential()
     }
 }
@@ -165,9 +313,8 @@ impl OsKeychainBackend for NativeOsKeychainBackend {
 pub struct KeyringVault {
     data_dir: PathBuf,
     mode: KeyringBackendMode,
-    os_backend: Arc<dyn OsKeychainBackend>,
-    /// Serializes OS keychain I/O (which may block on a modal prompt) WITHOUT holding `inner`.
-    os_io_lock: Arc<Mutex<()>>,
+    os_backend: Arc<dyn OsKeyringBackend>,
+    is_linux_platform: bool,
     inner: Arc<Mutex<VaultState>>,
 }
 
@@ -175,34 +322,54 @@ impl KeyringVault {
     /// Creates a [`KeyringVault`] rooted at `data_dir` with the specified backend mode.
     #[must_use]
     pub fn new(data_dir: PathBuf, mode: KeyringBackendMode) -> Self {
-        Self::with_os_backend(data_dir, mode, Arc::new(NativeOsKeychainBackend))
+        Self::new_with_backend(
+            data_dir,
+            mode,
+            Arc::new(NativeOsKeyringBackend),
+            cfg!(target_os = "linux"),
+        )
     }
 
-    pub(crate) fn with_os_backend(
+    fn new_with_backend(
         data_dir: PathBuf,
         mode: KeyringBackendMode,
-        os_backend: Arc<dyn OsKeychainBackend>,
+        os_backend: Arc<dyn OsKeyringBackend>,
+        is_linux_platform: bool,
     ) -> Self {
         let index = load_key_index(&data_dir.join(VAULT_INDEX_NAME)).unwrap_or_default();
+        let meta = load_vault_meta(&data_dir.join(VAULT_META_NAME)).unwrap_or_default();
         let fallback_active = mode == KeyringBackendMode::EncryptedFileOnly
             || data_dir.join(VAULT_FILE_NAME).exists();
         Self {
             data_dir,
             mode,
             os_backend,
-            os_io_lock: Arc::new(Mutex::new(())),
+            is_linux_platform,
             inner: Arc::new(Mutex::new(VaultState {
                 fallback_active,
+                keychain_locked: false,
+                last_os_error: meta.last_os_error.clone(),
                 index,
-                os_cache: HashMap::new(),
-                os_pending_auth: std::collections::HashSet::new(),
-                os_last_denied_at: None,
-                cache_epoch: 0,
+                meta,
             })),
         }
     }
 
-    /// Creates a production [`KeyringVault`] with OS keychain primary and encrypted file fallback.
+    #[cfg(test)]
+    pub(crate) fn with_mock_os_backend(
+        data_dir: PathBuf,
+        os_backend: Arc<dyn OsKeyringBackend>,
+        is_linux_platform: bool,
+    ) -> Self {
+        Self::new_with_backend(
+            data_dir,
+            KeyringBackendMode::OsWithEncryptedFallback,
+            os_backend,
+            is_linux_platform,
+        )
+    }
+
+    /// Creates a production [`KeyringVault`] with OS keychain primary and gated Linux fallback.
     #[must_use]
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self::new(data_dir, KeyringBackendMode::OsWithEncryptedFallback)
@@ -212,6 +379,81 @@ impl KeyringVault {
     #[must_use]
     pub fn encrypted_only(data_dir: PathBuf) -> Self {
         Self::new(data_dir, KeyringBackendMode::EncryptedFileOnly)
+    }
+
+    /// Probes the OS keychain without creating any entries. On Linux without Secret Service,
+    /// activates encrypted file fallback; on macOS/Windows locks, records `keychain_locked`.
+    pub fn probe_os_backend(&self) -> KeyringStatus {
+        if self.mode == KeyringBackendMode::EncryptedFileOnly {
+            return self.status();
+        }
+        let probe_res = self
+            .os_backend
+            .get_password(&format!("{SERVICE_PREFIX}:__probe__"), "status");
+        if let Ok(mut guard) = self.inner.lock() {
+            match probe_res {
+                Ok(_) | Err(keyring::Error::NoEntry) => {
+                    guard.keychain_locked = false;
+                    guard.last_os_error = None;
+                    guard.fallback_active = self.vault_file_path().exists();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if fallback_policy_allows(self.is_linux_platform, &msg) {
+                        guard.fallback_active = true;
+                        guard.keychain_locked = false;
+                        guard.last_os_error = Some(msg.clone());
+                    } else {
+                        guard.keychain_locked = true;
+                        guard.last_os_error = Some(msg.clone());
+                    }
+                    guard.meta.last_os_error = Some(msg);
+                    guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                    let _ = self.save_vault_meta(&guard.meta);
+                }
+            }
+        }
+        self.status()
+    }
+
+    /// Returns a read-only snapshot of the current keyring backend status.
+    #[must_use]
+    pub fn status(&self) -> KeyringStatus {
+        let Ok(guard) = self.inner.lock() else {
+            return KeyringStatus {
+                backend: "locked".to_string(),
+                fallback_active: true,
+                keychain_locked: true,
+                fallback_secret_count: 0,
+                last_os_error: Some("Vault internal lock poisoned".to_string()),
+            };
+        };
+        let fallback_secret_count: usize = guard
+            .meta
+            .fallback_authoritative
+            .values()
+            .map(BTreeSet::len)
+            .sum();
+        let backend = if self.mode == KeyringBackendMode::EncryptedFileOnly {
+            "encrypted_file_only"
+        } else if guard.keychain_locked {
+            "locked"
+        } else if guard.fallback_active {
+            if self.is_linux_platform {
+                "encrypted_file_linux_no_secret_service"
+            } else {
+                "encrypted_file_fallback"
+            }
+        } else {
+            "os_keyring"
+        };
+        KeyringStatus {
+            backend: backend.to_string(),
+            fallback_active: guard.fallback_active,
+            keychain_locked: guard.keychain_locked,
+            fallback_secret_count,
+            last_os_error: guard.last_os_error.clone(),
+        }
     }
 
     /// Returns whether the encrypted file fallback is currently active.
@@ -225,8 +467,10 @@ impl KeyringVault {
 
     /// Stores a secret under `(scope, key)`.
     ///
+    /// On macOS/Windows, if the OS keychain is locked or unreachable, fails closed with
+    /// `desktop.keychain_locked` instead of silently downgrading to `vault.enc`.
     /// Returns `Ok(true)` if persisted in OS keychain, or `Ok(false)` if stored in the AES-256-GCM
-    /// encrypted fallback file.
+    /// encrypted fallback file (Linux absent Secret Service or `EncryptedFileOnly` test mode).
     pub fn set_secret(
         &self,
         scope: &str,
@@ -235,29 +479,36 @@ impl KeyringVault {
     ) -> Result<bool, DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
-        // Strict lock hierarchy: always os_io_lock -> state lock (inner). Never hold state lock across OS I/O.
-        let _io_guard = self.lock_os_io()?;
-        let slot = (scope.to_string(), key.to_string());
-        {
-            let mut guard = self.lock_state()?;
-            guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
-            guard.os_pending_auth.remove(&slot);
-        }
-
+        let mut guard = self.lock_state()?;
         let mut stored_in_os = false;
+
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            if self.os_backend.set_password(&service, key, value).is_ok() {
-                stored_in_os = true;
+            match self.os_backend.set_password(&service, key, value) {
+                Ok(()) => {
+                    stored_in_os = true;
+                    guard.keychain_locked = false;
+                    guard.last_os_error = None;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if !fallback_policy_allows(self.is_linux_platform, &msg) {
+                        guard.keychain_locked = true;
+                        guard.last_os_error = Some(msg.clone());
+                        guard.meta.last_os_error = Some(msg.clone());
+                        guard.meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                        let _ = self.save_vault_meta(&guard.meta);
+                        return Err(keychain_locked_error(&msg));
+                    }
+                    guard.fallback_active = true;
+                    guard.last_os_error = Some(msg);
+                }
             }
         }
 
-        let mut guard = self.lock_state()?;
-        guard.os_pending_auth.remove(&slot);
-        guard.os_last_denied_at = None;
-
+        let mut next_meta = guard.meta.clone();
         if stored_in_os {
-            // Remove any stale fallback copy for this entry if vault.enc exists.
+            // Remove any stale fallback copy and fallback-authoritative marker for this entry.
             if self.vault_file_path().exists() {
                 let mut store = self.load_encrypted_store()?;
                 if remove_from_store(&mut store, scope, key) {
@@ -271,9 +522,9 @@ impl KeyringVault {
             } else {
                 guard.fallback_active = false;
             }
-            guard.os_cache.insert(slot, Some(value.to_string()));
+            remove_from_meta(&mut next_meta, scope, key);
+            next_meta.last_os_error = None;
         } else {
-            guard.os_cache.insert(slot.clone(), None);
             guard.fallback_active = true;
             let mut store = self.load_encrypted_store()?;
             store
@@ -281,7 +532,15 @@ impl KeyringVault {
                 .or_default()
                 .insert(key.to_string(), value.to_string());
             self.save_encrypted_store(&store)?;
+            next_meta
+                .fallback_authoritative
+                .entry(scope.to_string())
+                .or_default()
+                .insert(key.to_string());
+            next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
         }
+        self.save_vault_meta(&next_meta)?;
+        guard.meta = next_meta;
 
         let mut next_index = guard.index.clone();
         next_index
@@ -295,46 +554,158 @@ impl KeyringVault {
         Ok(stored_in_os)
     }
 
-    /// Deletes a secret from OS keychain (when enabled), encrypted fallback store, and key index.
-    pub fn delete_secret(&self, scope: &str, key: &str) -> Result<(), DesktopHostError> {
-        validate_scope_and_key(scope, key)?;
-
-        let slot = (scope.to_string(), key.to_string());
-        let _io_guard = self.lock_os_io()?;
-        {
-            let mut guard = self.lock_state()?;
-            guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
-            guard.os_pending_auth.remove(&slot);
-            guard.os_cache.insert(slot.clone(), None);
+    /// Migrates all secrets stored in `vault.enc` back into the OS keychain once available.
+    pub fn migrate_fallback_to_os_keyring(&self) -> Result<VaultMigrationReport, DesktopHostError> {
+        if self.mode == KeyringBackendMode::EncryptedFileOnly {
+            return Ok(VaultMigrationReport::default());
         }
+        let mut guard = self.lock_state()?;
+        if !self.vault_file_path().exists() {
+            guard.fallback_active = false;
+            return Ok(VaultMigrationReport::default());
+        }
+        let mut store = self.load_encrypted_store()?;
+        let mut next_meta = guard.meta.clone();
+        let mut report = VaultMigrationReport::default();
+        let mut to_remove: Vec<(String, String)> = Vec::new();
+        let mut first_locked_err: Option<String> = None;
 
-        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
+        for (scope, bucket) in &store {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            match self.os_backend.delete_password(&service, key) {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(err) => {
-                    let fallback_active = self
-                        .inner
-                        .lock()
-                        .map(|g| g.fallback_active)
-                        .unwrap_or(true);
-                    if !fallback_active {
-                        if let Ok(mut g) = self.inner.lock() {
-                            g.os_cache.insert(slot.clone(), None);
+            for (key, value) in bucket {
+                match self.os_backend.set_password(&service, key, value) {
+                    Ok(()) => {
+                        to_remove.push((scope.clone(), key.clone()));
+                        report.migrated_count += 1;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if first_locked_err.is_none()
+                            && !fallback_policy_allows(self.is_linux_platform, &msg)
+                        {
+                            first_locked_err = Some(msg.clone());
                         }
-                        return Err(DesktopHostError::new(
-                            "desktop.keyring_delete_failed",
-                            format!("从系统钥匙串删除凭据失败：{err}"),
-                            format!("Failed to delete credential from OS keychain: {err}"),
-                        ));
+                        report.warnings.push(format!("{scope}/{key}: {msg}"));
                     }
                 }
             }
         }
 
+        for (scope, key) in to_remove {
+            remove_from_store(&mut store, &scope, &key);
+            remove_from_meta(&mut next_meta, &scope, &key);
+        }
+
+        report.remaining_fallback_count = store.values().map(BTreeMap::len).sum();
+        if store.is_empty() {
+            remove_file_if_exists(&self.vault_file_path())?;
+            guard.fallback_active = false;
+            next_meta.last_os_error = None;
+        } else {
+            self.save_encrypted_store(&store)?;
+        }
+        next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        self.save_vault_meta(&next_meta)?;
+        guard.meta = next_meta;
+
+        if report.migrated_count == 0 {
+            if let Some(msg) = first_locked_err {
+                guard.keychain_locked = true;
+                guard.last_os_error = Some(msg.clone());
+                return Err(keychain_locked_error(&msg));
+            }
+        } else if report.remaining_fallback_count == 0 {
+            guard.keychain_locked = false;
+            guard.last_os_error = None;
+        }
+        Ok(report)
+    }
+
+    /// Deletes all registered secret keys under `scope`, returning non-blocking warning strings.
+    pub fn delete_scope_secrets(&self, scope: &str) -> Vec<String> {
+        let keys = self.list_secret_keys(scope);
+        let mut warnings = Vec::new();
+        for key in keys {
+            if let Err(err) = self.delete_secret(scope, &key) {
+                warnings.push(format!("{scope}/{key}: {}", err.message_en));
+            }
+        }
+        warnings
+    }
+
+    /// Migrates all registered secret keys from `old_scope` to `new_scope`, returning warnings.
+    pub fn rename_scope_secrets(&self, old_scope: &str, new_scope: &str) -> Vec<String> {
+        if old_scope == new_scope {
+            return Vec::new();
+        }
+        let keys = self.list_secret_keys(old_scope);
+        let mut warnings = Vec::new();
+        for key in keys {
+            for w in self.move_secret_slot(old_scope, &key, new_scope, &key) {
+                warnings.push(w);
+            }
+        }
+        warnings
+    }
+
+    /// Renames a single secret key inside `scope`, returning non-blocking warning strings.
+    pub fn rename_secret_key(&self, scope: &str, old_key: &str, new_key: &str) -> Vec<String> {
+        if old_key == new_key {
+            return Vec::new();
+        }
+        self.move_secret_slot(scope, old_key, scope, new_key)
+    }
+
+    fn move_secret_slot(
+        &self,
+        old_scope: &str,
+        old_key: &str,
+        new_scope: &str,
+        new_key: &str,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.get_secret_raw(old_scope, old_key) {
+            Ok(Some(val)) => {
+                if let Err(err) = self.set_secret(new_scope, new_key, &val) {
+                    warnings.push(format!(
+                        "{old_scope}/{old_key} -> {new_scope}/{new_key}: {}",
+                        err.message_en
+                    ));
+                    return warnings;
+                }
+                if let Err(err) = self.delete_secret(old_scope, old_key) {
+                    warnings.push(format!("{old_scope}/{old_key}: {}", err.message_en));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("{old_scope}/{old_key}: {}", err.message_en)),
+        }
+        warnings
+    }
+
+    /// Deletes a secret from OS keychain (when enabled), encrypted fallback store, and key index.
+    pub fn delete_secret(&self, scope: &str, key: &str) -> Result<(), DesktopHostError> {
+        validate_scope_and_key(scope, key)?;
+
         let mut guard = self.lock_state()?;
-        // Re-assert tombstone in case cache state changed while doing cleanup.
-        guard.os_cache.insert(slot.clone(), None);
+
+        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            match self.os_backend.delete_credential(&service, key) {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(err) => {
+                    if !guard.fallback_active {
+                        return Err(DesktopHostError::new(
+                            "desktop.keyring_delete_failed",
+                            format!("从系统钥匙串删除凭据失败：{err}"),
+                            format!(
+                                "Failed to delete credential from OS keychain: {err}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
 
         if self.vault_file_path().exists() {
             let mut store = self.load_encrypted_store()?;
@@ -350,6 +721,13 @@ impl KeyringVault {
             }
         }
 
+        let mut next_meta = guard.meta.clone();
+        if remove_from_meta(&mut next_meta, scope, key) {
+            next_meta.updated_at = Some(chrono::Utc::now().to_rfc3339());
+            self.save_vault_meta(&next_meta)?;
+            guard.meta = next_meta;
+        }
+
         let mut next_index = guard.index.clone();
         if let Some(keys) = next_index.scopes.get_mut(scope) {
             keys.remove(key);
@@ -359,9 +737,6 @@ impl KeyringVault {
         }
         self.save_key_index(&next_index)?;
         guard.index = next_index;
-
-        let slot = (scope.to_string(), key.to_string());
-        guard.os_cache.insert(slot, None);
 
         Ok(())
     }
@@ -412,234 +787,102 @@ impl KeyringVault {
     #[must_use]
     pub fn has_server_profile_token(&self, profile_id: &str) -> bool {
         server_profile_slot(profile_id)
-            .map(|(scope, key)| self.has_secret(&scope, &key))
+            .map(|(scope, key)| {
+                self.has_secret(&scope, &key)
+                    || validate_slot_segment("profile_id", profile_id)
+                        .map(|id| self.has_secret("server-profile", &id))
+                        .unwrap_or(false)
+            })
             .unwrap_or(false)
     }
 
+    /// One-shot startup migration moving legacy `("server-profile", id)` tokens to the canonical
+    /// `("server-profile/<id>", "token")` slot and deleting the legacy entry once persisted.
+    pub fn migrate_legacy_server_profiles(
+        &self,
+        profile_ids: &[String],
+    ) -> Result<usize, DesktopHostError> {
+        let mut migrated = 0usize;
+        for raw_id in profile_ids {
+            let Ok(id) = validate_slot_segment("profile_id", raw_id) else {
+                continue;
+            };
+            let (new_scope, new_key) = server_profile_slot(&id)?;
+            if self.get_secret_raw(&new_scope, &new_key)?.is_some() {
+                // Canonical slot already populated; remove stale legacy entry if present.
+                if self.has_secret("server-profile", &id) {
+                    let _ = self.delete_secret("server-profile", &id);
+                }
+                continue;
+            }
+            if let Some(legacy_val) = self.get_secret_raw("server-profile", &id)? {
+                self.set_secret(&new_scope, &new_key, &legacy_val)?;
+                let _ = self.delete_secret("server-profile", &id);
+                migrated += 1;
+            }
+        }
+        Ok(migrated)
+    }
+
     /// Retrieves a raw secret value for internal runtime use only (never exposed via IPC).
-    #[cfg(test)]
     pub(crate) fn get_secret_raw(
         &self,
         scope: &str,
         key: &str,
     ) -> Result<Option<String>, DesktopHostError> {
-        self.get_secret_raw_with_policy(scope, key, true)
-    }
-
-    pub(crate) fn get_secret_raw_with_policy(
-        &self,
-        scope: &str,
-        key: &str,
-        allow_interaction: bool,
-    ) -> Result<Option<String>, DesktopHostError> {
-        // Explicit user actions bypass cooldown so a denied prompt can be immediately retried.
-        self.get_secret_raw_internal(scope, key, allow_interaction, true)
-    }
-
-    fn get_secret_raw_internal(
-        &self,
-        scope: &str,
-        key: &str,
-        allow_interaction: bool,
-        bypass_cooldown: bool,
-    ) -> Result<Option<String>, DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
-        let slot = (scope.to_string(), key.to_string());
-        let os_enabled = self.mode == KeyringBackendMode::OsWithEncryptedFallback;
+        let mut guard = self.lock_state()?;
 
-        // Phase 1: fast check under state lock; never hold `inner` across OS keychain calls.
-        let epoch = {
-            let guard = self.lock_state()?;
-            if os_enabled {
-                if let Some(cached) = guard.os_cache.get(&slot) {
-                    return match cached {
-                        Some(val) => Ok(Some(val.clone())),
-                        None => self.read_fallback_secret(scope, key),
-                    };
-                }
-                if !allow_interaction && guard.os_pending_auth.contains(&slot) {
-                    return self.read_fallback_secret(scope, key);
-                }
-                if allow_interaction && !bypass_cooldown {
-                    if let Some(denied_at) = guard.os_last_denied_at {
-                        if denied_at.elapsed() < PASSIVE_KEYCHAIN_DENIAL_COOLDOWN {
-                            return self.passive_denial_cooldown_error();
-                        }
-                    }
-                }
+        // Protect newer fallback-period writes from being overwritten by stale OS keychain values.
+        let is_fallback_auth = guard
+            .meta
+            .fallback_authoritative
+            .get(scope)
+            .is_some_and(|keys| keys.contains(key));
+        if is_fallback_auth && self.vault_file_path().exists() {
+            let store = self.load_encrypted_store()?;
+            if let Some(val) = store.get(scope).and_then(|bucket| bucket.get(key)) {
+                return Ok(Some(val.clone()));
             }
-            guard.cache_epoch
-        };
+        }
 
-        if os_enabled {
-            // Phase 2: serialize OS keychain access without blocking state readers.
-            let _io_guard = self.lock_os_io()?;
-            {
-                let guard = self.lock_state()?;
-                if let Some(cached) = guard.os_cache.get(&slot) {
-                    return match cached {
-                        Some(val) => Ok(Some(val.clone())),
-                        None => self.read_fallback_secret(scope, key),
-                    };
-                }
-                if !allow_interaction && guard.os_pending_auth.contains(&slot) {
-                    return self.read_fallback_secret(scope, key);
-                }
-                if allow_interaction && !bypass_cooldown {
-                    if let Some(denied_at) = guard.os_last_denied_at {
-                        if denied_at.elapsed() < PASSIVE_KEYCHAIN_DENIAL_COOLDOWN {
-                            return self.passive_denial_cooldown_error();
-                        }
-                    }
-                }
-            }
-
+        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            let os_result = self.os_backend.get_password(&service, key, allow_interaction);
-
-            match os_result {
-                Ok(secret) => {
-                    let mut guard = self.lock_state()?;
-                    guard.os_pending_auth.remove(&slot);
-                    guard.os_last_denied_at = None;
-                    if guard.cache_epoch == epoch {
-                        guard.os_cache.insert(slot.clone(), Some(secret.clone()));
-                        return Ok(Some(secret));
-                    }
-                    let guard = self.lock_state()?;
-                    return self.resolve_after_concurrent_mutation(scope, key, &guard);
-                }
+            match self.os_backend.get_password(&service, key) {
+                Ok(secret) => return Ok(Some(secret)),
                 Err(keyring::Error::NoEntry) => {
-                    let mut guard = self.lock_state()?;
-                    guard.os_pending_auth.remove(&slot);
-                    if guard.cache_epoch == epoch {
-                        guard.os_cache.insert(slot.clone(), None);
-                    }
+                    // Fall through to encrypted store in case this key was saved during fallback.
                 }
                 Err(err) => {
-                    let mut guard = self.lock_state()?;
-                    guard.os_pending_auth.insert(slot.clone());
-                    if allow_interaction {
-                        guard.os_last_denied_at = Some(Instant::now());
+                    let msg = err.to_string();
+                    if fallback_policy_allows(self.is_linux_platform, &msg) {
+                        guard.fallback_active = true;
+                        guard.last_os_error = Some(msg);
+                    } else {
+                        guard.keychain_locked = true;
+                        guard.last_os_error = Some(msg.clone());
+                        return Err(keychain_locked_error(&msg));
                     }
-                    if !allow_interaction {
-                        // Background / non-interactive read: never trip circuit breaker or fallback flag,
-                        // never prompt. Mark as pending user authorization so auto tasks stop retrying it.
-                        guard.os_pending_auth.insert(slot.clone());
-                        return self.read_fallback_secret(scope, key);
-                    }
-                    // Interactive read failed (user clicked Deny / Cancel, or keychain locked):
-                    // do NOT mark fallback as active (data was not written there) and allow user to retry.
-                    let code_hint = format!("{err}");
-                    if is_keychain_auth_denied_error(&err) {
-                        let detail = keyring_error_detail(&err);
-                        drop(guard);
-                        return Err(DesktopHostError::new(
-                            "desktop.keyring_access_denied",
-                            format!("未获得系统钥匙串授权（{detail}）。本次云端操作已取消，本地 Mock 与本地调试不受影响；你可以稍后重试。"),
-                            {
-                            let reason_en = match detail.as_str() {
-                                "已取消" => "canceled",
-                                "已拒绝" => "denied",
-                                "当前不允许交互授权" => "interaction not allowed",
-                                _ => "denied",
-                            };
-                            format!("OS keychain access was {reason_en} by the user. This operation was skipped; local Mock and local debugging are unaffected. You can retry anytime.")
-                        },
-                        ));
-                    }
-                    if code_hint.contains("errSecInteractionNotAllowed") || err_is_interaction_not_allowed(&err) {
-                        drop(guard);
-                        return Err(DesktopHostError::new(
-                            "desktop.keyring_access_denied",
-                            "当前环境不允许弹出钥匙串授权窗口。请在解锁的桌面会话中重试，或检查钥匙串锁定状态。".to_string(),
-                            "Keychain prompt is not allowed in the current session. Retry in an unlocked desktop session or check keychain lock state.".to_string(),
-                        ));
-                    }
-                    drop(guard);
-                    return Err(DesktopHostError::new(
-                        "desktop.keyring_access_failed",
-                        format!("读取系统钥匙串失败：{code_hint}。本地功能不受影响，可稍后重试。"),
-                        format!("Failed to read OS keychain: {code_hint}. Local features are unaffected; please try again later."),
-                    ));
                 }
             }
         }
 
-        self.read_fallback_secret(scope, key)
-    }
-
-    fn passive_denial_cooldown_error(&self) -> Result<Option<String>, DesktopHostError> {
-        Err(DesktopHostError::new(
-            "desktop.keyring_access_denied",
-            "刚才系统钥匙串授权未通过，为避免频繁弹窗，30 秒内暂不重复请求钥匙串（本地 Mock 与本地调试不受影响）；如需立即重试请点击「刷新」或重新登录。".to_string(),
-            "Recent OS keychain authorization was not granted; pausing keychain prompts for 30s to avoid repeated dialogs (local Mock and local debugging are unaffected). Click Refresh or sign in to retry immediately.".to_string(),
-        ))
-    }
-
-    fn lock_os_io(&self) -> Result<std::sync::MutexGuard<'_, ()>, DesktopHostError> {
-        self.os_io_lock.lock().map_err(|_| {
-            DesktopHostError::internal(
-                "凭据库 OS IO 锁已损坏",
-                "Credential vault OS I/O lock was poisoned",
-            )
-        })
-    }
-
-    fn read_fallback_secret(
-        &self,
-        scope: &str,
-        key: &str,
-    ) -> Result<Option<String>, DesktopHostError> {
         if !self.vault_file_path().exists() {
             return Ok(None);
         }
+
         let store = self.load_encrypted_store()?;
         Ok(store.get(scope).and_then(|bucket| bucket.get(key)).cloned())
     }
 
-    fn resolve_after_concurrent_mutation(
-        &self,
-        scope: &str,
-        key: &str,
-        guard: &VaultState,
-    ) -> Result<Option<String>, DesktopHostError> {
-        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
-            if let Some(cached) = guard.os_cache.get(&(scope.to_string(), key.to_string())) {
-                return Ok(cached.clone());
-            }
-        }
-        self.read_fallback_secret(scope, key)
-    }
-
-    /// Resolves a structured `secret_ref` across supported reference schemes:
-    /// - `keychain://simmock/<scope>/<key>` (with exact `"refs"` fallback)
-    /// - `env://<project>/<env>/<key>` (mapping to `env:<project>:<env>`, fallback `simmock:<project>:<env>`)
-    /// - `<scope>/<key>` or `<scope>:<key>` (splitting on the last `/` or `:`)
+    /// Resolves a structured `secret_ref` across canonical and legacy compatible schemes.
+    ///
+    /// Personal-domain canonical refs (`personal/env/...`, `personal/bank-set/...`, `personal/ds/...`)
+    /// and `server-profile/<id>` perform read-only fallback onto their legacy slot with write-through
+    /// migration (and delete of the old slot once persisted). Project-domain `bank-set` refs strictly
+    /// NEVER fall back to bare `bank/<key>` to prevent cross-project secret bleed.
     pub fn resolve_secret_ref(&self, secret_ref: &str) -> Result<Option<String>, DesktopHostError> {
-        self.resolve_secret_ref_with_policy(secret_ref, true)
-    }
-
-    /// Resolves a server profile token with explicit interaction policy:
-    /// - `allow_interaction = false` (background/auto refresh): returns `Ok(None)` if not already
-    ///   cached and would require keychain approval; never prompts and never touches OS keychain twice.
-    /// - `allow_interaction = true` (user-initiated action): queries OS keychain if needed (at most once,
-    ///   cached on success) and returns `desktop.keyring_access_denied` on user deny/cancel so callers
-    ///   can surface a clear bilingual fallback notice without signing out or blocking retry.
-    pub(crate) fn resolve_server_profile_token_for_user(
-        &self,
-        profile_id: &str,
-        allow_interaction: bool,
-    ) -> Result<Option<String>, DesktopHostError> {
-        let (_, key) = server_profile_slot(profile_id)?;
-        self.get_secret_raw_with_policy("server-profile", &key, allow_interaction)
-    }
-
-    pub(crate) fn resolve_secret_ref_passive(
-        &self,
-        secret_ref: &str,
-    ) -> Result<Option<String>, DesktopHostError> {
         let trimmed = secret_ref.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
             return Err(DesktopHostError::invalid_input(
@@ -647,31 +890,28 @@ impl KeyringVault {
                 "Secret reference must be non-empty and contain no control characters",
             ));
         }
-        let candidates = parse_secret_ref_candidates(trimmed)?;
-        for (scope, key) in candidates {
-            if let Some(val) = self.get_secret_raw_internal(&scope, &key, true, false)? {
+
+        if let Some((primary, legacy_list, write_through)) =
+            parse_canonical_ref_plan(trimmed)?
+        {
+            if let Some(val) = self.get_secret_raw(&primary.0, &primary.1)? {
                 return Ok(Some(val));
             }
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn resolve_secret_ref_with_policy(
-        &self,
-        secret_ref: &str,
-        allow_interaction: bool,
-    ) -> Result<Option<String>, DesktopHostError> {
-        let trimmed = secret_ref.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            return Err(DesktopHostError::invalid_input(
-                "凭据引用不能为空且不能包含控制字符",
-                "Secret reference must be non-empty and contain no control characters",
-            ));
+            for (old_scope, old_key) in legacy_list {
+                if let Some(val) = self.get_secret_raw(&old_scope, &old_key)? {
+                    if write_through {
+                        self.set_secret(&primary.0, &primary.1, &val)?;
+                        let _ = self.delete_secret(&old_scope, &old_key);
+                    }
+                    return Ok(Some(val));
+                }
+            }
+            return Ok(None);
         }
 
         let candidates = parse_secret_ref_candidates(trimmed)?;
         for (scope, key) in candidates {
-            if let Some(val) = self.get_secret_raw_with_policy(&scope, &key, allow_interaction)? {
+            if let Some(val) = self.get_secret_raw(&scope, &key)? {
                 return Ok(Some(val));
             }
         }
@@ -698,6 +938,22 @@ impl KeyringVault {
 
     fn vault_index_path(&self) -> PathBuf {
         self.data_dir.join(VAULT_INDEX_NAME)
+    }
+
+    fn vault_meta_path(&self) -> PathBuf {
+        self.data_dir.join(VAULT_META_NAME)
+    }
+
+    fn save_vault_meta(&self, meta: &VaultMeta) -> Result<(), DesktopHostError> {
+        self.ensure_data_dir()?;
+        let mut encoded = serde_json::to_vec_pretty(meta).map_err(|err| {
+            DesktopHostError::internal(
+                format!("序列化凭据元数据失败：{err}"),
+                format!("Failed to serialize credential vault metadata: {err}"),
+            )
+        })?;
+        encoded.push(b'\n');
+        write_atomic_restricted(&self.vault_meta_path(), &encoded)
     }
 
     fn ensure_data_dir(&self) -> Result<(), DesktopHostError> {
@@ -904,67 +1160,14 @@ impl KeyringVault {
 #[async_trait::async_trait]
 impl SecretProvider for KeyringVault {
     async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
-        // Fast path: resolve purely from session cache without spawning a blocking thread.
-        {
-            let trimmed = secret_ref.trim();
-            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
-                if let Ok(candidates) = parse_secret_ref_candidates(trimmed) {
-                    if let Ok(guard) = self.inner.lock() {
-                        let mut all_cached = true;
-                        let fallback_file_exists = self.vault_file_path().exists();
-                        for (scope, key) in &candidates {
-                            let slot = (scope.clone(), key.clone());
-                            if let Some(Some(val)) = guard.os_cache.get(&slot) {
-                                return Ok(Some(val.clone()));
-                            }
-                            let os_known_miss_or_empty = match self.mode {
-                                KeyringBackendMode::EncryptedFileOnly => true,
-                                KeyringBackendMode::OsWithEncryptedFallback => {
-                                    matches!(guard.os_cache.get(&slot), Some(None))
-                                        || guard.os_pending_auth.contains(&slot)
-                                }
-                            };
-                            if !(os_known_miss_or_empty && !fallback_file_exists) {
-                                all_cached = false;
-                                break;
-                            }
-                        }
-                        if all_cached {
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
-        }
-
         match self.mode {
             KeyringBackendMode::EncryptedFileOnly => self
-                .resolve_secret_ref_passive(secret_ref)
+                .resolve_secret_ref(secret_ref)
                 .map_err(BilingualError::from),
             KeyringBackendMode::OsWithEncryptedFallback => {
-                // If all candidates are marked pending-auth and fallback file does not exist, return None immediately
-                // without even spawning a thread (passive lookups never prompt for pending-auth slots).
-                {
-                    if let Ok(candidates) = parse_secret_ref_candidates(secret_ref.trim()) {
-                        if !candidates.is_empty() {
-                            if let Ok(guard) = self.inner.lock() {
-                                let fb_exists = self.vault_file_path().exists();
-                                let all_skippable = !fb_exists
-                                    && candidates.iter().all(|(s, k)| {
-                                        let slot = (s.clone(), k.clone());
-                                        guard.os_cache.get(&slot).is_some_and(|v| v.is_none())
-                                            || guard.os_pending_auth.contains(&slot)
-                                    });
-                                if all_skippable {
-                                    return Ok(None);
-                                }
-                            }
-                        }
-                    }
-                }
                 let vault = self.clone();
                 let owned_ref = secret_ref.to_string();
-                tokio::task::spawn_blocking(move || vault.resolve_secret_ref_passive(&owned_ref))
+                tokio::task::spawn_blocking(move || vault.resolve_secret_ref(&owned_ref))
                     .await
                     .map_err(|err| {
                         BilingualError::new(
@@ -977,63 +1180,6 @@ impl SecretProvider for KeyringVault {
             }
         }
     }
-}
-
-
-fn is_keychain_auth_denied_error(err: &keyring::Error) -> bool {
-    if err_is_user_canceled(err) || err_is_auth_failed(err) || err_is_interaction_not_allowed(err) {
-        return true;
-    }
-    matches!(err, keyring::Error::NoStorageAccess(_))
-}
-
-fn keyring_os_code(err: &keyring::Error) -> Option<i32> {
-    let boxed: &dyn std::error::Error = match err {
-        keyring::Error::PlatformFailure(e) | keyring::Error::NoStorageAccess(e) => e.as_ref(),
-        _ => return None,
-    };
-    boxed
-        .downcast_ref::<security_framework::base::Error>()
-        .map(|e| e.code())
-}
-
-fn err_is_user_canceled(err: &keyring::Error) -> bool {
-    keyring_os_code(err) == Some(-128) || format!("{err}").to_lowercase().contains("cancel")
-}
-
-fn err_is_auth_failed(err: &keyring::Error) -> bool {
-    matches!(keyring_os_code(err), Some(-25293))
-}
-
-fn err_is_interaction_not_allowed(err: &keyring::Error) -> bool {
-    matches!(keyring_os_code(err), Some(-25308))
-}
-
-fn keyring_error_detail(err: &keyring::Error) -> String {
-    match keyring_os_code(err) {
-        Some(-128) => "已取消".to_string(),
-        Some(-25293) => "已拒绝".to_string(),
-        Some(-25308) => "当前不允许交互授权".to_string(),
-        _ => {
-            let s = err.to_string();
-            if s.contains("cancel") || s.contains("Canceled") {
-                "已取消".to_string()
-            } else if s.to_lowercase().contains("denied") || s.contains("PermissionDenied") || s.to_lowercase().contains("declined") {
-                "已拒绝".to_string()
-            } else {
-                sanitize_detail(&s)
-            }
-        }
-    }
-}
-
-fn sanitize_detail(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(80)
-        .collect();
-    cleaned
 }
 
 fn validate_scope_and_key(scope: &str, key: &str) -> Result<(), DesktopHostError> {
@@ -1101,6 +1247,87 @@ fn validate_slash_segments<'a>(
     Ok(segments)
 }
 
+type SlotPair = (String, String);
+
+/// Returns `(primary_slot, legacy_fallbacks, write_through_migrate)` for canonical W07 refs.
+fn parse_canonical_ref_plan(
+    secret_ref: &str,
+) -> Result<Option<(SlotPair, Vec<SlotPair>, bool)>, DesktopHostError> {
+    if secret_ref.contains("://") || secret_ref.contains(':') || !secret_ref.contains('/') {
+        return Ok(None);
+    }
+    let parts = validate_slash_segments(secret_ref, secret_ref)?;
+    if parts.len() == 2 && parts[0] == "server-profile" {
+        let id = parts[1];
+        return Ok(Some((
+            (format!("server-profile/{id}"), "token".to_string()),
+            vec![("server-profile".to_string(), id.to_string())],
+            true,
+        )));
+    }
+    if parts.len() == 4 && parts[0] == "personal" && parts[1] == "env" {
+        let (slug, key) = (parts[2], parts[3]);
+        return Ok(Some((
+            (format!("personal/env/{slug}"), key.to_string()),
+            vec![(format!("env/{slug}"), key.to_string())],
+            true,
+        )));
+    }
+    if parts.len() == 4 && parts[0] == "personal" && parts[1] == "bank-set" {
+        let (slug, key) = (parts[2], parts[3]);
+        return Ok(Some((
+            (format!("personal/bank-set/{slug}"), key.to_string()),
+            vec![(format!("bank-set/{slug}"), key.to_string())],
+            true,
+        )));
+    }
+    if parts.len() == 3 && parts[0] == "personal" && parts[1] == "ds" {
+        let ds_key = parts[2];
+        return Ok(Some((
+            (format!("personal/ds/{ds_key}"), "password".to_string()),
+            vec![
+                (format!("bank-ds/{ds_key}"), "password".to_string()),
+                (format!("bank/{ds_key}"), "password".to_string()),
+            ],
+            true,
+        )));
+    }
+    if parts.len() == 5 && parts[0] == "project" && parts[2] == "env" {
+        let (code, slug, key) = (parts[1], parts[3], parts[4]);
+        return Ok(Some((
+            (format!("project/{code}/env/{slug}"), key.to_string()),
+            vec![
+                (format!("env:{code}:{slug}"), key.to_string()),
+                (format!("simmock:{code}:{slug}"), key.to_string()),
+                (format!("{code}/{slug}"), key.to_string()),
+                (code.to_string(), key.to_string()),
+            ],
+            false,
+        )));
+    }
+    if parts.len() == 5 && parts[0] == "project" && parts[2] == "bank-set" {
+        let (code, slug, key) = (parts[1], parts[3], parts[4]);
+        // Never fall back to bare `bank/<key>` for project domain to avoid cross-project bleed.
+        return Ok(Some((
+            (format!("project/{code}/bank-set/{slug}"), key.to_string()),
+            Vec::new(),
+            false,
+        )));
+    }
+    if parts.len() == 4 && parts[0] == "project" && parts[2] == "ds" {
+        let (code, ds_key) = (parts[1], parts[3]);
+        return Ok(Some((
+            (format!("project/{code}/ds/{ds_key}"), "password".to_string()),
+            vec![
+                (format!("bank-ds/{ds_key}"), "password".to_string()),
+                (format!("bank/{ds_key}"), "password".to_string()),
+            ],
+            false,
+        )));
+    }
+    Ok(None)
+}
+
 fn parse_secret_ref_candidates(
     secret_ref: &str,
 ) -> Result<Vec<(String, String)>, DesktopHostError> {
@@ -1121,6 +1348,12 @@ fn parse_secret_ref_candidates(
         let parts = validate_slash_segments(path_part, secret_ref)?;
         if parts.len() < 2 {
             return Err(invalid_secret_ref(secret_ref));
+        }
+        if parts.len() == 3 && parts[0] == "bank" && parts[2] == "password" {
+            let ds_key = parts[1];
+            push_unique(format!("personal/ds/{ds_key}"), "password".to_string());
+            push_unique(format!("bank-ds/{ds_key}"), "password".to_string());
+            push_unique(format!("bank/{ds_key}"), "password".to_string());
         }
         let key = parts[parts.len() - 1];
         let scope = parts[..parts.len() - 1].join("/");
@@ -1186,6 +1419,47 @@ fn parse_secret_ref_candidates(
 fn load_key_index(path: &Path) -> Option<VaultKeyIndex> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<VaultKeyIndex>(&raw).ok()
+}
+
+fn load_vault_meta(path: &Path) -> Option<VaultMeta> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<VaultMeta>(&raw).ok()
+}
+
+fn remove_from_meta(meta: &mut VaultMeta, scope: &str, key: &str) -> bool {
+    let mut removed = false;
+    if let Some(keys) = meta.fallback_authoritative.get_mut(scope) {
+        removed = keys.remove(key);
+        if keys.is_empty() {
+            meta.fallback_authoritative.remove(scope);
+        }
+    }
+    removed
+}
+
+pub(crate) fn fallback_policy_allows(is_linux: bool, err_msg: &str) -> bool {
+    if !is_linux {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("secret service")
+        || lower.contains("org.freedesktop.secrets")
+        || lower.contains("dbus")
+        || lower.contains("zbus")
+        || lower.contains("no such interface")
+        || lower.contains("cannot launch")
+        || lower.contains("no storage access")
+        || lower.contains("platform")
+}
+
+fn keychain_locked_error(detail: &str) -> DesktopHostError {
+    DesktopHostError::new(
+        "desktop.keychain_locked",
+        format!("系统钥匙串已锁定或不可用，已拒绝静默降级写入明文或本地文件：{detail}"),
+        format!(
+            "OS keychain is locked or unavailable; refusing silent file fallback: {detail}"
+        ),
+    )
 }
 
 fn write_atomic_restricted(target: &Path, content: &[u8]) -> Result<(), DesktopHostError> {
@@ -1537,478 +1811,345 @@ mod tests {
         );
         assert_eq!(
             server_profile_slot("prof-1").expect("profile slot"),
-            ("server-profile".to_string(), "prof-1".to_string())
+            ("server-profile/prof-1".to_string(), "token".to_string())
         );
         assert_eq!(
             bank_set_slot("global", "API_TOKEN").expect("bank set slot"),
-            ("bank-set/global".to_string(), "API_TOKEN".to_string())
+            ("personal/bank-set/global".to_string(), "API_TOKEN".to_string())
         );
         assert_eq!(
             bank_ds_slot("orders-pg").expect("bank ds slot"),
-            ("bank-ds/orders-pg".to_string(), "password".to_string())
+            ("personal/ds/orders-pg".to_string(), "password".to_string())
         );
         assert_eq!(
             env_slot("staging", "SECRET_KEY").expect("env slot"),
-            ("env/staging".to_string(), "SECRET_KEY".to_string())
+            ("personal/env/staging".to_string(), "SECRET_KEY".to_string())
         );
-    }
-    struct FakeKeychain {
-        entries: std::sync::Mutex<BTreeMap<(String, String), String>>,
-        get_calls: std::sync::atomic::AtomicUsize,
-        interactive_get_calls: std::sync::atomic::AtomicUsize,
-        deny_access: std::sync::atomic::AtomicBool,
-        deny_noninteractive_only: std::sync::atomic::AtomicBool,
-        deny_next_interactive_once: std::sync::atomic::AtomicBool,
-        get_delay_ms: u64,
+        assert!(is_reserved_server_profile_scope("server-profile"));
+        assert!(is_reserved_server_profile_scope("server-profile/abc"));
+        assert!(is_reserved_server_profile_scope("SERVER-PROFILE:abc"));
+        assert!(!is_reserved_server_profile_scope("personal/env/dev"));
     }
 
-    impl FakeKeychain {
-        fn new() -> Self {
-            Self {
-                entries: std::sync::Mutex::new(BTreeMap::new()),
-                get_calls: std::sync::atomic::AtomicUsize::new(0),
-                interactive_get_calls: std::sync::atomic::AtomicUsize::new(0),
-                deny_access: std::sync::atomic::AtomicBool::new(false),
-                deny_noninteractive_only: std::sync::atomic::AtomicBool::new(false),
-                deny_next_interactive_once: std::sync::atomic::AtomicBool::new(false),
-                get_delay_ms: 0,
-            }
+    #[tokio::test]
+    async fn canonical_slots_isolate_projects_and_migrate_personal_legacy_entries() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = KeyringVault::encrypted_only(dir.path().to_path_buf());
+
+        // Legacy personal entries migrate write-through to canonical slot and delete old key.
+        vault.set_secret("env/dev", "API_TOKEN", "legacy-env-val").unwrap();
+        vault
+            .set_secret("bank-set/global", "SHARED", "legacy-bank-val")
+            .unwrap();
+        vault
+            .set_secret("server-profile", "p1", "legacy-profile-tok")
+            .unwrap();
+        vault
+            .set_secret("bank-ds/orders", "password", "legacy-ds-pw")
+            .unwrap();
+
+        assert_eq!(
+            vault
+                .get_secret("personal/env/dev/API_TOKEN")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-env-val")
+        );
+        assert!(vault.has_secret("personal/env/dev", "API_TOKEN"));
+        assert!(!vault.has_secret("env/dev", "API_TOKEN"));
+
+        assert_eq!(
+            vault
+                .get_secret("personal/bank-set/global/SHARED")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-bank-val")
+        );
+        assert!(vault.has_secret("personal/bank-set/global", "SHARED"));
+        assert!(!vault.has_secret("bank-set/global", "SHARED"));
+
+        assert_eq!(
+            vault
+                .get_secret("server-profile/p1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-profile-tok")
+        );
+        assert!(vault.has_secret("server-profile/p1", "token"));
+        assert!(!vault.has_secret("server-profile", "p1"));
+
+        // Legacy keychain://simmock/bank/<ds>/password prefers new slot, falls back to old slot.
+        assert_eq!(
+            vault
+                .get_secret("keychain://simmock/bank/orders/password")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-ds-pw")
+        );
+        vault
+            .set_secret("personal/ds/orders", "password", "canonical-ds-pw")
+            .unwrap();
+        assert_eq!(
+            vault
+                .get_secret("keychain://simmock/bank/orders/password")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("canonical-ds-pw")
+        );
+
+        // Project domain bank-set NEVER falls back to bare bank/<key> (zero cross-project bleed).
+        vault.set_secret("bank/TOKEN", "TOKEN", "bare-tok").unwrap();
+        vault.set_secret("bank", "TOKEN", "bare-tok-2").unwrap();
+        assert_eq!(
+            vault
+                .get_secret("project/alpha/bank-set/global/TOKEN")
+                .await
+                .unwrap(),
+            None
+        );
+        vault
+            .set_secret("project/alpha/bank-set/global", "TOKEN", "alpha-tok")
+            .unwrap();
+        assert_eq!(
+            vault
+                .get_secret("project/beta/bank-set/global/TOKEN")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get_secret("project/alpha/bank-set/global/TOKEN")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("alpha-tok")
+        );
+
+        // Startup server profile migration helper.
+        vault
+            .set_secret("server-profile", "p2", "legacy-p2-tok")
+            .unwrap();
+        let migrated = vault
+            .migrate_legacy_server_profiles(&["p2".to_string()])
+            .unwrap();
+        assert_eq!(migrated, 1);
+        assert!(vault.has_secret("server-profile/p2", "token"));
+        assert!(!vault.has_secret("server-profile", "p2"));
+    }
+
+    #[test]
+    fn fallback_policy_allows_only_linux_without_secret_service() {
+        assert!(!fallback_policy_allows(false, "User interaction is not allowed"));
+        assert!(!fallback_policy_allows(false, "secret service unavailable"));
+        assert!(fallback_policy_allows(true, "org.freedesktop.secrets not found"));
+        assert!(fallback_policy_allows(true, "DBus connection refused"));
+        assert!(!fallback_policy_allows(true, "permission denied by user"));
+    }
+
+    #[test]
+    fn vault_meta_tracks_fallback_authoritative_and_scope_rename_delete() {
+        let dir = TempDir::new().unwrap();
+        let vault = KeyringVault::encrypted_only(dir.path().to_path_buf());
+        vault.set_secret("personal/env/dev", "TOKEN", "v1").unwrap();
+        vault.set_secret("personal/env/dev", "KEY", "k1").unwrap();
+        assert_eq!(vault.status().backend, "encrypted_file_only");
+        assert_eq!(vault.status().fallback_secret_count, 2);
+        assert!(dir.path().join(VAULT_META_NAME).exists());
+
+        // Rename scope migrates all keys and removes old scope.
+        let warn = vault.rename_scope_secrets("personal/env/dev", "personal/env/staging");
+        assert!(warn.is_empty());
+        assert!(!vault.has_secret("personal/env/dev", "TOKEN"));
+        assert_eq!(
+            vault.get_secret_raw("personal/env/staging", "TOKEN").unwrap().as_deref(),
+            Some("v1")
+        );
+
+        // Rename single key inside scope.
+        let warn = vault.rename_secret_key("personal/env/staging", "TOKEN", "API_TOKEN");
+        assert!(warn.is_empty());
+        assert!(!vault.has_secret("personal/env/staging", "TOKEN"));
+        assert_eq!(
+            vault.get_secret_raw("personal/env/staging", "API_TOKEN").unwrap().as_deref(),
+            Some("v1")
+        );
+
+        // Delete entire scope clears all keys & vault_meta.
+        let warn = vault.delete_scope_secrets("personal/env/staging");
+        assert!(warn.is_empty());
+        assert_eq!(vault.status().fallback_secret_count, 0);
+        assert!(vault.list_secret_keys("personal/env/staging").is_empty());
+    }
+
+    #[derive(Default)]
+    struct MockOsState {
+        unavailable_msg: Option<String>,
+        entries: BTreeMap<(String, String), String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockOsKeyringBackend {
+        state: Arc<Mutex<MockOsState>>,
+    }
+
+    impl MockOsKeyringBackend {
+        fn set_unavailable(&self, msg: Option<&str>) {
+            self.state.lock().unwrap().unavailable_msg = msg.map(str::to_string);
         }
 
-        fn with_delay(mut self, ms: u64) -> Self {
-            self.get_delay_ms = ms;
-            self
-        }
-
-        fn seed(&self, service: &str, key: &str, value: &str) {
-            self.entries
+        fn seed(&self, scope: &str, key: &str, val: &str) {
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            self.state
                 .lock()
                 .unwrap()
-                .insert((service.to_string(), key.to_string()), value.to_string());
+                .entries
+                .insert((service, key.to_string()), val.to_string());
         }
 
-        fn get_calls(&self) -> usize {
-            self.get_calls.load(std::sync::atomic::Ordering::SeqCst)
-        }
-
-        fn interactive_get_calls(&self) -> usize {
-            self.interactive_get_calls
-                .load(std::sync::atomic::Ordering::SeqCst)
+        fn raw(&self, scope: &str, key: &str) -> Option<String> {
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            self.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&(service, key.to_string()))
+                .cloned()
         }
     }
 
-    impl OsKeychainBackend for FakeKeychain {
-        fn get_password(
-            &self,
-            service: &str,
-            key: &str,
-            allow_interaction: bool,
-        ) -> keyring::Result<String> {
-            self.get_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if allow_interaction {
-                self.interactive_get_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    impl OsKeyringBackend for MockOsKeyringBackend {
+        fn get_password(&self, service: &str, key: &str) -> Result<String, keyring::Error> {
+            let guard = self.state.lock().unwrap();
+            if let Some(msg) = &guard.unavailable_msg {
+                return Err(keyring::Error::PlatformFailure(msg.clone().into()));
             }
-            if self.get_delay_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(self.get_delay_ms));
-            }
-            if self.deny_access.load(std::sync::atomic::Ordering::SeqCst)
-                || (!allow_interaction && self.deny_noninteractive_only.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                return Err(keyring::Error::NoStorageAccess(Box::new(
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "user denied"),
-                )));
-            }
-            if allow_interaction
-                && self
-                    .deny_next_interactive_once
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err(keyring::Error::PlatformFailure(Box::new(
-                    std::io::Error::new(std::io::ErrorKind::Interrupted, "errSecUserCanceled"),
-                )));
-            }
-            self.entries
-                .lock()
-                .unwrap()
+            guard
+                .entries
                 .get(&(service.to_string(), key.to_string()))
                 .cloned()
                 .ok_or(keyring::Error::NoEntry)
         }
 
-        fn set_password(&self, service: &str, key: &str, value: &str) -> keyring::Result<()> {
-            self.entries
-                .lock()
-                .unwrap()
+        fn set_password(
+            &self,
+            service: &str,
+            key: &str,
+            value: &str,
+        ) -> Result<(), keyring::Error> {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(msg) = &guard.unavailable_msg {
+                return Err(keyring::Error::PlatformFailure(msg.clone().into()));
+            }
+            guard
+                .entries
                 .insert((service.to_string(), key.to_string()), value.to_string());
             Ok(())
         }
 
-        fn delete_password(&self, service: &str, key: &str) -> keyring::Result<()> {
-            self.entries
-                .lock()
-                .unwrap()
+        fn delete_credential(&self, service: &str, key: &str) -> Result<(), keyring::Error> {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(msg) = &guard.unavailable_msg {
+                return Err(keyring::Error::PlatformFailure(msg.clone().into()));
+            }
+            guard
+                .entries
                 .remove(&(service.to_string(), key.to_string()));
             Ok(())
         }
     }
 
     #[test]
-    fn os_keychain_secret_is_fetched_only_once_per_session() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "smu_token_once");
-        let vault = KeyringVault::with_os_backend(
+    fn linux_no_secret_service_fallback_authoritative_and_migration_lifecycle() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_os = MockOsKeyringBackend::default();
+        mock_os.set_unavailable(Some("org.freedesktop.secrets not found"));
+
+        // 1. Linux without Secret Service activates encrypted fallback.
+        let vault = KeyringVault::with_mock_os_backend(
             dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
+            Arc::new(mock_os.clone()),
+            true,
         );
+        let probe = vault.probe_os_backend();
+        assert!(probe.fallback_active);
+        assert!(!probe.keychain_locked);
+        assert_eq!(probe.backend, "encrypted_file_linux_no_secret_service");
 
-        for _ in 0..10 {
-            let val = vault
-                .resolve_secret_ref("server-profile/p1")
-                .unwrap()
-                .unwrap();
-            assert_eq!(val, "smu_token_once");
-        }
-        assert_eq!(
-            fake.get_calls(),
-            1,
-            "repeated resolves must hit memory cache instead of OS keychain"
-        );
-    }
+        // 2. Write during fallback creates vault.enc / vault.key / vault-meta.json with 0600 on Unix.
+        let stored_in_os = vault
+            .set_secret("personal/env/dev", "API_TOKEN", "fallback-fresh-v2")
+            .expect("fallback write must succeed on linux without secret service");
+        assert!(!stored_in_os);
+        assert_eq!(vault.status().fallback_secret_count, 1);
+        assert!(dir.path().join(VAULT_FILE_NAME).exists());
+        assert!(dir.path().join(VAULT_KEY_NAME).exists());
+        assert!(dir.path().join(VAULT_META_NAME).exists());
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_secret_lookups_coalesce_to_single_os_read() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new().with_delay(50));
-        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "smu_concurrent");
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let v = vault.clone();
-            handles.push(tokio::spawn(async move {
-                v.resolve_secret_ref("server-profile/p1").unwrap()
-            }));
-        }
-        for h in handles {
-            assert_eq!(h.await.unwrap(), Some("smu_concurrent".to_string()));
-        }
-        assert_eq!(
-            fake.get_calls(),
-            1,
-            "concurrent lookups must share one in-flight OS keychain read"
-        );
-    }
-
-    #[test]
-    fn non_interactive_denial_never_prompts_and_never_poisons_fallback_state() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.deny_access.store(true, std::sync::atomic::Ordering::SeqCst);
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        // Background (non-interactive) lookups must never prompt and must quietly return None.
-        assert_eq!(
-            vault.resolve_secret_ref_with_policy("server-profile/missing", false).unwrap(),
-            None
-        );
-        assert_eq!(fake.interactive_get_calls(), 0);
-        for scope_key in [
-            ("env/dev", "API_KEY"),
-            ("bank-set/global", "TOKEN"),
-            ("bank-ds/pg", "password"),
-            ("refs", "custom-ref"),
-        ] {
-            assert_eq!(
-                vault.get_secret_raw_with_policy(scope_key.0, scope_key.1, false).unwrap(),
-                None
-            );
-        }
-        assert_eq!(
-            fake.interactive_get_calls(),
-            0,
-            "non-interactive lookups must never trigger an interactive keychain prompt"
-        );
-        assert!(!vault.is_fallback_active());
-
-        // Interactive lookups that the user denies return a clear bilingual error and do NOT fall through
-        // to other candidates (so one click never pops multiple keychain dialogs).
-        let err = vault.resolve_secret_ref("server-profile/missing").unwrap_err();
-        assert_eq!(err.code, "desktop.keyring_access_denied");
-        assert!(!vault.is_fallback_active());
-    }
-
-    #[test]
-    fn multi_candidate_ref_stops_probing_os_after_first_denial() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.deny_access.store(true, std::sync::atomic::Ordering::SeqCst);
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        let err = vault
-            .resolve_secret_ref("env://checkout/dev/API_KEY")
-            .expect_err("interactive denial must surface explicit error");
-        assert_eq!(err.code, "desktop.keyring_access_denied");
-        assert_eq!(
-            fake.get_calls(),
-            1,
-            "candidate fallback list must stop immediately after first interactive denial"
-        );
-        assert_eq!(fake.interactive_get_calls(), 1);
-    }
-
-    #[test]
-    fn missing_secret_is_negative_cached_and_set_recovers_cleanly() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "old-token");
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        assert_eq!(vault.resolve_secret_ref("server-profile/never-set").unwrap(), None);
-        let calls_after_first_miss = fake.get_calls();
-        assert!(calls_after_first_miss >= 1);
-        for _ in 0..5 {
-            assert_eq!(vault.resolve_secret_ref("server-profile/never-set").unwrap(), None);
-        }
-        assert_eq!(
-            fake.get_calls(),
-            calls_after_first_miss,
-            "missing secret candidates must be negative cached"
-        );
-
-        fake.deny_access.store(true, std::sync::atomic::Ordering::SeqCst);
-        let err = vault.resolve_secret_ref("server-profile/p1").unwrap_err();
-        assert_eq!(err.code, "desktop.keyring_access_denied");
-
-        let saved = vault.set_server_profile_token("p1", "fresh-token").unwrap();
-        assert_eq!(saved, "server-profile/p1");
-        assert!(!vault.is_fallback_active());
-        let calls_before_read = fake.get_calls();
-        assert_eq!(
-            vault.resolve_secret_ref("server-profile/p1").unwrap(),
-            Some("fresh-token".to_string())
-        );
-        assert_eq!(fake.get_calls(), calls_before_read, "write-through populates cache without OS re-read");
-    }
-
-    #[test]
-    fn has_secret_and_cache_hits_do_not_block_while_keychain_prompt_is_open() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new().with_delay(300));
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-        fake.get_calls.store(0, std::sync::atomic::Ordering::SeqCst);
-        // Register index + cache via set_secret, then clear cache for p1 to simulate cold OS entry.
-        vault.set_secret("server-profile", "p2", "tok2").unwrap();
-        vault.set_secret("server-profile", "p1", "tok1").unwrap();
+        #[cfg(unix)]
         {
-            let mut guard = vault.lock_state().unwrap();
-            guard.os_cache.remove(&("server-profile".to_string(), "p1".to_string()));
+            use std::os::unix::fs::PermissionsExt;
+            for name in [VAULT_FILE_NAME, VAULT_KEY_NAME, VAULT_META_NAME] {
+                let mode = fs::metadata(dir.path().join(name))
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{name} must have mode 0600");
+            }
         }
-        fake.get_calls.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            vault.get_secret_raw("server-profile", "p2").unwrap(),
-            Some("tok2".to_string())
-        );
 
-        let v2 = vault.clone();
-        let reader = std::thread::spawn(move || v2.get_secret_raw("server-profile", "p1").unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
-        let start = std::time::Instant::now();
-        assert!(vault.has_secret("server-profile", "p2"));
-        assert_eq!(
-            vault.get_secret_raw("server-profile", "p2").unwrap(),
-            Some("tok2".to_string())
-        );
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(120),
-            "cached reads and index queries must not block behind a pending keychain dialog"
-        );
-        assert_eq!(reader.join().unwrap(), Some("tok1".to_string()));
-    }
-
-    #[test]
-    fn logout_during_slow_keychain_read_prevents_stale_token_resurrection() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new().with_delay(300));
-        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "tok-before-logout");
-        let vault = KeyringVault::with_os_backend(
+        // 3. OS Secret Service comes back containing a stale value; vault_meta keeps fallback authoritative.
+        mock_os.set_unavailable(None);
+        mock_os.seed("personal/env/dev", "API_TOKEN", "os-stale-v1");
+        let reloaded = KeyringVault::with_mock_os_backend(
             dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        let v2 = vault.clone();
-        let reader = std::thread::spawn(move || v2.get_secret_raw("server-profile", "p1").unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
-        // User logs out while OS read is still pending.
-        vault.delete_server_profile_token("p1").unwrap();
-
-        // join() ensures the in-flight reader finished BEFORE delete_secret completed (since delete
-        // takes the OS I/O lock after the reader). Subsequent reads must see the tombstone, never stale token.
-        let _ = reader.join().unwrap();
-        assert_eq!(
-            vault.get_secret_raw("server-profile", "p1").unwrap(),
-            None,
-            "deleted token must remain evicted from cache after logout completes"
-        );
-    }
-    #[test]
-    fn non_interactive_background_miss_does_not_block_later_user_authorized_read() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "tok-noninteractive");
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        // Simulate non-interactive backend behavior when ACL would prompt:
-        // FakeKeychain tracks allow_interaction; enforce non-interactive errors via deny_noninteractive flag.
-        fake.deny_noninteractive_only.store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let val_noninteractive = vault
-            .resolve_secret_ref_with_policy("server-profile/p1", false)
-            .unwrap();
-        assert_eq!(
-            val_noninteractive, None,
-            "non-interactive lookup must return None without prompting"
+            Arc::new(mock_os.clone()),
+            true,
         );
         assert_eq!(
-            fake.interactive_get_calls(),
-            0,
-            "non-interactive lookup must never allow interaction"
+            reloaded
+                .get_secret_raw("personal/env/dev", "API_TOKEN")
+                .expect("read authoritative fallback")
+                .as_deref(),
+            Some("fallback-fresh-v2")
         );
 
-        // User explicitly triggers interactive action (clicks Refresh): must be allowed to read & cache!
-        let val_interactive = vault
-            .resolve_secret_ref_with_policy("server-profile/p1", true)
-            .unwrap();
-        assert_eq!(val_interactive, Some("tok-noninteractive".to_string()));
-        assert_eq!(fake.interactive_get_calls(), 1);
-
-        // Subsequent auto refreshes (even non-interactive) must hit memory cache, zero OS calls.
-        for _ in 0..5 {
-            assert_eq!(
-                vault.resolve_secret_ref_with_policy("server-profile/p1", false).unwrap(),
-                Some("tok-noninteractive".to_string())
-            );
-        }
-        assert_eq!(fake.interactive_get_calls(), 1, "cached reads must not touch OS keychain");
-    }
-    #[test]
-    fn interactive_denial_returns_dedicated_error_and_allows_user_retry() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "real-server-token");
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        // User clicks Refresh and presses Deny/Cancel once:
-        fake.deny_next_interactive_once
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let denied_err = vault
-            .resolve_server_profile_token_for_user("p1", true)
-            .expect_err("user denial must surface explicit bilingual error, not Ok(None)");
-        assert_eq!(denied_err.code, "desktop.keyring_access_denied");
-        assert!(denied_err.message_zh.contains("拒绝") || denied_err.message_zh.contains("取消"));
-        assert!(denied_err.message_en.to_lowercase().contains("denied") || denied_err.message_en.to_lowercase().contains("cancel"));
-        assert!(!vault.is_fallback_active(), "denial must NOT mark encrypted fallback as active");
-
-        // Non-interactive auto refresh in between must NOT prompt and must NOT hard-fail with denial:
-        let auto_res = vault.resolve_server_profile_token_for_user("p1", false);
-        assert_eq!(auto_res.unwrap(), None, "non-interactive auto lookup when uncached returns None without prompting");
-        assert_eq!(fake.interactive_get_calls(), 1, "auto non-interactive lookup must not trigger any interactive prompt");
-
-        // User retries by clicking again -> OS prompt is allowed again and succeeds!
-        let retried = vault
-            .resolve_server_profile_token_for_user("p1", true)
-            .expect("retry after denial must succeed");
-        assert_eq!(retried.as_deref(), Some("real-server-token"));
-        assert_eq!(fake.interactive_get_calls(), 2);
-
-        // Once cached in memory, subsequent auto or manual calls never touch OS keychain again.
-        for _ in 0..5 {
-            assert_eq!(
-                vault.resolve_server_profile_token_for_user("p1", false).unwrap(),
-                Some("real-server-token".to_string())
-            );
-        }
-        assert_eq!(fake.interactive_get_calls(), 2);
-    }
-    #[test]
-    fn passive_lookups_throttled_after_denial_but_manual_user_retry_bypasses_cooldown() {
-        let dir = TempDir::new().unwrap();
-        let fake = Arc::new(FakeKeychain::new());
-        fake.seed("dev.mengdeck.desktop:bank-set/global", "API_KEY", "secret-val");
-        fake.seed("dev.mengdeck.desktop:refs", "bank-set/global/API_KEY", "fallback-ref-val");
-        let vault = KeyringVault::with_os_backend(
-            dir.path().to_path_buf(),
-            KeyringBackendMode::OsWithEncryptedFallback,
-            fake.clone(),
-        );
-
-        // 1. Passive runtime lookup (e.g. Mock gateway step) gets denied by user:
-        fake.deny_next_interactive_once.store(true, std::sync::atomic::Ordering::SeqCst);
-        let err1 = vault
-            .resolve_secret_ref_passive("keychain://simmock/bank-set/global/API_KEY")
-            .unwrap_err();
-        assert_eq!(err1.code, "desktop.keyring_access_denied");
+        // 4. Migrate fallback secrets back into recovered OS keyring and verify cleanup.
+        let report = reloaded
+            .migrate_fallback_to_os_keyring()
+            .expect("migrate fallback secrets");
+        assert_eq!(report.migrated_count, 1);
+        assert_eq!(report.remaining_fallback_count, 0);
+        assert!(report.warnings.is_empty());
         assert_eq!(
-            fake.get_calls(),
-            1,
-            "after passive denial, must NOT keep probing fallback candidate `refs` and trigger a 2nd prompt"
+            mock_os.raw("personal/env/dev", "API_TOKEN").as_deref(),
+            Some("fallback-fresh-v2")
         );
+        assert!(!dir.path().join(VAULT_FILE_NAME).exists());
+        let after = reloaded.status();
+        assert!(!after.fallback_active);
+        assert_eq!(after.fallback_secret_count, 0);
+        assert_eq!(after.backend, "os_keyring");
 
-        // 2. Within cooldown, passive lookups return explicit cooldown notice with ZERO OS calls:
-        for _ in 0..10 {
-            let err_n = vault
-                .resolve_secret_ref_passive("keychain://simmock/bank-set/global/API_KEY")
-                .unwrap_err();
-            assert_eq!(err_n.code, "desktop.keyring_access_denied");
-        }
-        assert_eq!(fake.get_calls(), 1, "cooldown window must suppress passive OS keychain calls");
-
-        // 3. Explicit manual user refresh bypasses cooldown immediately:
-        let manual = vault
-            .resolve_secret_ref_with_policy("keychain://simmock/bank-set/global/API_KEY", true)
-            .unwrap();
-        assert_eq!(manual.as_deref(), Some("secret-val"));
-        assert_eq!(fake.get_calls(), 2);
-
-        // 4. After success, cache serves everything without OS access:
-        assert_eq!(
-            vault.resolve_secret_ref_passive("keychain://simmock/bank-set/global/API_KEY").unwrap(),
-            Some("secret-val".to_string())
+        // 5. Non-Linux fails closed on the same error instead of writing fallback files.
+        let mac_dir = TempDir::new().expect("mac tempdir");
+        let locked_os = MockOsKeyringBackend::default();
+        locked_os.set_unavailable(Some("org.freedesktop.secrets not found"));
+        let non_linux = KeyringVault::with_mock_os_backend(
+            mac_dir.path().to_path_buf(),
+            Arc::new(locked_os),
+            false,
         );
-        assert_eq!(fake.get_calls(), 2);
+        let err = non_linux
+            .set_secret("personal/env/dev", "API_TOKEN", "nope")
+            .expect_err("non-linux must fail closed");
+        assert_eq!(err.code, "desktop.keychain_locked");
+        assert!(!mac_dir.path().join(VAULT_FILE_NAME).exists());
     }
 }

@@ -238,6 +238,16 @@ export function buildRequestCollectionTree(
   return { folders, rootRequests }
 }
 
+export function buildPersonalRequestTree(
+  directories: string[],
+  requests: SavedRequestSpec[],
+  options?: { includeEmptyDirectories?: boolean },
+): RequestCollectionTree {
+  return buildRequestCollectionTree(directories, requests, {
+    includeEmptyDirectories: options?.includeEmptyDirectories ?? true,
+  })
+}
+
 export function flattenRequestTree(
   tree: RequestCollectionTree,
   collapsedDirs: Record<string, boolean>,

@@ -45,11 +45,11 @@ import { formatDisplayPath } from '../../utils/workspacePath.ts'
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
 const capture = useCaptureStore()
 const load = useLoadStore()
 const notifications = useNotificationsStore()
 const requests = useRequestsStore()
-const storage = useStorageStore()
 const debug = useDebugStore()
 const tabs = useTabsStore()
 
