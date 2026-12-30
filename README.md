@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0f766e)](#下载与安装)
 [![License](https://img.shields.io/github/license/xm928042/mengdeck?label=License)](https://github.com/xm928042/mengdeck)
 
-简体中文 | [English](README.en.md) · [关于](#关于) · [API 服务](#api-服务) · [Mock 服务](#mock-服务) · [抓包工具](#抓包工具) · [下载与安装](#下载与安装) · [用户手册](docs/USER_MANUAL.md)
+简体中文 | [English](README.en.md) · [关于](#关于) · [API 服务](#api-服务) · [Mock 服务](#mock-服务) · [抓包工具](#抓包工具) · [下载与安装](#下载与安装)
 
 </div>
 
@@ -112,7 +112,6 @@ MengDeck 是一款面向开发者的开源跨平台桌面工作台，原生支�
 # 文档与本地开发
 
 - 英文 README：[README.en.md](README.en.md)
-- 用户手册：[docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 
 ```bash
 # 启动原生 Tauri 桌面工作台（Vite HMR @ 127.0.0.1:5273 + Rust 宿主）

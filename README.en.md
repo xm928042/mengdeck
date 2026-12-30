@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0f766e)](#installation)
 [![License](https://img.shields.io/github/license/xm928042/mengdeck?label=License)](https://github.com/xm928042/mengdeck)
 
-[简体中文](README.md) | English · [About](#about) · [API Client](#api-client) · [Mock Server](#mock-server) · [Traffic Capture](#traffic-capture) · [Installation](#installation) · [User Manual](docs/USER_MANUAL.md)
+[简体中文](README.md) | English · [About](#about) · [API Client](#api-client) · [Mock Server](#mock-server) · [Traffic Capture](#traffic-capture) · [Installation](#installation)
 
 </div>
 
@@ -112,7 +112,6 @@ Built-in HTTP/HTTPS debugging proxy ready for desktop apps, browsers, and mobile
 # Documentation & Development
 
 - Simplified Chinese README: [README.md](README.md)
-- User Manual: [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 
 ```bash
 # Launch native Tauri desktop app (Vite HMR @ 127.0.0.1:5273 + Rust host)
