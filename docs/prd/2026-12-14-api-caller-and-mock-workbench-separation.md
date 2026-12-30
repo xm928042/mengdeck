@@ -3,7 +3,7 @@
 > **功能标识**：`api-caller-and-mock-workbench-separation`  
 > **创建日期**：`2026-12-14`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（零改动 `simmock-core` 与 `simmock-server`）  
+> **涉及仓库**：`mengdeck`（零改动 `simmock-core` 与 `simmock-server`）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)（第 4.2 节）
 
 ---
@@ -11,7 +11,7 @@
 ## 1. 背景与问题定义
 
 - **要解决的真实痛点**：
-  1. **心智模型与导航耦合**：当前 `simmock-desktop` 左侧 `ActivityRail` 仅有 5 个模块（`集合` / `场景` / `压测` / `数据银行` / `同步`），没有独立的「Mock 服务」一级入口。Mock 启停与端口控制挂在顶部栏，而每个接口的 `MockRulesEditor` 作为第 6 个子标签强塞在 `ApiWorkbenchPane` 内，且顶部强制显示 Mock 路径同步与 `match_type` 元信息条，导致用户做纯粹的 Postman 式日常接口联调时体验割裂、页面噪点高。
+  1. **心智模型与导航耦合**：当前 `mengdeck` 左侧 `ActivityRail` 仅有 5 个模块（`集合` / `场景` / `压测` / `数据银行` / `同步`），没有独立的「Mock 服务」一级入口。Mock 启停与端口控制挂在顶部栏，而每个接口的 `MockRulesEditor` 作为第 6 个子标签强塞在 `ApiWorkbenchPane` 内，且顶部强制显示 Mock 路径同步与 `match_type` 元信息条，导致用户做纯粹的 Postman 式日常接口联调时体验割裂、页面噪点高。
   2. **请求资产无法持久沉淀**：三仓共享的 `ApiSpec` 模型主要承载 Mock 路由与分身（`examples`），并未保存完整请求草稿（完整 URL、Query Params、请求头、HTTP Body、GraphQL Query/Variables、gRPC 请求消息、WebSocket 帧草稿）。目前这些调试态只存在于前端 `debug.ts` 内存中，关闭 Tab 或重启桌面端即丢失，也无法针对同一路径保存多组不同参数的调试用例。
   3. **Mock 服务缺少独立管理工作台**：缺少集中的「Mock 服务」视角来统一管理服务启停、端口与局域网监听、全局上游透传代理（`upstream_proxy`）、Mock 路由树与各路况下的响应分身规则。
 - **目标用户与使用场景**：
@@ -28,14 +28,14 @@
 | :--- | :--- | :--- | :--- |
 | **方案一：桌面端双资产解耦** | 桌面端新增独立纯文本 `requests/` 存储「API 调用」请求集合；现有 `apis/` 专注服务「Mock 服务」与云端同步；两侧通过「转存到 Mock 服务」与「在 API 调用中调试」按需联动。 | 最贴近 Postman 心智，请求草稿完整落盘且同路径可存多份用例，不破坏 `simmock-core` 契约与 `simmock-server` 同步；代价是 `requests/` 先作为桌面端本地/Git 资产存在，暂不参与服务端云端同步。 | **已采用** |
 | **方案二：仅拆视图、共用 `apis/`** | 拆出两个菜单，但底层仍共用 `project.apis`。 | 改动较小且天然随 `apis/` 同步；但同一 `METHOD + path` 无法存多条请求，删改互相牵连，且不扩契约则请求 Body/Headers 仍无法持久化。 | 不采用 |
-| **方案三：三仓契约级同步拆分** | 同步升级 `simmock-core`、`simmock-desktop`、`simmock-server` 的契约、DDL 与同步协议。 | 跨端全量同步最彻底；但战线长、跨仓回归面过大，不符合桌面端交互先行、分步推进的节奏。 | 不采用（后续可平滑演进） |
+| **方案三：三仓契约级同步拆分** | 同步升级 `simmock-core`、`mengdeck`、`simmock-server` 的契约、DDL 与同步协议。 | 跨端全量同步最彻底；但战线长、跨仓回归面过大，不符合桌面端交互先行、分步推进的节奏。 | 不采用（后续可平滑演进） |
 
 ---
 
 ## 2. 目标与非目标（Scope & Non-Goals）
 
 ### 2.1 本期目标（Goals）
-1. **独立 `requests/` 纯文本持久化底座（`simmock-desktop/src-tauri`）**：
+1. **独立 `requests/` 纯文本持久化底座（`mengdeck/src-tauri`）**：
    - 定义桌面端请求集合契约 `SavedRequestSpec` 与目录清单 `requests/collection.json`，每条请求原子写入 `requests/<sanitized_dir>/<slug>.req.json`；
    - 复用工作区级安全防护：Secret 明文硬拦截、单文件故障隔离（`WorkspaceParseError`）、路径穿越与符号链接逃逸拦截、`SelfWriteTracker` + 文件监听（`watcher.rs`）、SQLite FTS 搜索索引（`entity_kind = "request"`）。
 2. **`ActivityRail` 重构为 6 大一级模块**：
@@ -137,9 +137,9 @@ flowchart TD
 | `FR-06` | 反向联动与全局入口对齐 | 1. **Mock 服务 → API 调用**：在「Mock 服务」路由栏或分身栏点击 **「在 API 调用中调试」**，自动切到 `api_caller` 模块并打开一个预填好 `http://127.0.0.1:{port}{api.path}`（WS 为 `ws://`）、协议、Method，以及所选分身中 `match_query` / `match_headers` / `match_body` 示例值的调试 Tab（不覆盖已保存请求）。<br>2. **顶栏 `TopWorkbenchBar`**：保留轻量 Mock 运行灯、`:port` 与快速启停/跳转「Mock 服务」入口，让用户在「API 调用」页也能一眼看到本地 Mock 是否在线。<br>3. **实时流量抽屉 `LiveTrafficDrawer`**：保留“存为录制 Stub”与“在工作台中打开”能力，后者统一跳转至 `mock_service` 模块并选中对应路由；同时新增“复制到 API 调用重放”快捷按钮（可在 `api_caller` 打开请求重放）。<br>4. **命令面板 `CommandPaletteModal`**：分组展示 `API 请求`（跳 `api_caller`）与 `Mock 路由`（跳 `mock_service`），并支持切换两大模块。 |
 | `FR-07` | 存量工作区兼容与导入目标明确 | 1. 打开只含 `apis/`、不含 `requests/` 的既有工作区时，`requests` 正常为空集加载，不报错、不生成脏文件；`apis/` 全部呈现于「Mock 服务」。<br>2. 「API 调用」空状态提供 **「新建请求」**、**「快捷请求」** 与可选的 **「从现有 Mock 路由复制生成 API 集合」** 按钮（一次性显式复制为 `SavedRequestSpec`，用户确认后写入 `requests/`，不影响 `apis/`）。<br>3. `ImportExportModal` 导入流程保持消费 `workspace_import_content`（不改动 `simmock-core`）：默认导入为「Mock 路由」；若选择「同时导入为 API 请求集合」或「仅导入为 API 请求集合」，则在界面明确告知“当前基于 Mock 契约映射生成初始请求（不含外部域名与未入 Mock 的请求头/请求体）”（若需无损 Postman/cURL 请求导入，需待评审确认是否在桌面端补充独立请求解析器，见 9.3 节）。 |
 | `FR-08` | 独立脏状态与外部热重载冲突保护 | `workspace` Store 拆分独立脏标记：`apisDirty`（`project.apis` / `environments` / `bank` / `scenarios` / `load_plans`）与 `requestsDirty`（`requests` / `request_directories`）。`statusBar` 显示合并未保存状态；当 `watcher.rs` 上报外部变更且存在对应未保存草稿时，仅针对冲突域弹出不丢稿冲突确认，互不误伤。 |
-| `FR-09` | 双语文案与用户手册同步 | 完整补齐 `zh-CN.ts` 与 `en-US.ts` 所有新模块、弹窗、提示与错误文案；同步更新 `simmock-desktop/docs/USER_MANUAL.md` 中的工作区目录结构说明与「API 调用 / Mock 服务」使用指南。 |
+| `FR-09` | 双语文案与用户手册同步 | 完整补齐 `zh-CN.ts` 与 `en-US.ts` 所有新模块、弹窗、提示与错误文案；同步更新 `mengdeck/docs/USER_MANUAL.md` 中的工作区目录结构说明与「API 调用 / Mock 服务」使用指南。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **左侧导航栏（`ActivityRail`）**：固定 52px 宽，顺序为：`API 调用`、`Mock 服务`、`场景`、`压测`、`数据银行`、`同步`；底部保留侧栏折叠、主题、语言与设置。
 - **默认值与快捷键**：
   - 打开应用或切换工作区后，默认处于 `api_caller` 视图（若用户未手动切模块）；
@@ -163,7 +163,7 @@ flowchart TD
 - **零改动**：不修改任何 `simmock-core` crate、`schemas/simmock-project.schema.json`、`contracts.ts` 或 `golden_tests/`。
 - **同步与 Canonical Hash 影响**：`requests/` 仅保存在桌面端工作区目录下，不改变 `SimMockProjectEnvelope` 结构，因此不影响 Canonical Hash 计算与 `simmock-server` 三路同步逻辑。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯文本目录结构**：
   ```text
   <workspace-root>/
@@ -233,7 +233,7 @@ flowchart TD
     - 发起 HTTP/GraphQL 真实请求，点击「转存到 Mock 服务」，分别以「原样」和「Templatize」写入 `apis/`，验证本地运行中的 Mock 服务立即命中新规则；
     - 切入「Mock 服务」管理启停、端口、透传代理与分身编辑，并点击「在 API 调用中调试」打通闭环
   - [ ] **边界与异常场景实测**：Secret 拦截弹窗、非 JSON 禁 Templatize、重名路由/分身处理、单 `.req.json` 损坏隔离、外部磁盘修改冲突横幅均实测通过
-  - [ ] **文档同步**：`simmock-desktop/docs/USER_MANUAL.md` 已同步更新
+  - [ ] **文档同步**：`mengdeck/docs/USER_MANUAL.md` 已同步更新
 
 ---
 

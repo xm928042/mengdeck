@@ -686,9 +686,20 @@ test('TrafficCaptureWorkbenchPane inspector actions stay single-row with grouped
   assert.ok(inspActionsRule, 'Expected .insp-actions CSS rule')
   assert.match(inspActionsRule[1], /flex-wrap:\s*nowrap;/)
 
+  const inspectorHeadMatch =
+    /<div class="cap-inspector-head"[\s\S]*?<div class="cap-inspector-head-actions">([\s\S]*?)<\/div>/.exec(
+      paneSource,
+    )
+  assert.ok(inspectorHeadMatch, 'Expected capture-inspector-head actions block')
+  assert.doesNotMatch(
+    inspectorHeadMatch[1],
+    /data-testid="capture-insp-copy-curl-btn"/,
+    'Expected duplicate capture-insp-copy-curl-btn removed from inspector head',
+  )
+
   const copyCurlMatch = /<button\b[^>]*data-testid="capture-insp-copy-curl-btn"[^>]*>/s.exec(paneSource)
-  assert.ok(copyCurlMatch, 'Expected capture-insp-copy-curl-btn in inspector head')
-  assert.match(copyCurlMatch[0], /:aria-label="/)
+  assert.ok(copyCurlMatch, 'Expected capture-insp-copy-curl-btn inside overflow menu')
+  assert.match(copyCurlMatch[0], /role="menuitem"/)
 
   const interceptMenuMatch =
     /<button\b(?:[^>"]|"[^"]*")*data-testid="capture-insp-intercept-menu-btn"(?:[^>"]|"[^"]*")*>/s.exec(

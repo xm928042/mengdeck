@@ -1,9 +1,9 @@
 # Page Override: Traffic Capture（接口抓包）
 
 > **Source of Truth**: `design-system/mengdeck/pages/traffic-capture.md`  
-> **Inherits**: [MASTER.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/MASTER.md)（Minimalism & Swiss Style「精密工作台」）  
-> **Linked PRD**: [2026-12-25-http-https-traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/docs/prd/2026-12-25-http-https-traffic-capture.md)  
-> **Rule**: 本文件仅声明「接口抓包」及其联动外壳（设置弹窗 / macOS 原生菜单 / 系统托盘 / 状态栏 / 右键菜单）的页面级布局与组件规范；全部色值、圆角、字号、字体、动效与 z-index 一律复用 [tokens.css](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/styles/tokens.css) 与 [dark.css](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/styles/dark.css) 中的 `--sm-*` 变量，**严禁硬编码裸 hex/rgb 色值，严禁使用任何 emoji 图标**。
+> **Inherits**: [MASTER.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/design-system/mengdeck/MASTER.md)（Minimalism & Swiss Style「精密工作台」）  
+> **Linked PRD**: [2026-12-25-http-https-traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/docs/prd/2026-12-25-http-https-traffic-capture.md)  
+> **Rule**: 本文件仅声明「接口抓包」及其联动外壳（设置弹窗 / macOS 原生菜单 / 系统托盘 / 状态栏 / 右键菜单）的页面级布局与组件规范；全部色值、圆角、字号、字体、动效与 z-index 一律复用 [tokens.css](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/styles/tokens.css) 与 [dark.css](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/styles/dark.css) 中的 `--sm-*` 变量，**严禁硬编码裸 hex/rgb 色值，严禁使用任何 emoji 图标**。
 
 ---
 
@@ -19,14 +19,14 @@
 
 ## 2. 外壳 5 处整合全景
 
-### 2.1 左侧窄图标栏 [ActivityRail.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/workbench/ActivityRail.vue)
+### 2.1 左侧窄图标栏 [ActivityRail.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/workbench/ActivityRail.vue)
 - 新增一级模块 `traffic_capture`（「接口抓包」），置于 `mock_service` 与 `scenarios` 之间，使用 Lucide `Radar`（`18px`，`stroke-width: 1.75`）。
 - 图标右上角状态点（`6px` 圆点 + `1.5px solid var(--sm-bg-canvas)` 外环）：
   - 运行且无挂起：`var(--sm-success-dot)`（合成层微呼吸）；
   - 存在断点挂起请求：`var(--sm-warning-dot)`（高亮提醒用户切回放行）；
   - 存在残留系统代理快照告警：`var(--sm-danger-dot)`。
 
-### 2.2 底部状态栏 [StatusBar.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/workbench/StatusBar.vue)
+### 2.2 底部状态栏 [StatusBar.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/workbench/StatusBar.vue)
 - 新增独立抓包胶囊（与 Mock 端口状态、`LiveTrafficDrawer` / `OutboundConsoleDrawer` 开关并列，计数使用 `var(--sm-font-mono)` + `tabular-nums`）：
   - 停止态：`抓包 :8888`（`var(--sm-text-muted)` 圆点）
   - 运行未接管：`抓包 :8888 · 142`（`var(--sm-success-dot)`）
@@ -35,10 +35,10 @@
   - 崩溃未还原告警态：`代理未还原`（`var(--sm-warning-soft)` + `AlertTriangle`，点击直达恢复横幅）
 - 左键点击胶囊切换至 `traffic_capture`；右侧附紧凑启停按钮（`Play` / `Square`）。
 
-### 2.3 顶部工作台栏 [TopWorkbenchBar.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/workbench/TopWorkbenchBar.vue)
+### 2.3 顶部工作台栏 [TopWorkbenchBar.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/workbench/TopWorkbenchBar.vue)
 - **保持零新增控件**，避免挤压 `1024px` 窄窗下的工作区、Mock 端口与环境选择器。
 
-### 2.4 macOS 原生顶部菜单栏（[menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/menu.rs)）
+### 2.4 macOS 原生顶部菜单栏（[menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/src-tauri/src/menu.rs)）
 
 ```text
 MengDeck | 文件 | 编辑 | 视图 | Mock | 抓包 (Capture) | 窗口
@@ -56,7 +56,7 @@ MengDeck | 文件 | 编辑 | 视图 | Mock | 抓包 (Capture) | 窗口
                                       └── 代理抓包设置…
 ```
 
-### 2.5 三端系统托盘右键菜单（[tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/tray.rs)）
+### 2.5 三端系统托盘右键菜单（[tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/src-tauri/src/tray.rs)）
 
 ```text
 显示 MengDeck

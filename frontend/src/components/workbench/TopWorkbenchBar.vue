@@ -2,19 +2,15 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
-  Cloud,
-  CloudUpload,
   Play,
-  RefreshCw,
   Search,
   Square,
-  User,
   X,
 } from 'lucide-vue-next'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -32,13 +28,13 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const notifications = useNotificationsStore()
 const sync = useSyncStore()
 
 const gatewayPopoverOpen = ref(false)
 const envMenuOpen = ref(false)
 const portInput = ref<string | number>('')
 const portError = ref('')
-const actionError = ref('')
 
 const gatewayDropdownRef = ref<HTMLElement | null>(null)
 const envDropdownRef = ref<HTMLElement | null>(null)
@@ -70,51 +66,21 @@ const activeEnv = computed<EnvironmentSpec | null>(() => {
 const localEnvs = computed(() => runtimeEnvs.value.filter((env) => env.scope === 'local'))
 const serverEnvs = computed(() => runtimeEnvs.value.filter((env) => env.scope === 'server'))
 
-const accountPillState = computed(() => {
-  const profile = storage.activeServerProfile
-  if (!profile) {
-    return {
-      tone: 'neutral' as const,
-      icon: 'signed_out' as const,
-      label: t('topbar.accountSignedOut'),
-      tooltip: t('topbar.accountSignedOutTooltip'),
-    }
+const envScopeBannerLabel = computed(() =>
+  workspace.activeWorkspaceId
+    ? t('envManager.scopeBannerProject', {
+        name: workspace.activeWorkspace?.record.name || workspace.activeWorkspaceId,
+      })
+    : t('envManager.scopeBannerPersonal'),
+)
+
+const serverEnvsEmptyHint = computed(() => {
+  if (workspace.activeWorkspaceId) {
+    return t('envManager.projectServerEnvsEmpty')
   }
-  const accountLabel = profile.display_name || profile.username || profile.name || profile.server_url
-  const plan = sync.syncPlan
-  if (plan) {
-    if (!sync.isPlanCurrent) {
-      return {
-        tone: 'warning' as const,
-        icon: 'warning' as const,
-        label: `${accountLabel} · ${t('sync.topbarStale')}`,
-        tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
-      }
-    }
-    if (plan.conflict_count > 0) {
-      return {
-        tone: 'danger' as const,
-        icon: 'warning' as const,
-        label: `${accountLabel} · ${t('sync.topbarConflicts', { n: plan.conflict_count })}`,
-        tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
-      }
-    }
-    const pending = plan.pull_count + plan.push_count
-    if (pending > 0) {
-      return {
-        tone: 'accent' as const,
-        icon: 'pending' as const,
-        label: `${accountLabel} · ${t('sync.topbarPending', { n: pending })}`,
-        tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
-      }
-    }
-  }
-  return {
-    tone: 'success' as const,
-    icon: 'cloud' as const,
-    label: accountLabel,
-    tooltip: t('topbar.accountSignedInTooltip', { server: profile.server_url }),
-  }
+  return storage.isServerSignedIn
+    ? t('envManager.personalServerEnvsEmptySignedIn')
+    : t('envManager.personalServerEnvsEmptySignedOut')
 })
 
 function closeAllMenus(): void {
@@ -159,16 +125,23 @@ function toggleEnvMenu(): void {
   const next = !envMenuOpen.value
   closeAllMenus()
   envMenuOpen.value = next
+  if (next && !workspace.activeWorkspaceId) {
+    void storage.refreshPersonalEnvs()
+  }
 }
 
 async function handleToggleGateway(): Promise<void> {
   if (storage.gatewayBusy) return
-  actionError.value = ''
   const result = isGatewayRunning.value
     ? await storage.stopGateway()
     : await storage.startGateway()
   if (!result && storage.gatewayError) {
-    actionError.value = formatHostError(storage.gatewayError, workbench.locale)
+    notifications.notify({
+      level: 'error',
+      source: 'mock',
+      title: formatHostError(storage.gatewayError, workbench.locale),
+      durationMs: 5000,
+    })
     return
   }
   await mockProjects.refreshProjects()
@@ -200,11 +173,15 @@ function handleOpenMockHub(): void {
 
 async function handleSelectEnv(slug: string | null): Promise<void> {
   envMenuOpen.value = false
-  actionError.value = ''
   if (workspace.activeWorkspaceId) {
     const rec = await workspace.setActiveEnv(slug)
     if (!rec && workspace.lastError) {
-      actionError.value = formatHostError(workspace.lastError, workbench.locale)
+      notifications.notify({
+        level: 'error',
+        source: 'workspace',
+        title: formatHostError(workspace.lastError, workbench.locale),
+        durationMs: 5000,
+      })
     }
     return
   }
@@ -216,12 +193,9 @@ function handleOpenEnvManager(): void {
   workbench.setEnvManagerModalOpen(true)
 }
 
-function handleOpenAccountOrSync(): void {
+function handleOpenPersonalSync(): void {
   closeAllMenus()
-  if (!storage.activeServerProfile || !storage.isServerSignedIn) {
-    workbench.openSettingsModal('cloud')
-    return
-  }
+  sync.setCenterTab('personal')
   workbench.setActiveModule('sync')
 }
 </script>
@@ -270,6 +244,7 @@ function handleOpenAccountOrSync(): void {
         <Transition name="sm-popover">
           <div
             v-if="gatewayPopoverOpen"
+            v-popover-fit="{ align: 'left', gap: 6 }"
             class="popover-menu popover-menu--gateway"
             data-testid="gateway-popover"
             data-tauri-drag-region="false"
@@ -423,60 +398,85 @@ function handleOpenAccountOrSync(): void {
         <Transition name="sm-popover">
           <div
             v-if="envMenuOpen"
-            class="popover-menu popover-menu--env sm-scroll"
+            v-popover-fit="{ align: 'right', gap: 6 }"
+            class="popover-menu popover-menu--env"
             role="menu"
             data-testid="topbar-env-menu"
             data-tauri-drag-region="false"
           >
-            <div
-              class="popover-item"
-              :class="{ 'is-selected': activeEnvSlug === null }"
-              role="menuitem"
-              @click="handleSelectEnv(null)"
-            >
-              <span class="popover-item-title">{{ t('workbench.noEnvSelected') }}</span>
-              <Check v-if="activeEnvSlug === null" :size="14" class="check-icon" />
+            <div class="popover-scope-header" data-testid="topbar-env-scope-banner">
+              <span class="truncate">{{ envScopeBannerLabel }}</span>
             </div>
 
-            <template v-if="localEnvs.length > 0">
-              <div class="popover-section-label">{{ t('workbench.syncLocalEnvs') }}</div>
+            <div class="popover-env-scroll sm-scroll">
               <div
-                v-for="env in localEnvs"
-                :key="env.slug"
                 class="popover-item"
-                :class="{ 'is-selected': activeEnvSlug === env.slug }"
+                :class="{ 'is-selected': activeEnvSlug === null }"
                 role="menuitem"
-                @click="handleSelectEnv(env.slug)"
+                @click="handleSelectEnv(null)"
               >
-                <span class="sm-env-pill sm-env-pill--local">{{ t('workbench.envScopeLocal') }}</span>
-                <div class="popover-item-meta">
-                  <div class="popover-item-title truncate">{{ env.name }}</div>
-                  <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
-                </div>
-                <Check v-if="activeEnvSlug === env.slug" :size="14" class="check-icon" />
+                <span class="popover-item-title">{{ t('workbench.noEnvSelected') }}</span>
+                <Check v-if="activeEnvSlug === null" :size="14" class="check-icon" />
               </div>
-            </template>
 
-            <template v-if="serverEnvs.length > 0">
-              <div class="popover-section-label">{{ t('workbench.syncServerEnvs') }}</div>
-              <div
-                v-for="env in serverEnvs"
-                :key="env.slug"
-                class="popover-item"
-                :class="{ 'is-selected': activeEnvSlug === env.slug }"
-                role="menuitem"
-                @click="handleSelectEnv(env.slug)"
-              >
-                <span class="sm-env-pill sm-env-pill--server">{{ t('workbench.envScopeServer') }}</span>
-                <div class="popover-item-meta">
-                  <div class="popover-item-title truncate">{{ env.name }}</div>
-                  <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
+              <template v-if="localEnvs.length > 0">
+                <div class="popover-section-label">{{ t('workbench.syncLocalEnvs') }}</div>
+                <div
+                  v-for="env in localEnvs"
+                  :key="env.slug"
+                  class="popover-item"
+                  :class="{ 'is-selected': activeEnvSlug === env.slug }"
+                  role="menuitem"
+                  @click="handleSelectEnv(env.slug)"
+                >
+                  <span class="sm-env-pill sm-env-pill--local">{{ t('workbench.envScopeLocal') }}</span>
+                  <div class="popover-item-meta">
+                    <div class="popover-item-title truncate">{{ env.name }}</div>
+                    <div class="popover-item-sub">{{ t('envManager.systemDefaultSub', { n: env.variables.length }) }}</div>
+                  </div>
+                  <Check v-if="activeEnvSlug === env.slug" :size="14" class="check-icon" />
                 </div>
-                <Check v-if="activeEnvSlug === env.slug" :size="14" class="check-icon" />
-              </div>
-            </template>
+              </template>
 
-            <div v-if="workspace.activeWorkspaceId" class="popover-footer">
+              <template v-if="serverEnvs.length > 0 || runtimeEnvs.length > 0 || storage.isServerSignedIn">
+                <div class="popover-section-label">{{ t('workbench.syncServerEnvs') }}</div>
+                <template v-if="serverEnvs.length > 0">
+                  <div
+                    v-for="env in serverEnvs"
+                    :key="env.slug"
+                    class="popover-item"
+                    :class="{ 'is-selected': activeEnvSlug === env.slug }"
+                    role="menuitem"
+                    @click="handleSelectEnv(env.slug)"
+                  >
+                    <span class="sm-env-pill sm-env-pill--server">{{ t('workbench.envScopeServer') }}</span>
+                    <div class="popover-item-meta">
+                      <div class="popover-item-title truncate">{{ env.name }}</div>
+                      <div class="popover-item-sub sm-mono">{{ env.slug }} ({{ env.variables.length }})</div>
+                    </div>
+                    <Check v-if="activeEnvSlug === env.slug" :size="14" class="check-icon" />
+                  </div>
+                </template>
+                <div v-else class="popover-server-empty" data-testid="topbar-server-env-empty">
+                  <span>{{ serverEnvsEmptyHint }}</span>
+                  <button
+                    v-if="!workspace.activeWorkspaceId && storage.isServerSignedIn"
+                    type="button"
+                    class="popover-inline-link"
+                    data-testid="topbar-env-open-personal-sync"
+                    @click="handleOpenPersonalSync"
+                  >
+                    {{ t('envManager.goPersonalSyncAction') }}
+                  </button>
+                </div>
+              </template>
+
+              <div v-if="runtimeEnvs.length === 0" class="popover-empty-hint">
+                {{ t('envManager.emptyDropdownHint') }}
+              </div>
+            </div>
+
+            <div class="popover-footer">
               <button
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--sm popover-footer-btn"
@@ -489,32 +489,6 @@ function handleOpenAccountOrSync(): void {
           </div>
         </Transition>
       </div>
-
-      <button
-        type="button"
-        class="account-sync-pill"
-        :class="[
-          `account-sync-pill--${accountPillState.tone}`,
-          { 'is-active': workbench.activeModule === 'sync' },
-        ]"
-        :title="accountPillState.tooltip"
-        data-testid="topbar-server-account-pill"
-        @click="handleOpenAccountOrSync"
-      >
-        <AlertTriangle v-if="accountPillState.icon === 'warning'" :size="12" />
-        <Cloud v-else-if="accountPillState.icon === 'cloud'" :size="12" />
-        <CloudUpload v-else-if="accountPillState.icon === 'pending'" :size="12" />
-        <RefreshCw v-else-if="storage.profilesLoading" :size="12" />
-        <User v-else :size="12" />
-        <span class="btn-label truncate">{{ accountPillState.label }}</span>
-      </button>
-    </div>
-
-    <div v-if="actionError" class="bar-error-toast" role="alert" data-tauri-drag-region="false">
-      <span class="truncate">{{ actionError }}</span>
-      <button type="button" class="item-close-btn" @click="actionError = ''">
-        <X :size="12" />
-      </button>
     </div>
   </header>
 </template>
@@ -698,53 +672,6 @@ function handleOpenAccountOrSync(): void {
   color: var(--sm-wb-text-muted);
 }
 
-.account-sync-pill {
-  height: 28px;
-  max-width: 220px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 10px;
-  border-radius: var(--sm-wb-radius-pill);
-  border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-bg);
-  color: var(--sm-wb-text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.account-sync-pill:hover {
-  background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
-}
-
-.account-sync-pill.is-active {
-  border-color: var(--sm-wb-accent);
-}
-
-.account-sync-pill--success {
-  color: var(--sm-wb-success);
-  border-color: var(--sm-wb-success-border);
-  background: var(--sm-wb-success-soft);
-}
-
-.account-sync-pill--accent {
-  color: var(--sm-wb-accent);
-  background: var(--sm-wb-accent-soft);
-}
-
-.account-sync-pill--warning {
-  color: var(--sm-wb-warning);
-  background: var(--sm-wb-warning-soft);
-}
-
-.account-sync-pill--danger {
-  color: var(--sm-wb-danger);
-  background: var(--sm-wb-danger-soft);
-}
-
 .popover-menu {
   position: absolute;
   top: calc(100% + 6px);
@@ -766,9 +693,32 @@ function handleOpenAccountOrSync(): void {
 
 .popover-menu--env {
   right: 0;
-  width: 260px;
+  width: 280px;
   max-height: 360px;
+  overflow: hidden;
+}
+
+.popover-scope-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px 6px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sm-wb-text-secondary);
+  flex-shrink: 0;
+}
+
+.popover-env-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
 }
 
 .popover-section-label {
@@ -778,6 +728,7 @@ function handleOpenAccountOrSync(): void {
   text-transform: uppercase;
   letter-spacing: 0.03em;
   padding: 2px 4px;
+  flex-shrink: 0;
 }
 
 .popover-hint {
@@ -840,6 +791,7 @@ function handleOpenAccountOrSync(): void {
   cursor: pointer;
   color: var(--sm-wb-text-regular);
   font-size: 12px;
+  flex-shrink: 0;
 }
 
 .popover-item--compact {
@@ -882,48 +834,51 @@ function handleOpenAccountOrSync(): void {
   flex-shrink: 0;
 }
 
+.popover-empty-hint {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.popover-server-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--sm-wb-radius-sm);
+  background: var(--sm-wb-panel-alt);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.popover-inline-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--sm-wb-accent);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.popover-inline-link:hover {
+  text-decoration: underline;
+}
+
 .popover-footer {
   padding-top: 4px;
   border-top: 1px solid var(--sm-wb-border);
+  flex-shrink: 0;
 }
 
 .popover-footer-btn {
   width: 100%;
   justify-content: center;
-}
-
-.bar-error-toast {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 12px;
-  z-index: var(--sm-wb-z-popover);
-  max-width: 420px;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--sm-wb-radius-sm);
-  border: 1px solid var(--sm-wb-danger);
-  background: var(--sm-wb-elevated);
-  color: var(--sm-wb-danger);
-  font-size: 12px;
-  box-shadow: var(--sm-wb-shadow-popover);
-}
-
-.item-close-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border: none;
-  border-radius: var(--sm-wb-radius-sm);
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
-
-.btn-label {
-  min-width: 0;
 }
 
 .truncate {

@@ -111,7 +111,7 @@ export interface MockToDebugHydration {
 }
 
 const POSTMAN_HEADER_RE = /postman/i
-const SIMMOCK_USER_AGENT = 'SimMock'
+const MENGDECK_USER_AGENT = 'MengDeck'
 
 /**
  * Removes hop-by-hop headers (case-insensitively) so recorded responses do not replay framing headers.
@@ -132,7 +132,7 @@ export function filterHopByHopHeaders(
 
 /**
  * Filters hop-by-hop and Postman-specific headers from captured traffic, normalizing
- * PostmanRuntime `User-Agent` values to `SimMock`.
+ * PostmanRuntime `User-Agent` values to `MengDeck`.
  */
 export function sanitizeTrafficRequestHeaders(
   headers: Record<string, string> | null | undefined,
@@ -142,7 +142,7 @@ export function sanitizeTrafficRequestHeaders(
   for (const [key, value] of Object.entries(filtered)) {
     if (POSTMAN_HEADER_RE.test(key)) continue
     if (key.toLowerCase() === 'user-agent' && POSTMAN_HEADER_RE.test(value)) {
-      out[key] = SIMMOCK_USER_AGENT
+      out[key] = MENGDECK_USER_AGENT
     } else {
       out[key] = value
     }

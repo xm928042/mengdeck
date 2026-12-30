@@ -118,11 +118,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 153 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 157 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 153)
+  assert.equal(commands.length, 157)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -134,6 +134,7 @@ test('all 153 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs
 const PLAN3_HOST_COMMANDS = new Set<string>([
   'storage_get_status',
   'storage_change_root',
+  'storage_open_root',
   'gateway_start',
   'gateway_stop',
   'gateway_status',
@@ -152,7 +153,9 @@ const PLAN3_HOST_COMMANDS = new Set<string>([
   'personal_bank_op_run',
   'personal_request_list',
   'personal_request_save',
+  'personal_request_save_all',
   'personal_request_delete',
+  'personal_request_import_postman',
   'server_profile_list',
   'server_profile_activate',
   'server_profile_logout',
@@ -168,7 +171,7 @@ const PLAN3_HOST_COMMANDS = new Set<string>([
   'personal_sync_commit_push',
 ])
 
-test('HostClient maps all 119 baseline IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 120 baseline IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -230,6 +233,12 @@ test('HostClient maps all 119 baseline IPC commands, camelCase Tauri arguments, 
   await client.workspaceImportContent('ws-1', '{}', 'native', { default_port: 9000 })
   await client.workspacePreviewCsvAsset('ws-1', 'users_csv', 20)
   await client.workspaceSaveCsvAsset('ws-1', 'users_csv', 'users.csv', 'id,name\n1,Alice\n')
+  await client.workspaceSaveProtoAsset(
+    'ws-1',
+    'proto-demo',
+    'protos/demo.proto',
+    'syntax = "proto3";\nservice Demo {}',
+  )
 
   // Mock & Snapshots (8)
   await client.mockStart('ws-1', 9300)
@@ -434,7 +443,7 @@ test('HostClient maps all 119 baseline IPC commands, camelCase Tauri arguments, 
   await client.captureDeleteRewriteRule('rw-1')
   await client.captureGetLanInfo()
 
-  assert.equal(recorded.length, 119)
+  assert.equal(recorded.length, 120)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     if (PLAN3_HOST_COMMANDS.has(expectedCmd)) continue
@@ -465,6 +474,12 @@ test('HostClient maps all 119 baseline IPC commands, camelCase Tauri arguments, 
     assetKey: 'users_csv',
     filename: 'users.csv',
     content: 'id,name\n1,Alice\n',
+  })
+  assert.deepEqual(byCmd('workspace_save_proto_asset'), {
+    workspaceId: 'ws-1',
+    assetKey: 'proto-demo',
+    relativePath: 'protos/demo.proto',
+    content: 'syntax = "proto3";\nservice Demo {}',
   })
   assert.deepEqual(Object.keys(byCmd('workspace_create')).sort(), [
     'defaultPort',
@@ -962,6 +977,40 @@ test('browser demo fallback adapter supports full workflow without Tauri interna
     assert.equal(savedCsvEntry.kind, 'dataset_csv')
     assert.equal(savedCsvEntry.relative_path, 'datasets/orders.csv')
     assert.equal(savedCsvEntry.sha256.length, 64)
+
+    const protoSourceText = 'syntax = "proto3";\npackage demo;\nservice Orders {}'
+    const savedProtoEntry = await client.workspaceSaveProtoAsset(
+      created.record.id,
+      'proto-orders',
+      'protos/orders.proto',
+      protoSourceText,
+    )
+    assert.equal(savedProtoEntry.kind, 'proto')
+    assert.equal(savedProtoEntry.relative_path, 'protos/orders.proto')
+    assert.equal(savedProtoEntry.mime_type, 'text/plain; charset=utf-8')
+    assert.equal(savedProtoEntry.sha256.length, 64)
+    const afterProtoSnap = await client.workspaceGetSnapshot(created.record.id)
+    assert.equal(afterProtoSnap.proto_sources['protos/orders.proto'], protoSourceText)
+    await assert.rejects(
+      () =>
+        client.workspaceSaveProtoAsset(
+          created.record.id,
+          'proto-bad-ext',
+          'protos/orders.txt',
+          protoSourceText,
+        ),
+      (err: unknown) => parseHostError(err).code === 'desktop.invalid_input',
+    )
+    await assert.rejects(
+      () =>
+        client.workspaceSaveProtoAsset(
+          created.record.id,
+          'proto-managed',
+          'apis/orders.proto',
+          protoSourceText,
+        ),
+      (err: unknown) => parseHostError(err).code === 'desktop.invalid_input',
+    )
     const savedProjWithCsv = structuredClone(saved.project)
     savedProjWithCsv.assets_manifest.push(savedCsvEntry)
     await client.workspaceSave(created.record.id, savedProjWithCsv)
@@ -1172,6 +1221,7 @@ test('HostClient maps all 34 storage, gateway, mock hub, personal domain, auth, 
 
   await client.storageGetStatus()
   await client.storageChangeRoot('/data/MengDeck', true)
+  await client.storageOpenRoot()
   await client.gatewayStart(9100)
   await client.gatewayStop()
   await client.gatewayStatus()
@@ -1197,7 +1247,14 @@ test('HostClient maps all 34 storage, gateway, mock hub, personal domain, auth, 
   await client.personalBankOpRun('orders', 'seed_user', 'local-dev', { role: 'qa' })
   await client.personalRequestList()
   await client.personalRequestSave(sampleReq)
+  await client.personalRequestSaveAll([sampleReq], ['orders'])
   await client.personalRequestDelete('req-1')
+  await client.personalRequestImportPostman(
+    JSON.stringify({
+      info: { name: 'Demo' },
+      item: [{ name: 'Ping', request: { method: 'GET', url: 'https://api.example.com/ping' } }],
+    }),
+  )
   await client.serverProfileList()
   await client.serverProfileActivate('srv-1')
   await client.serverProfileLogout('srv-1')
@@ -1226,6 +1283,10 @@ test('HostClient maps all 34 storage, gateway, mock hub, personal domain, auth, 
     assert.ok(calledNewCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
   }
   assert.deepEqual(byCmd('storage_change_root'), { targetPath: '/data/MengDeck', migrate: true })
+  assert.deepEqual(byCmd('personal_request_save_all'), {
+    requests: [sampleReq],
+    directories: ['orders'],
+  })
   assert.deepEqual(byCmd('gateway_start'), { portOverride: 9100 })
   assert.deepEqual(byCmd('gateway_set_port'), { port: 9200 })
   assert.deepEqual(byCmd('mock_project_create'), {

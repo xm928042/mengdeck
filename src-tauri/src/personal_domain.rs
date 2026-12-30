@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use simmock_protocol::{
     personal_space_canonical_sha256, validate_bank_set_slug, BankOperationType, BankSpec,
-    BankVariableSetSpec, BankVariableSpec, EnvironmentSpec, PersonalSpaceEnvelope,
+    BankVariableSetSpec, BankVariableSpec, EnvVariableSpec, EnvironmentScope, EnvironmentSpec,
+    PersonalSpaceEnvelope,
 };
 use simmock_runner::{
     BankConnectorConfig, BankConnectorManager, BankOperationResult, CapturedVarMutation,
@@ -29,10 +30,56 @@ use simmock_template::{DesktopLocalPolicy, OutboundCaller, OutboundPolicy};
 use crate::error::{sanitize_ascii, DesktopHostError};
 use crate::keyring::KeyringVault;
 use crate::runtime_db::RuntimeDb;
-use crate::workspace_store::{self, SavedRequestSpec};
+use crate::workspace_store::{self, SavedRequestSpec, WorkspaceParseError};
 
 /// SQLite `app_settings` key storing non-secret runtime captured overrides for Personal Domain.
 pub const SETTING_RUNTIME_VAR_OVERRIDES_PERSONAL: &str = "runtime_var_overrides:personal";
+
+/// Built-in default Personal Domain environment slug seeded when `<storage_root>/environments/` is empty.
+pub const DEFAULT_PERSONAL_ENV_SLUG: &str = "local-default";
+
+/// Returns the default Personal Domain local environment specification.
+#[must_use]
+pub fn default_personal_environment() -> EnvironmentSpec {
+    EnvironmentSpec {
+        slug: DEFAULT_PERSONAL_ENV_SLUG.to_string(),
+        name: "Local Default".to_string(),
+        scope: EnvironmentScope::Local,
+        is_default: true,
+        variables: vec![EnvVariableSpec {
+            key: "BASE_URL".to_string(),
+            default_value: Some("http://127.0.0.1:9000".to_string()),
+            is_secret: false,
+            description: "Unified Mock gateway URL".to_string(),
+        }],
+    }
+}
+
+/// Returns whether `<storage_root>/environments/` already contains at least one `*.env.json` file.
+#[must_use]
+pub fn has_any_personal_env_file(storage_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(storage_root.join("environments")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with(".env.json"))
+    })
+}
+
+/// Seeds `environments/local-default.env.json` when `<storage_root>/environments/` has no env files.
+pub fn ensure_default_personal_env(storage_root: &Path) -> Result<bool, DesktopHostError> {
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    if has_any_personal_env_file(&canonical_root) {
+        return Ok(false);
+    }
+    save_personal_env(&canonical_root, default_personal_environment())?;
+    Ok(true)
+}
 
 /// Prefix for SQLite `app_settings` keys storing non-secret runtime captured overrides per project.
 pub const SETTING_RUNTIME_VAR_OVERRIDES_PROJECT_PREFIX: &str = "runtime_var_overrides:project:";
@@ -58,6 +105,9 @@ pub struct PersonalRequestsSnapshot {
     pub requests: Vec<SavedRequestSpec>,
     /// Loaded logical folder list from `<storage_root>/requests/collection.json`.
     pub directories: Vec<String>,
+    /// Non-fatal per-file parse diagnostics collected while reading `<storage_root>/requests/`.
+    #[serde(default)]
+    pub parse_errors: Vec<WorkspaceParseError>,
 }
 
 /// Runtime variable overrides map: `set_slug -> { var_key -> value_string }`.
@@ -463,7 +513,20 @@ pub fn list_personal_requests(
     Ok(PersonalRequestsSnapshot {
         requests,
         directories,
+        parse_errors,
     })
+}
+
+/// Validates and atomically persists the entire Personal Domain request tree
+/// (`requests/collection.json` + `requests/<dir>/<slug>.req.json`) under `<storage_root>`.
+pub fn save_personal_requests(
+    storage_root: &Path,
+    requests: &[SavedRequestSpec],
+    directories: &[String],
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    let canonical_root = workspace_store::canonicalize_workspace_root(storage_root)?;
+    workspace_store::save_workspace_requests(&canonical_root, requests, directories, None)?;
+    list_personal_requests(&canonical_root)
 }
 
 /// Validates and atomically upserts a Personal Domain saved request (including `pre_steps`/`post_steps`).
@@ -770,4 +833,122 @@ pub async fn run_personal_bank_operation(
     .await?;
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_store::{
+        RequestAuthSpec, RequestBodyMode, RequestKvItem, RequestSettingsSpec,
+    };
+    use simmock_protocol::{GrpcCallType, ProtocolKind, WsFrameType};
+
+    fn sample_req(id: &str, name: &str, dir: &str, url: &str) -> SavedRequestSpec {
+        SavedRequestSpec {
+            id: id.to_string(),
+            name: name.to_string(),
+            directory_path: dir.to_string(),
+            sort_order: 0,
+            protocol: ProtocolKind::Http,
+            method: "GET".to_string(),
+            url: url.to_string(),
+            params: Vec::new(),
+            path_params: Vec::new(),
+            headers: Vec::new(),
+            disabled_auto_headers: Vec::new(),
+            body_mode: RequestBodyMode::None,
+            body_text: String::new(),
+            multipart_fields: Vec::new(),
+            binary_file_path: String::new(),
+            auth: RequestAuthSpec::default(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            graphql_operation_name: String::new(),
+            grpc_service: String::new(),
+            grpc_method: String::new(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: String::new(),
+            grpc_metadata: Vec::new(),
+            ws_send_text: String::new(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            settings: RequestSettingsSpec::default(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn save_personal_requests_persists_tree_empty_dirs_renames_and_deletes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let req_a = sample_req("req-a", "List Orders", "orders", "https://api.example.com/orders");
+        let req_b = sample_req("req-b", "Health", "", "https://api.example.com/health");
+        let saved = save_personal_requests(
+            root,
+            &[req_a.clone(), req_b],
+            &["orders".to_string(), "empty-folder".to_string()],
+        )
+        .expect("bulk save should succeed");
+        assert!(saved.parse_errors.is_empty());
+        assert_eq!(saved.requests.len(), 2);
+        assert_eq!(saved.directories, vec!["orders", "empty-folder"]);
+
+        // Rename directory and remove req-b.
+        let mut moved = req_a;
+        moved.directory_path = "billing".to_string();
+        let updated = save_personal_requests(root, &[moved], &["billing".to_string()])
+            .expect("rename/delete bulk save should succeed");
+        assert!(updated.parse_errors.is_empty());
+        assert_eq!(updated.requests.len(), 1);
+        assert_eq!(updated.requests[0].id, "req-a");
+        assert_eq!(updated.requests[0].directory_path, "billing");
+        assert_eq!(updated.directories, vec!["billing"]);
+    }
+
+    #[test]
+    fn save_personal_requests_rejects_plaintext_secret_without_mutating_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let clean = sample_req("req-clean", "Clean", "safe", "https://api.example.com/ok");
+        save_personal_requests(root, &[clean], &["safe".to_string()]).expect("initial save");
+
+        let mut bad = sample_req("req-bad", "Bad", "safe", "https://api.example.com/bad");
+        bad.headers.push(RequestKvItem {
+            key: "Authorization".to_string(),
+            value: "Bearer smp_live_secret_value_123456".to_string(),
+            enabled: true,
+            description: String::new(),
+        });
+        let err = save_personal_requests(root, &[bad], &["safe".to_string()])
+            .expect_err("plaintext secret must be blocked");
+        assert!(
+            err.code.contains("secret") || err.message_zh.contains("明文"),
+            "unexpected error: {err:?}"
+        );
+
+        let after = list_personal_requests(root).expect("reload");
+        assert_eq!(after.requests.len(), 1);
+        assert_eq!(after.requests[0].id, "req-clean");
+    }
+
+    #[test]
+    fn list_personal_requests_reports_corrupt_file_in_parse_errors_without_blocking_healthy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let healthy = sample_req("req-ok", "Healthy", "", "https://api.example.com/ok");
+        save_personal_requests(root, &[healthy], &[]).expect("save healthy");
+        fs::write(root.join("requests/broken.req.json"), "{ invalid json").expect("write broken");
+
+        let listed = list_personal_requests(root).expect("list should still succeed");
+        assert_eq!(listed.requests.len(), 1);
+        assert_eq!(listed.requests[0].id, "req-ok");
+        assert_eq!(listed.parse_errors.len(), 1);
+        assert!(listed.parse_errors[0].relative_path.ends_with("broken.req.json"));
+    }
 }

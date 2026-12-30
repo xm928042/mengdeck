@@ -792,6 +792,8 @@ pub struct ReplayAdvancedRequest {
     pub concurrency: usize,
     pub interval_ms: u64,
     pub skip_breakpoints: bool,
+    #[serde(default)]
+    pub per_worker: bool,
 }
 
 /// Aggregated summary of an advanced replay batch execution.

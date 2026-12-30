@@ -48,7 +48,7 @@ interface GlobalTplDisposables {
   completion: MonacoType.IDisposable[]
   hover: MonacoType.IDisposable[]
 }
-const GLOBAL_DISPOSABLES_KEY = Symbol.for('simmock.desktop.tplCompletionDisposables')
+const GLOBAL_DISPOSABLES_KEY = Symbol.for('mengdeck.tplCompletionDisposables')
 function getGlobalDisposables(): GlobalTplDisposables {
   const root = globalThis as Record<PropertyKey, unknown>
   let slot = root[GLOBAL_DISPOSABLES_KEY] as GlobalTplDisposables | undefined

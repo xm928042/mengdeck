@@ -3,7 +3,7 @@
 > **功能标识**：`workbench-undo-redo`  
 > **创建日期**：`2026-12-24`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`  
+> **涉及仓库**：`mengdeck`  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -95,7 +95,7 @@ flowchart TD
 | `FR-11` | 调试历史删除/清空撤销与重做（方案 A） | 1. **原子清空与捕获**：清空调试历史调用 `debug_history_clear_returning`，在单个 SQLite 写事务内先按 `workspace_id` 条件（`Some("")` 仅 `IS NULL`、`Some(id)` 仅该工作区、`None` 全量）`SELECT`（按 `created_at_utc DESC, id DESC`）再 `DELETE` 并返回完整被删记录列表（即使超过前端列表 `200` 条显示上限也能完整撤回）；<br>2. **原位恢复与重做保护**：撤销调用 `debug_history_restore` 在写事务内 `INSERT OR REPLACE` 原样插回完整记录（保留原 `id` 与 `created_at_utc`，不触发 500 条滚动裁剪，确保撤销后可见）；重做调用 `debug_history_delete_batch(ids)` 仅按原被删 ID 列表分批删除（严禁再次调用 `clear_debug_history`），避免误删撤销后新发送的请求历史；<br>3. **三栈路由与生命周期**：当焦点位于 `.collection-sidebar[data-sidebar-view="history"]` 时优先路由至调试历史栈；位于集合视图优先集合树栈；其他焦点区（含确认弹窗关闭后）按全局单调递增 `seq` 路由（撤销选最大 `seq`，重做选最小 `seq`）。支持无工作区快速请求模式（`workspace_id = null`），切换工作区或关闭应用时清空内存栈；<br>4. **并发互斥与回滚**：维护 `historyUndoBusy` 状态与 `debugHistoryRevision` 通知计数器，失败时完整回滚栈指针并展示双语危险 Toast；成功后触发历史列表自动刷新。单条删除与清空确认弹窗文案更新为提示当前会话可通过 `{shortcut}` 撤销恢复。 |
 | `FR-12` | 抓包记录清空/删除撤销与重做 | 1. **Rust 会话级内存撤销栈**：在 `CaptureManager` 内存中维护抓包删除快照栈（上限 `20` 步、总内存预算 `64 MiB` 且至少保留最新 `1` 步，单步硬上限 `128 MiB`，超限时按 `seq_no DESC` 保留最新记录；快照清空 `*_body_preview` 仅保留原始 `*_body_blob`），零 SQLite DDL 变更、零大 Blob 跨 IPC 序列化；<br>2. **覆盖入口与原子操作**：覆盖清空全部（按钮 / `Cmd/Ctrl+Shift+X` / 菜单 / 右键）、删除单条、按域名删除。删除前先同步排空 `ingest_worker`（清空时丢弃待发送旧批次 IPC），在 SQLite 单写事务内捕获被删记录并删除（`delete_entries` 与 `delete_entries_returning` 按 `400` 条分块），空删除（`removed == 0`）不压栈、不清空既有撤销/重做栈；<br>3. **原位恢复与重做保护**：新增 `capture_undo_entries` 与 `capture_redo_entries` 两个 Tauri IPC 命令（共 `116` 个命令）；撤销调用 `restore_entries_batch`（`max_rows = 0` 不触发 FIFO 裁剪）恢复原记录并保留撤销前新抓到的流量，重做仅按原被删 ID 分批删除，失败时回滚栈指针；<br>4. **快捷键仲裁与反馈**：在 `traffic_capture` 模块复用 `shouldHandleGlobalUndoShortcut` 处理 `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` / `Ctrl+Y`（兼容 IME、弹窗、Monaco 与本地输入框编辑保护），同步接入命令面板（`Cmd/Ctrl+K`），并维护前端 UI 元数据栈恢复过滤条件与选中态；成功/失败展示双语 Toast。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **入口位置**：
   - 全局快捷键：`Cmd+Z` / `Ctrl+Z`（撤销），`Cmd+Shift+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`（重做）；
   - 命令面板（`Cmd/Ctrl+K`）：「撤销」「重做」动作项，动态附带即将撤销/重做的操作名；
@@ -119,7 +119,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 本期不涉及 `simmock-core` 任何 crate 修改，不改变 `schemas/simmock-project.schema.json`、`contracts.ts`、Canonical Hash 或三路双向同步逻辑。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **新增模块建议**：
   - `frontend/src/utils/undoStack.ts`：纯 TypeScript 泛型撤销栈与焦点仲裁/路由纯函数（零 Vue/DOM 强依赖，便于 Node 直接单测）；
   - `frontend/src/stores/undoHistory.ts`：Pinia store，管理按 `tabId` 索引的编辑栈、工作区级集合树栈、合并窗口、串行落盘锁与轻量 Toast 状态。
@@ -167,7 +167,7 @@ flowchart TD
   - 内存撤销快照严格只存在于桌面端渲染进程内存中，绝不写入纯文本工作区、SQLite、导入导出文件或运行日志；
   - OS 钥匙串中的真实凭据（环境密钥、数据库/Redis 密码、AI API Key、同步 Token）永不进入撤销快照；
   - 关闭 Tab、切换工作区或关闭工作区时立即释放相关快照对象引用，加速垃圾回收。
-- **权限与 RBAC 矩阵**：本期仅涉及 `simmock-desktop` 本地工作台，不涉及服务端 RBAC 矩阵变更。
+- **权限与 RBAC 矩阵**：本期仅涉及 `mengdeck` 本地工作台，不涉及服务端 RBAC 矩阵变更。
 - **出站与防自循环安全**：撤销/重做纯属本地状态与工作区文件操作，不触发任何网络出站请求，不改变 `DesktopLocalPolicy` 行为。
 - **性能与资源护栏**：
   - 单 Tab 编辑栈上限 `50` 步，集合树栈上限 `50` 步，调试历史删除栈上限 `50` 步且总快照估算上限 `16 MiB`（超限时按 FIFO 淘汰旧记录，至少保留最新 `1` 步）；
@@ -181,7 +181,7 @@ flowchart TD
 
 - **风险定档**：`T1`（涉及核心编辑状态机、快捷键焦点仲裁与纯文本工作区磁盘回放；需独立对抗审阅 + 定向单测 + 端到端实测，`P0`/`P1`/`P2` 清零，最多 3 轮）。
 - **Golden Tests 增量用例**：不涉及 `simmock-core` 契约变更，无需改动 `simmock-core/golden_tests/`。
-- **新增单元测试清单（`simmock-desktop/frontend/scripts/undo-history.test.mts`）**：
+- **新增单元测试清单（`mengdeck/frontend/scripts/undo-history.test.mts`）**：
   - [ ] 泛型撤销栈入栈、撤销、重做、容量 `50` 步 FIFO 淘汰、新操作清空 Redo 分支；
   - [ ] 连续输入 `600ms` 合并与离散操作强制封口；
   - [ ] 双栈 `seq` 时间线路由（撤销选较大 `seq`，重做选较小被撤销 `seq`，侧边栏焦点优先集合树栈，单侧为空自动退回另一侧）；
@@ -198,14 +198,14 @@ flowchart TD
   - [ ] 在左侧集合树执行新增目录、重命名目录/接口、拖拽移动、复制、删除接口及删除含多接口目录后按 `Cmd/Ctrl+Z` 可完整恢复目录树与磁盘纯文本文件（重启/刷新工作区后仍一致）；
   - [ ] 光标位于普通输入框打字或 Monaco JSON 编辑器内时，按 `Cmd/Ctrl+Z` 保持原生字符级撤销行为；
   - [ ] 命令面板 `Cmd/Ctrl+K` 中「撤销」「重做」入口状态与操作标签准确；
-  - [ ] 同步更新 `simmock-desktop/docs/USER_MANUAL.md` 中的快捷键说明；
+  - [ ] 同步更新 `mengdeck/docs/USER_MANUAL.md` 中的快捷键说明；
   - [ ] `vue-tsc --noEmit`、`npm run build` 及全量回归测试通过。
 
 ---
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **拓扑交付顺序**（仅涉及 `simmock-desktop` 单仓，不触碰 `simmock-core` 与 `simmock-server`）：
+- **拓扑交付顺序**（仅涉及 `mengdeck` 单仓，不触碰 `simmock-core` 与 `simmock-server`）：
   1. 评审并锁版本文档（状态转为 `已锁版`）；
   2. 实现纯函数撤销引擎 `undoStack.ts` 与单元测试 `undo-history.test.mts`；
   3. 实现 `undoHistory` Pinia store 并接入 `debug.ts`、`tabs.ts` 与各编辑面板的离散操作标签/失焦封口；

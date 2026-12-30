@@ -746,6 +746,7 @@ test('sync store executes pull -> conflict -> resolve -> commit -> push and enfo
   remoteProjectState.apis[0].description = 'remote change'
   let localCommitted = false
   let commitCalls = 0
+  let lastCommitArgs: Record<string, unknown> | null = null
   let pushCalls = 0
   let delayedPullResolve: ((val: SimMockProjectEnvelope) => void) | null = null
 
@@ -805,6 +806,7 @@ test('sync store executes pull -> conflict -> resolve -> commit -> push and enfo
       }
       if (cmd === HOST_IPC_COMMANDS.syncCommitResolution) {
         commitCalls += 1
+        lastCommitArgs = args ?? null
         localCommitted = true
         return baseDemo.invoke<T>(cmd, args)
       }
@@ -892,6 +894,10 @@ test('sync store executes pull -> conflict -> resolve -> commit -> push and enfo
   const committedSnap: WorkspaceSnapshot | null = await syncStore.applyPullAndResolutions()
   assert.ok(committedSnap !== null)
   assert.equal(commitCalls, 1)
+  const commitReq = (lastCommitArgs?.req ?? {}) as Record<string, unknown>
+  assert.equal(commitReq.server_url, 'https://sync.example.com')
+  assert.equal(commitReq.project_id, 'proj-1')
+  assert.equal(commitReq.token_secret_ref, 'keychain://simmock/server-sync/demo-commerce')
   assert.equal(workspace.isDirty, false)
   assert.equal(syncStore.syncPlan?.push_count, 1)
   assert.equal(syncStore.canPush, true)

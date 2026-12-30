@@ -64,6 +64,8 @@ use crate::keyring::KeyringVault;
 pub const CAPTURE_HOP_HEADER: &str = "x-simmock-capture-hop";
 /// Internal header sent by the replay engine so the proxy runs breakpoints/rewrites without writing a duplicate row.
 pub const CAPTURE_REPLAY_NO_RECORD_HEADER: &str = "x-simmock-replay-no-record";
+/// Internal header sent on loopback replay CONNECT requests so MITM runs even when OS CA trust is off.
+pub const CAPTURE_REPLAY_INTERNAL_MITM_HEADER: &str = "x-simmock-internal-replay";
 /// Keyring scope for optional manual upstream proxy credentials.
 pub const UPSTREAM_PROXY_SECRET_SCOPE: &str = "capture/upstream-proxy";
 /// Bounded sampling channel capacity (drops preview record when full, never stalls traffic).
@@ -578,6 +580,7 @@ fn try_serve_mobile_cert_endpoint(
     let (host, port) = parse_authority_host_port(&authority, 80);
     let path = req.uri().path();
     let is_proxy_self = !has_uri_authority
+        || host.eq_ignore_ascii_case("mengdeck.local")
         || host.eq_ignore_ascii_case("simmock.local")
         || (is_loopback_str(&host) && port == own_port);
     if !is_proxy_self {
@@ -585,7 +588,7 @@ fn try_serve_mobile_cert_endpoint(
     }
 
     match path {
-        "/ca.crt" | "/simmock-ca.crt" => {
+        "/ca.crt" | "/mengdeck-ca.crt" | "/simmock-ca.crt" => {
             let pem = match ctx.ca.root_cert_pem() {
                 Ok(p) => p,
                 Err(err) => {
@@ -609,7 +612,7 @@ fn try_serve_mobile_cert_endpoint(
                     .header("content-type", "application/x-x509-ca-cert")
                     .header(
                         "content-disposition",
-                        "attachment; filename=\"simmock-root-ca.crt\"",
+                        "attachment; filename=\"mengdeck-root-ca.crt\"",
                     )
                     .header("cache-control", "no-store")
                     .header("content-length", pem.len().to_string())
@@ -636,7 +639,7 @@ fn try_serve_mobile_cert_endpoint(
   <div class="card">
     <h1>MengDeck Root CA</h1>
     <p>Download and install the public root certificate below to decrypt HTTPS traffic on your mobile device (private key never leaves the desktop).</p>
-    <a class="btn" href="/ca.crt">Download simmock-root-ca.crt</a>
+    <a class="btn" href="/ca.crt">Download mengdeck-root-ca.crt</a>
     <ol>
       <li><strong>iOS:</strong> Open Settings &rarr; Profile Downloaded &rarr; Install, then Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings &rarr; Enable full trust.</li>
       <li><strong>Android:</strong> Open Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate.</li>
@@ -701,7 +704,11 @@ async fn handle_connect_tunnel(
     }
 
     let settings = ctx.snapshot_settings();
-    let should_mitm = ctx.is_https_mitm_active() && should_decrypt_host(&host, &settings);
+    let is_internal_replay_mitm = client_addr.ip().is_loopback()
+        && req.headers().contains_key(CAPTURE_REPLAY_INTERNAL_MITM_HEADER)
+        && ctx.ca.root_cert_pem().is_ok();
+    let should_mitm = is_internal_replay_mitm
+        || (ctx.is_https_mitm_active() && should_decrypt_host(&host, &settings));
     let on_upgrade = hyper::upgrade::on(req);
 
     if should_mitm {
@@ -1112,6 +1119,7 @@ async fn handle_http_forward(
     req_headers_final.retain(|k, _| {
         !k.eq_ignore_ascii_case("x-simmock-skip-breakpoints")
             && !k.eq_ignore_ascii_case(CAPTURE_REPLAY_NO_RECORD_HEADER)
+            && !k.eq_ignore_ascii_case(CAPTURE_REPLAY_INTERNAL_MITM_HEADER)
     });
     let mut req_headers_edited = false;
 
@@ -1901,6 +1909,7 @@ async fn handle_http_forward(
             if is_hop_by_hop_req_header(&lower)
                 || lower == CAPTURE_HOP_HEADER
                 || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
+                || lower == CAPTURE_REPLAY_INTERNAL_MITM_HEADER
                 || lower == "x-simmock-skip-breakpoints"
                 || (!is_streamed_req && lower == "content-length")
             {
@@ -1914,6 +1923,7 @@ async fn handle_http_forward(
             if is_hop_by_hop_req_header(&lower)
                 || lower == CAPTURE_HOP_HEADER
                 || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
+                || lower == CAPTURE_REPLAY_INTERNAL_MITM_HEADER
                 || lower == "x-simmock-skip-breakpoints"
                 || (!is_streamed_req && lower == "content-length")
             {
@@ -2604,6 +2614,7 @@ async fn handle_websocket_upgrade(
         let lower = k.to_ascii_lowercase();
         if lower == CAPTURE_HOP_HEADER
             || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
+            || lower == CAPTURE_REPLAY_INTERNAL_MITM_HEADER
             || lower == "x-simmock-skip-breakpoints"
             || lower == "proxy-authorization"
             || lower == "proxy-connection"

@@ -1,13 +1,18 @@
 [package]
-name = "simmock-desktop"
+name = "mengdeck"
 version = "1.0.0"
-description = "SimMock Desktop - Local-first programmable API Mock, Debugger & Load Studio"
+default-run = "MengDeck"
+description = "MengDeck - Local-first programmable API Mock, Debugger & Load Studio"
 authors = ["SimMock Contributors"]
 edition = "2021"
 
 [lib]
-name = "simmock_desktop_lib"
+name = "mengdeck_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "MengDeck"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -19,7 +24,7 @@ simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = 
 simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
 simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "98d0f6c05fbef3cb717e67e69e52c29fd08f9751" }
 
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
@@ -54,6 +59,9 @@ tokio-rustls = "0.26"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [dev-dependencies]
 tempfile = "3"

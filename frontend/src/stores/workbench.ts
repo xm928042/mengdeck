@@ -3,6 +3,18 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type { WorkspaceTrafficNotification } from '../types/host.ts'
 import { applyThemeToDocument } from '../utils/themeTransition.ts'
+import { useNotificationsStore } from './notifications.ts'
+import type { RequestExportScope } from '../utils/requestCollectionExport.ts'
+
+export type { RequestExportScope }
+export type ImportExportModalTab = 'import' | 'export'
+export type ImportExportTargetMode = 'mock_only' | 'both' | 'requests_only'
+export interface OpenImportExportOptions {
+  tab?: ImportExportModalTab
+  targetMode?: ImportExportTargetMode
+  importTargetDir?: string
+  exportScope?: RequestExportScope
+}
 
 export type ActivityModule =
   | 'api_caller'
@@ -158,9 +170,23 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const trafficDrawerHeight = ref<number>(
     initial.trafficDrawerHeight ?? TRAFFIC_DRAWER_DEFAULT_HEIGHT,
   )
+  const notifications = useNotificationsStore()
   const commandPaletteOpen = ref<boolean>(false)
   const importExportModalOpen = ref<boolean>(false)
-  const parseErrorDrawerOpen = ref<boolean>(false)
+  const importExportDefaultTab = ref<ImportExportModalTab>('import')
+  const importExportDefaultTarget = ref<ImportExportTargetMode>('mock_only')
+  const importExportTargetDir = ref<string>('')
+  const importExportScope = ref<RequestExportScope>({ kind: 'mock_project' })
+  const parseErrorDrawerOpen = computed<boolean>({
+    get: () => notifications.drawerOpen,
+    set: (open: boolean) => {
+      if (open) {
+        notifications.openDrawer('issues')
+      } else {
+        notifications.closeDrawer()
+      }
+    },
+  })
   const settingsModalOpen = ref<boolean>(false)
   const settingsModalTab = ref<SettingsModalTab>('general')
   const createProjectModalOpen = ref<boolean>(false)
@@ -271,12 +297,37 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     commandPaletteOpen.value = open
   }
 
-  function setImportExportModalOpen(open: boolean): void {
+  function setImportExportModalOpen(
+    open: boolean,
+    options?: OpenImportExportOptions,
+  ): void {
+    if (open) {
+      importExportDefaultTab.value = options?.tab ?? 'import'
+      if (options?.targetMode) {
+        importExportDefaultTarget.value = options.targetMode
+      } else if (activeModule.value === 'api_caller') {
+        importExportDefaultTarget.value = 'requests_only'
+      } else {
+        importExportDefaultTarget.value = 'mock_only'
+      }
+      importExportTargetDir.value = options?.importTargetDir ?? ''
+      importExportScope.value =
+        options?.exportScope ??
+        (activeModule.value === 'api_caller'
+          ? { kind: 'all_requests' }
+          : { kind: 'mock_project' })
+    } else {
+      importExportTargetDir.value = ''
+    }
     importExportModalOpen.value = open
   }
 
   function setParseErrorDrawerOpen(open: boolean): void {
-    parseErrorDrawerOpen.value = open
+    if (open) {
+      notifications.openDrawer('issues')
+    } else {
+      notifications.closeDrawer()
+    }
   }
 
   function setSettingsModalOpen(open: boolean): void {
@@ -445,6 +496,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     trafficDrawerHeight,
     commandPaletteOpen,
     importExportModalOpen,
+    importExportDefaultTab,
+    importExportDefaultTarget,
+    importExportTargetDir,
+    importExportScope,
     parseErrorDrawerOpen,
     settingsModalOpen,
     settingsModalTab,

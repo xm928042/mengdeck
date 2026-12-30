@@ -2,7 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -26,7 +25,9 @@ import {
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { openMockRouteInApiCaller } from '../../utils/apiCallerLaunch.ts'
+import type { RichTooltipPayload, RichTooltipTone } from '../../utils/globalTooltip.ts'
 import { protocolTone, type SmSelectOption } from '../../utils/selectMenu.ts'
+import { computeDirtyMockApiKeys } from '../../utils/unsavedTargets.ts'
 import SmSelect from '../common/SmSelect.vue'
 
 type ProtocolFilter = 'all' | ProtocolKind
@@ -236,6 +237,82 @@ function isRouteActive(api: ApiSpec): boolean {
   return effectiveSelectedKey.value === computeApiKey(api)
 }
 
+const dirtyRouteKeySet = computed<Set<string>>(() =>
+  workspace.isDirty
+    ? computeDirtyMockApiKeys(workspace.snapshot?.project.apis ?? [], workspace.activeApis)
+    : new Set(),
+)
+
+const dirtyRoutes = computed<ApiSpec[]>(() =>
+  workspace.activeApis.filter((api) => dirtyRouteKeySet.value.has(computeApiKey(api))),
+)
+
+function isRouteDirty(api: ApiSpec): boolean {
+  return dirtyRouteKeySet.value.has(computeApiKey(api))
+}
+
+const mockSidebarUnsavedTooltip = computed(() => {
+  const routes = dirtyRoutes.value
+  if (routes.length === 0) {
+    return t('mockService.unsavedProjectTooltip')
+  }
+  if (routes.length === 1) {
+    return t('mockService.unsavedJumpRouteTooltip', {
+      name: routes[0].name || routes[0].path,
+    })
+  }
+  const sep = workbench.locale === 'en-US' ? ', ' : '、'
+  return t('statusBar.unsavedMultiTooltip', {
+    n: routes.length,
+    items: routes.map((r) => `${r.method.toUpperCase()} ${r.name || r.path}`).join(sep),
+  })
+})
+
+function handleJumpToNextUnsavedRoute(): void {
+  const routes = dirtyRoutes.value
+  if (routes.length === 0) return
+  const currentKey = effectiveSelectedKey.value
+  const currentIdx = currentKey
+    ? routes.findIndex((api) => computeApiKey(api) === currentKey)
+    : -1
+  const target = currentIdx < 0 ? routes[0] : routes[(currentIdx + 1) % routes.length]
+  const dirKey = normalizeDir(target.directory_path || '') || '__root__'
+  collapsedDirs[dirKey] = false
+  handleSelectRoute(target)
+  void nextTick(() => {
+    sidebarTreeRef.value?.querySelector('.api-row.is-active')?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+function mockRouteTooltip(dirPath: string, api: ApiSpec): RichTooltipPayload {
+  const badge = protocolDisplayBadge(api.protocol, api.method)
+  const validTone: RichTooltipTone =
+    badge.tone === 'get' ||
+    badge.tone === 'post' ||
+    badge.tone === 'put' ||
+    badge.tone === 'patch' ||
+    badge.tone === 'delete' ||
+    badge.tone === 'graphql' ||
+    badge.tone === 'sse' ||
+    badge.tone === 'websocket' ||
+    badge.tone === 'grpc'
+      ? badge.tone
+      : 'neutral'
+  return {
+    badge: badge.label,
+    badgeTone: validTone,
+    prefix: dirPath || t('workbench.rootDirectory'),
+    title: api.name || api.path,
+    subtitle: `${api.method.toUpperCase()} ${api.path}`,
+    subtitleMono: true,
+    meta: [
+      { label: t('notifications.richTip.mode'), value: api.match_type, mono: true },
+      { label: t('notifications.richTip.priority'), value: `#${api.priority}`, mono: true },
+      { label: t('notifications.richTip.stubs'), value: String(api.examples.length), mono: true },
+    ],
+  }
+}
+
 function handleSelectRoute(api: ApiSpec): void {
   workbench.setActiveModule('mock_service')
   workbench.selectMockApiKey(computeApiKey(api))
@@ -406,27 +483,24 @@ onBeforeUnmount(() => {
     :style="{ width: `${workbench.sidebarWidth}px` }"
     data-testid="mock-routes-sidebar"
   >
-    <!-- Parse Error Diagnostic Banner -->
-    <button
-      v-if="workspace.parseErrors.length > 0"
-      type="button"
-      class="parse-error-banner"
-      @click="workbench.setParseErrorDrawerOpen(true)"
-    >
-      <AlertTriangle :size="14" class="parse-error-icon" />
-      <span class="truncate">
-        {{ t('workbench.statusParseErrors', { n: workspace.parseErrors.length }) }}
-      </span>
-      <ChevronRight :size="13" />
-    </button>
-
     <!-- Top Search & Create Actions -->
     <div class="sidebar-header">
       <div class="sidebar-title-row">
         <span class="sidebar-title truncate">{{ t('mockService.routesSidebarTitle') }}</span>
-        <span v-if="workspace.apisDirty" class="sidebar-dirty-pill">
-          {{ t('editor.dirty') }}
-        </span>
+        <button
+          v-if="workspace.apisDirty"
+          type="button"
+          class="sidebar-dirty-pill"
+          :title="mockSidebarUnsavedTooltip"
+          data-testid="mock-sidebar-unsaved-btn"
+          @click="handleJumpToNextUnsavedRoute"
+        >
+          {{
+            dirtyRoutes.length > 1
+              ? t('statusBar.unsavedCount', { n: dirtyRoutes.length })
+              : t('editor.dirty')
+          }}
+        </button>
       </div>
 
       <div
@@ -479,7 +553,7 @@ onBeforeUnmount(() => {
             <ChevronDown :size="12" />
           </button>
 
-          <div v-if="newRouteMenuOpen" class="new-api-menu" role="menu">
+          <div v-if="newRouteMenuOpen" v-popover-fit class="new-api-menu" role="menu">
             <button
               v-for="opt in protocolCreateOptions"
               :key="opt.protocol"
@@ -614,9 +688,9 @@ onBeforeUnmount(() => {
             <div
               v-for="api in group.apis"
               :key="computeApiKey(api)"
+              v-rich-tooltip="mockRouteTooltip(group.dirPath, api)"
               class="api-row"
-              :class="{ 'is-active': isRouteActive(api) }"
-              :title="`${api.name || api.path}\n${api.method} ${api.path}`"
+              :class="{ 'is-active': isRouteActive(api), 'is-dirty': isRouteDirty(api) }"
               @click="handleSelectRoute(api)"
             >
               <span
@@ -701,30 +775,6 @@ onBeforeUnmount(() => {
   bottom: 0;
 }
 
-.parse-error-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 10px;
-  border: none;
-  border-bottom: 1px solid var(--sm-wb-danger-border);
-  background: var(--sm-wb-danger-soft);
-  color: var(--sm-wb-danger);
-  font-size: 12px;
-  font-weight: 600;
-  text-align: left;
-  transition: background var(--sm-wb-ease);
-}
-
-.parse-error-banner:hover {
-  background: var(--sm-wb-hover);
-}
-
-.parse-error-icon {
-  flex-shrink: 0;
-}
-
 .sidebar-header {
   display: flex;
   flex-direction: column;
@@ -749,14 +799,25 @@ onBeforeUnmount(() => {
 }
 
 .sidebar-dirty-pill {
+  display: inline-flex;
+  align-items: center;
   padding: 1px 6px;
   border-radius: var(--sm-wb-radius-pill);
   background: var(--sm-wb-warning-soft);
   border: 1px solid var(--sm-wb-warning-border);
   color: var(--sm-wb-warning);
+  font-family: inherit;
   font-size: 10px;
   font-weight: 600;
+  line-height: 1.3;
   flex-shrink: 0;
+  cursor: pointer;
+  transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease), color var(--sm-wb-ease);
+}
+
+.sidebar-dirty-pill:hover {
+  background: var(--sm-wb-warning-border);
+  color: var(--sm-wb-text);
 }
 
 .search-box {
@@ -1062,6 +1123,7 @@ onBeforeUnmount(() => {
 }
 
 .api-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1070,6 +1132,18 @@ onBeforeUnmount(() => {
   cursor: pointer;
   border: 1px solid transparent;
   transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease);
+}
+
+.api-row.is-dirty::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--sm-wb-warning);
+  pointer-events: none;
 }
 
 .api-row:hover {

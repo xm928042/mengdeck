@@ -446,7 +446,7 @@ impl MitmCaManager {
                 let fp = cert_pem_sha256_fingerprint(&cert_pem).unwrap_or_default();
                 let now = Utc::now();
                 StoredCaMeta {
-                    subject: "SimMock Local Proxy CA".to_string(),
+                    subject: "MengDeck Local Proxy CA".to_string(),
                     fingerprint_sha256: fp,
                     not_before_utc: now.to_rfc3339(),
                     not_after_utc: (now + ChronoDuration::days(CA_VALIDITY_DAYS)).to_rfc3339(),
@@ -494,7 +494,7 @@ impl MitmCaManager {
             "{:02X}{:02X}{:02X}",
             suffix_bytes[0], suffix_bytes[1], suffix_bytes[2]
         );
-        let subject = format!("SimMock Local Proxy CA ({suffix})");
+        let subject = format!("MengDeck Local Proxy CA ({suffix})");
 
         let now = Utc::now();
         let start = now - ChronoDuration::days(1);
@@ -516,7 +516,7 @@ impl MitmCaManager {
         params.distinguished_name.push(DnType::CommonName, &subject);
         params
             .distinguished_name
-            .push(DnType::OrganizationName, "SimMock Local");
+            .push(DnType::OrganizationName, "MengDeck Local");
         params.not_before = rcgen::date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
         params.not_after = rcgen::date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
 
@@ -935,11 +935,11 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let export_path = dir.path().join("exported").join("simmock-root.crt");
+        let export_path = dir.path().join("exported").join("mengdeck-root-ca.crt");
         let info = manager.export_public_cert(&export_path).expect("export");
         assert!(info.exported);
         assert!(info.fingerprint_sha256.contains(':'));
-        assert!(info.subject.starts_with("SimMock Local Proxy CA"));
+        assert!(info.subject.starts_with("MengDeck Local Proxy CA"));
 
         let exported_pem = fs::read_to_string(&export_path).expect("read exported");
         assert!(exported_pem.contains("BEGIN CERTIFICATE"));

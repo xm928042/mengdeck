@@ -9,6 +9,39 @@ import type {
   UnifiedGatewayStatus,
 } from '../types/host.ts'
 import { parseHostError } from '../utils/hostError.ts'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from './requests.ts'
+import { useTabsStore } from './tabs.ts'
+import { useUndoHistoryStore } from './undoHistory.ts'
+
+const PERSONAL_ENV_STORAGE_KEY = 'mengdeck:activePersonalEnvSlug'
+const PERSONAL_ENV_NONE_SENTINEL = '__none__'
+
+function readStoredPersonalEnvPref(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    return localStorage.getItem(PERSONAL_ENV_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function writeStoredPersonalEnvPref(slug: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(PERSONAL_ENV_STORAGE_KEY, slug ?? PERSONAL_ENV_NONE_SENTINEL)
+  } catch {
+    // Non-fatal in restricted environments.
+  }
+}
+
+function removeStoredPersonalEnvPref(): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.removeItem(PERSONAL_ENV_STORAGE_KEY)
+  } catch {
+    // Non-fatal in restricted environments.
+  }
+}
 
 export const useStorageStore = defineStore('storage', () => {
   let client: HostClient = hostClient
@@ -27,6 +60,9 @@ export const useStorageStore = defineStore('storage', () => {
 
   const personalEnvs = ref<EnvironmentSpec[]>([])
   const activePersonalEnvSlug = ref<string | null>(null)
+  const explicitlyClearedPersonalEnv = ref<boolean>(
+    readStoredPersonalEnvPref() === PERSONAL_ENV_NONE_SENTINEL,
+  )
 
   const root = computed(() => status.value?.root ?? '')
   const initialized = computed(() => Boolean(status.value?.initialized))
@@ -69,6 +105,13 @@ export const useStorageStore = defineStore('storage', () => {
     try {
       const next = await client.storageChangeRoot(targetPath, migrate)
       status.value = next
+      const tabsStore = useTabsStore()
+      const undoStore = useUndoHistoryStore()
+      const requestsStore = useRequestsStore()
+      tabsStore.closeWorkspaceTabs(PERSONAL_REQUEST_SCOPE)
+      undoStore.clearTreeHistory()
+      await requestsStore.loadPersonalCollection(true)
+      await refreshPersonalEnvs()
       return next
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
@@ -154,10 +197,25 @@ export const useStorageStore = defineStore('storage', () => {
       personalEnvs.value = list
       if (
         activePersonalEnvSlug.value &&
-        !list.some((env) => env.slug === activePersonalEnvSlug.value)
+        list.some((env) => env.slug === activePersonalEnvSlug.value)
       ) {
-        activePersonalEnvSlug.value = null
+        return list
       }
+      if (explicitlyClearedPersonalEnv.value) {
+        activePersonalEnvSlug.value = null
+        return list
+      }
+      const stored = readStoredPersonalEnvPref()
+      if (
+        stored &&
+        stored !== PERSONAL_ENV_NONE_SENTINEL &&
+        list.some((env) => env.slug === stored)
+      ) {
+        activePersonalEnvSlug.value = stored
+        return list
+      }
+      activePersonalEnvSlug.value =
+        list.find((env) => env.is_default)?.slug ?? list[0]?.slug ?? null
       return list
     } catch {
       return personalEnvs.value
@@ -166,6 +224,54 @@ export const useStorageStore = defineStore('storage', () => {
 
   function setActivePersonalEnvSlug(slug: string | null): void {
     activePersonalEnvSlug.value = slug
+    explicitlyClearedPersonalEnv.value = slug === null
+    writeStoredPersonalEnvPref(slug)
+  }
+
+  async function savePersonalEnvBatch(
+    envs: EnvironmentSpec[],
+    deletedSlugs: string[],
+    renamedMap: Record<string, string> = {},
+  ): Promise<boolean> {
+    lastError.value = null
+    try {
+      let defaultSeen = false
+      const normalized = envs.map((env) => {
+        const isDefault = Boolean(env.is_default) && !defaultSeen
+        if (isDefault) defaultSeen = true
+        return {
+          ...env,
+          is_default: isDefault,
+          variables: env.variables.map((v) => ({ ...v })),
+        }
+      })
+
+      for (const env of normalized) {
+        await client.personalEnvSave(env)
+      }
+
+      const nextSlugs = new Set(normalized.map((e) => e.slug))
+      for (const slug of deletedSlugs) {
+        if (!nextSlugs.has(slug)) {
+          await client.personalEnvDelete(slug)
+        }
+      }
+
+      const currentSlug = activePersonalEnvSlug.value
+      if (currentSlug && currentSlug in renamedMap) {
+        setActivePersonalEnvSlug(renamedMap[currentSlug])
+      } else if (currentSlug && !nextSlugs.has(currentSlug)) {
+        explicitlyClearedPersonalEnv.value = false
+        activePersonalEnvSlug.value = null
+        removeStoredPersonalEnvPref()
+      }
+
+      await refreshPersonalEnvs()
+      return true
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return false
+    }
   }
 
   async function initialize(): Promise<void> {
@@ -207,6 +313,7 @@ export const useStorageStore = defineStore('storage', () => {
     refreshServerProfiles,
     refreshPersonalEnvs,
     setActivePersonalEnvSlug,
+    savePersonalEnvBatch,
     initialize,
   }
 })

@@ -2,6 +2,7 @@
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
+import { shouldBreakAllText } from '../../utils/globalTooltip.ts'
 import {
   placeSidebarHoverCard,
   type SidebarHoverCardPayload,
@@ -158,7 +159,10 @@ onBeforeUnmount(() => {
 
           <template v-if="payload.errorSummary">
             <span class="hover-meta-label">{{ t('workbench.hoverCardError') }}</span>
-            <span class="hover-meta-value hover-meta-value--error">
+            <span
+              class="hover-meta-value hover-meta-value--error"
+              :class="{ 'is-break-all': shouldBreakAllText(payload.errorSummary) }"
+            >
               {{ payload.errorSummary }}
             </span>
           </template>
@@ -173,7 +177,10 @@ onBeforeUnmount(() => {
           >
             {{ payload.badgeLabel }}
           </span>
-          <span class="hover-title">{{ payload.name }}</span>
+          <span
+            class="hover-title"
+            :class="{ 'is-break-all': shouldBreakAllText(payload.name) }"
+          >{{ payload.name }}</span>
         </div>
 
         <div class="hover-url-box sm-mono" :class="{ 'is-empty': !payload.urlText }">
@@ -396,5 +403,10 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-secondary);
   font-size: 10px;
   line-height: 1.4;
+}
+
+.is-break-all {
+  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 </style>

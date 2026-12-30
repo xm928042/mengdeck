@@ -3,8 +3,8 @@
 > **功能标识**：`capture-interactive-intercept`  
 > **创建日期**：`2026-12-25`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（零修改 `simmock-core` 与 `simmock-server`）  
-> **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md) · [2026-12-25-http-https-traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/docs/prd/2026-12-25-http-https-traffic-capture.md)
+> **涉及仓库**：`mengdeck`（零修改 `simmock-core` 与 `simmock-server`）  
+> **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md) · [2026-12-25-http-https-traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/docs/prd/2026-12-25-http-https-traffic-capture.md)
 
 ---
 
@@ -93,14 +93,14 @@ flowchart TD
 | `FR-05` | 可视化改包编辑面板 | 请求阶段提供 `Query 参数` KV 表（与 URL 双向同步）、`消息体 (Body)`（`POST`/`PUT`/`PATCH` 默认选中；`x-www-form-urlencoded` 支持表单 KV 与原始文本双向切换；保留 JSON 格式化）、`请求头 (Headers)` KV 表（支持一键切 JSON 视图双向同步）；响应阶段提供状态码快捷预设（`200`/`400`/`401`/`403`/`404`/`500`）、Reason、`响应体 (Body)`、`响应头 (Headers)` KV 表与 JSON 视图切换；支持 `Cmd/Ctrl + Enter` 快捷放行。 |
 | `FR-06` | 名单空态提示与规则弹窗同步 | 在 `rules_only` 模式下点亮「拦截发送」或「拦截接收」但对应方向无启用规则时，弹出警告提示引导右键加入接口或切回全局拦截；`CaptureBreakpointRulesModal.vue` 顶部展示当前范围状态并支持一键切换；`SettingsModal.vue` 增加默认拦截范围与跳过静态资源选项。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - **顶部工具栏**：独立「拦截发送」「拦截接收」开关芯片 + `SmSelect` 范围选择器（`全局拦截` / `名单拦截 (N)`）+ 「名单规则」按钮（带启用角标）+ 动态「待放行 (N)」聚焦按钮 + 动态「全部放行 (N)」按钮。
 - **流量列表**：置顶实时挂起行（`data-testid="capture-pending-row"`）；存在挂起项时隐藏空态新手引导与「无匹配记录」占位；已完成行展示单接口名单徽标（`拦发` / `拦收` / `双向`）。
 - **右侧面板**：挂起时自动切换至 `CaptureBreakpointPanel.vue`；支持 `Cmd/Ctrl + Enter` 执行修改并放行；修改 URL 协议时后端同步更新 `scheme` 与默认端口。
 - **样式纪律**：全部采用 `--sm-*` 令牌与 `SmSelect`，图标统一来自 `lucide-vue-next`，零 emoji、零 `v-html`、零 `as any`、零硬编码色值。
 
 ### 4.2 服务端与 CLI 规格
-- 本期仅涉及 `simmock-desktop`，不修改 `simmock-server` 与 `simmock-cli`。
+- 本期仅涉及 `mengdeck`，不修改 `simmock-server` 与 `simmock-cli`。
 
 ---
 
@@ -109,7 +109,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 零修改。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯文本工作区**：无变动，不写入任何抓包数据或密钥。
 - **私有 SQLite (WAL)**：沿用现有 `capture_settings` JSON 与 `capture_breakpoints` 表，零 DDL 破坏性变更；`CaptureSettings` 新增 `#[serde(default)]` 向后兼容字段：
   - `breakpoint_scope: BreakpointScope`（默认 `all`）
@@ -156,13 +156,13 @@ flowchart TD
   - [ ] `host-client.test.mts` 验证 114 个 IPC 命令与 `lib.rs` 注册一一对齐
   - [ ] `workbench-hygiene.test.mts` 与 `design-tokens.test.mts` 全绿（i18n 键/占位符 100% 对称、零 emoji、零裸色、零 `v-html`/`as any`）
   - [ ] `cargo clippy --all-targets -- -D warnings && cargo test` 与 `vue-tsc --noEmit && npm test && npm run build` 全部通过（退出码 0）
-  - [ ] 更新 `simmock-desktop/docs/USER_MANUAL.md` 抓包交互拦截章节
+  - [ ] 更新 `mengdeck/docs/USER_MANUAL.md` 抓包交互拦截章节
 
 ---
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **拓扑交付顺序**：仅 `simmock-desktop` 单仓（Step 1 PRD → Step 2 Rust 后端与单测/E2E → Step 3 前端契约/Helpers/Store → Step 4 编辑面板/工具栏/弹窗/i18n/手册 → Step 5 全量门禁验证）。
+- **拓扑交付顺序**：仅 `mengdeck` 单仓（Step 1 PRD → Step 2 Rust 后端与单测/E2E → Step 3 前端契约/Helpers/Store → Step 4 编辑面板/工具栏/弹窗/i18n/手册 → Step 5 全量门禁验证）。
 - **已知风险与缓解措施**：
   - 全局拦截开启期间浏览器并发静态资源较多：提供一键切换「名单拦截」与设置项「全局拦截时跳过静态资源」，并保持 `32` 并发与超时自动放行护栏。
   - 同一请求先拦发送再拦接收时队列数量可能维持 `1`：前端通过 `intercept_id` 集合指纹变化自动拉起编辑面板。

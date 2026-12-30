@@ -148,8 +148,8 @@ test('workspacePath: extractExistingWorkspacePath extracts path on already-exist
   )
   const hubSource = fs.readFileSync(hubPath, 'utf8')
   assert.ok(hubSource.includes('data-testid="mock-hub-view"'))
-  assert.ok(hubSource.includes('data-testid="mock-hub-import-modal"'))
-  assert.ok(hubSource.includes('mockProjects.importLegacyProject'))
+  assert.equal(hubSource.includes('data-testid="mock-hub-import-btn"'), false)
+  assert.equal(hubSource.includes('data-testid="mock-hub-import-modal"'), false)
 })
 
 test('workspacePath: formatDisplayPath strips Windows verbatim prefixes cleanly', () => {

@@ -721,7 +721,7 @@ test('header key/value presets work and zero native <datalist> remain in compone
 
 test('registerTplCompletion disposes stale global HMR disposables before re-registering', () => {
   disposeTplCompletion()
-  const key = Symbol.for('simmock.desktop.tplCompletionDisposables')
+  const key = Symbol.for('mengdeck.tplCompletionDisposables')
   const root = globalThis as Record<PropertyKey, unknown>
 
   const activeCompletion = new Map<string, number>()

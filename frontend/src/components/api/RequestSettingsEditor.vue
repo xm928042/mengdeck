@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
-  Check,
   CornerUpRight,
   Gauge,
   Info,
@@ -12,6 +11,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-vue-next'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import type { ProtocolKind, RequestSettingsSpec } from '../../types/host.ts'
 import { createDefaultSettingsSpec } from '../../utils/httpDebugHelpers.ts'
 import {
@@ -38,8 +38,8 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const notifications = useNotificationsStore()
 
-const feedbackMessage = ref('')
 const clampedFieldHint = ref<{
   timeout: string
   maxResponse: string
@@ -50,8 +50,6 @@ const clampedFieldHint = ref<{
   maxRedirects: '',
 })
 
-let feedbackTimer: ReturnType<typeof setTimeout> | null = null
-
 const normalized = computed(() => normalizeRequestSettings(props.modelValue))
 const maxResponseMb = computed(() => getMaxResponseMb(props.modelValue))
 const customizedCount = computed(() => countCustomizedSettings(props.modelValue))
@@ -60,12 +58,11 @@ const showProtocolNote = computed(() => Boolean(props.protocol && props.protocol
 const timeoutHumanLabel = computed(() => formatTimeoutDuration(normalized.value.timeout_ms))
 
 function showFeedback(message: string): void {
-  feedbackMessage.value = message
-  if (feedbackTimer) clearTimeout(feedbackTimer)
-  feedbackTimer = setTimeout(() => {
-    feedbackMessage.value = ''
-    feedbackTimer = null
-  }, 2400)
+  notifications.notify({
+    level: 'success',
+    source: 'api',
+    title: message,
+  })
 }
 
 function clearClampHints(): void {
@@ -144,10 +141,6 @@ function handleReset(): void {
   emit('update:modelValue', createDefaultSettingsSpec())
   showFeedback(t('api.settingsResetDone'))
 }
-
-onBeforeUnmount(() => {
-  if (feedbackTimer) clearTimeout(feedbackTimer)
-})
 </script>
 
 <template>
@@ -177,10 +170,6 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="settings-header-actions">
-        <span v-if="feedbackMessage" class="settings-feedback" role="status" aria-live="polite">
-          <Check :size="12" aria-hidden="true" />
-          <span>{{ feedbackMessage }}</span>
-        </span>
         <button
           type="button"
           class="sm-btn sm-btn--sm"

@@ -164,6 +164,7 @@
   --sm-z-menubar: 90;
   --sm-z-modal: 100;
   --sm-z-toast: 120;
+  --sm-z-tooltip: 140;
 
   /* Platform Defaults */
   --sm-topbar-left-inset: 12px;

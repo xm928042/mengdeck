@@ -1,10 +1,11 @@
 //! Dual-layer credential vault backed by OS keychain with AES-256-GCM encrypted file fallback.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -20,6 +21,10 @@ use uuid::Uuid;
 use crate::error::DesktopHostError;
 
 pub const SERVICE_PREFIX: &str = "dev.mengdeck.desktop";
+
+/// Cooldown window during which passive SecretProvider lookups will not re-prompt after a denial.
+const PASSIVE_KEYCHAIN_DENIAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
 
 /// Returns the canonical Keychain secret reference (`server-profile/<id>`) for a server profile.
 pub fn server_profile_secret_ref(profile_id: &str) -> Result<String, DesktopHostError> {
@@ -102,6 +107,57 @@ type SecretStoreMap = BTreeMap<String, BTreeMap<String, String>>;
 struct VaultState {
     fallback_active: bool,
     index: VaultKeyIndex,
+    /// Session cache of OS keychain lookups (`None` is a negative cache entry for `errSecItemNotFound`).
+    os_cache: HashMap<(String, String), Option<String>>,
+    /// Slots whose non-interactive background read could not obtain the value without user auth.
+    /// Skipped by non-interactive lookups (zero OS calls, zero prompts) until user-initiated auth or write.
+    os_pending_auth: HashSet<(String, String)>,
+    /// Timestamp of last interactive keychain denial (throttles passive SecretProvider lookups).
+    os_last_denied_at: Option<Instant>,
+    /// Monotonic counter bumped on `set_secret` / `delete_secret` to invalidate in-flight OS reads.
+    cache_epoch: u64,
+}
+
+/// Abstraction over OS keychain operations so unit tests never touch the real OS keychain.
+pub(crate) trait OsKeychainBackend: Send + Sync {
+    fn get_password(
+        &self,
+        service: &str,
+        key: &str,
+        allow_interaction: bool,
+    ) -> keyring::Result<String>;
+    fn set_password(&self, service: &str, key: &str, value: &str) -> keyring::Result<()>;
+    fn delete_password(&self, service: &str, key: &str) -> keyring::Result<()>;
+}
+
+struct NativeOsKeychainBackend;
+
+impl OsKeychainBackend for NativeOsKeychainBackend {
+    fn get_password(
+        &self,
+        service: &str,
+        key: &str,
+        allow_interaction: bool,
+    ) -> keyring::Result<String> {
+        let entry = keyring::Entry::new(service, key)?;
+        #[cfg(target_os = "macos")]
+        if !allow_interaction {
+            let _interaction_guard = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+                .map_err(|err| keyring::Error::PlatformFailure(Box::new(err)))?;
+            return entry.get_password();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = allow_interaction;
+        entry.get_password()
+    }
+
+    fn set_password(&self, service: &str, key: &str, value: &str) -> keyring::Result<()> {
+        keyring::Entry::new(service, key)?.set_password(value)
+    }
+
+    fn delete_password(&self, service: &str, key: &str) -> keyring::Result<()> {
+        keyring::Entry::new(service, key)?.delete_credential()
+    }
 }
 
 /// Dual-layer desktop secret vault implementing [`simmock_runner::SecretProvider`].
@@ -109,6 +165,9 @@ struct VaultState {
 pub struct KeyringVault {
     data_dir: PathBuf,
     mode: KeyringBackendMode,
+    os_backend: Arc<dyn OsKeychainBackend>,
+    /// Serializes OS keychain I/O (which may block on a modal prompt) WITHOUT holding `inner`.
+    os_io_lock: Arc<Mutex<()>>,
     inner: Arc<Mutex<VaultState>>,
 }
 
@@ -116,15 +175,29 @@ impl KeyringVault {
     /// Creates a [`KeyringVault`] rooted at `data_dir` with the specified backend mode.
     #[must_use]
     pub fn new(data_dir: PathBuf, mode: KeyringBackendMode) -> Self {
+        Self::with_os_backend(data_dir, mode, Arc::new(NativeOsKeychainBackend))
+    }
+
+    pub(crate) fn with_os_backend(
+        data_dir: PathBuf,
+        mode: KeyringBackendMode,
+        os_backend: Arc<dyn OsKeychainBackend>,
+    ) -> Self {
         let index = load_key_index(&data_dir.join(VAULT_INDEX_NAME)).unwrap_or_default();
         let fallback_active = mode == KeyringBackendMode::EncryptedFileOnly
             || data_dir.join(VAULT_FILE_NAME).exists();
         Self {
             data_dir,
             mode,
+            os_backend,
+            os_io_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(VaultState {
                 fallback_active,
                 index,
+                os_cache: HashMap::new(),
+                os_pending_auth: std::collections::HashSet::new(),
+                os_last_denied_at: None,
+                cache_epoch: 0,
             })),
         }
     }
@@ -162,17 +235,26 @@ impl KeyringVault {
     ) -> Result<bool, DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
-        let mut guard = self.lock_state()?;
-        let mut stored_in_os = false;
+        // Strict lock hierarchy: always os_io_lock -> state lock (inner). Never hold state lock across OS I/O.
+        let _io_guard = self.lock_os_io()?;
+        let slot = (scope.to_string(), key.to_string());
+        {
+            let mut guard = self.lock_state()?;
+            guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
+            guard.os_pending_auth.remove(&slot);
+        }
 
+        let mut stored_in_os = false;
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            if let Ok(entry) = keyring::Entry::new(&service, key) {
-                if entry.set_password(value).is_ok() {
-                    stored_in_os = true;
-                }
+            if self.os_backend.set_password(&service, key, value).is_ok() {
+                stored_in_os = true;
             }
         }
+
+        let mut guard = self.lock_state()?;
+        guard.os_pending_auth.remove(&slot);
+        guard.os_last_denied_at = None;
 
         if stored_in_os {
             // Remove any stale fallback copy for this entry if vault.enc exists.
@@ -189,7 +271,9 @@ impl KeyringVault {
             } else {
                 guard.fallback_active = false;
             }
+            guard.os_cache.insert(slot, Some(value.to_string()));
         } else {
+            guard.os_cache.insert(slot.clone(), None);
             guard.fallback_active = true;
             let mut store = self.load_encrypted_store()?;
             store
@@ -215,36 +299,42 @@ impl KeyringVault {
     pub fn delete_secret(&self, scope: &str, key: &str) -> Result<(), DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
-        let mut guard = self.lock_state()?;
+        let slot = (scope.to_string(), key.to_string());
+        let _io_guard = self.lock_os_io()?;
+        {
+            let mut guard = self.lock_state()?;
+            guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
+            guard.os_pending_auth.remove(&slot);
+            guard.os_cache.insert(slot.clone(), None);
+        }
 
         if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
             let service = format!("{SERVICE_PREFIX}:{scope}");
-            match keyring::Entry::new(&service, key) {
-                Ok(entry) => match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(err) => {
-                        if !guard.fallback_active {
-                            return Err(DesktopHostError::new(
-                                "desktop.keyring_delete_failed",
-                                format!("从系统钥匙串删除凭据失败：{err}"),
-                                format!(
-                                    "Failed to delete credential from OS keychain: {err}"
-                                ),
-                            ));
-                        }
-                    }
-                },
+            match self.os_backend.delete_password(&service, key) {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
                 Err(err) => {
-                    if !guard.fallback_active {
+                    let fallback_active = self
+                        .inner
+                        .lock()
+                        .map(|g| g.fallback_active)
+                        .unwrap_or(true);
+                    if !fallback_active {
+                        if let Ok(mut g) = self.inner.lock() {
+                            g.os_cache.insert(slot.clone(), None);
+                        }
                         return Err(DesktopHostError::new(
                             "desktop.keyring_delete_failed",
-                            format!("初始化系统钥匙串条目失败：{err}"),
-                            format!("Failed to access OS keychain entry: {err}"),
+                            format!("从系统钥匙串删除凭据失败：{err}"),
+                            format!("Failed to delete credential from OS keychain: {err}"),
                         ));
                     }
                 }
             }
         }
+
+        let mut guard = self.lock_state()?;
+        // Re-assert tombstone in case cache state changed while doing cleanup.
+        guard.os_cache.insert(slot.clone(), None);
 
         if self.vault_file_path().exists() {
             let mut store = self.load_encrypted_store()?;
@@ -269,6 +359,9 @@ impl KeyringVault {
         }
         self.save_key_index(&next_index)?;
         guard.index = next_index;
+
+        let slot = (scope.to_string(), key.to_string());
+        guard.os_cache.insert(slot, None);
 
         Ok(())
     }
@@ -324,34 +417,200 @@ impl KeyringVault {
     }
 
     /// Retrieves a raw secret value for internal runtime use only (never exposed via IPC).
+    #[cfg(test)]
     pub(crate) fn get_secret_raw(
         &self,
         scope: &str,
         key: &str,
     ) -> Result<Option<String>, DesktopHostError> {
+        self.get_secret_raw_with_policy(scope, key, true)
+    }
+
+    pub(crate) fn get_secret_raw_with_policy(
+        &self,
+        scope: &str,
+        key: &str,
+        allow_interaction: bool,
+    ) -> Result<Option<String>, DesktopHostError> {
+        // Explicit user actions bypass cooldown so a denied prompt can be immediately retried.
+        self.get_secret_raw_internal(scope, key, allow_interaction, true)
+    }
+
+    fn get_secret_raw_internal(
+        &self,
+        scope: &str,
+        key: &str,
+        allow_interaction: bool,
+        bypass_cooldown: bool,
+    ) -> Result<Option<String>, DesktopHostError> {
         validate_scope_and_key(scope, key)?;
 
-        let mut guard = self.lock_state()?;
+        let slot = (scope.to_string(), key.to_string());
+        let os_enabled = self.mode == KeyringBackendMode::OsWithEncryptedFallback;
 
-        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
-            let service = format!("{SERVICE_PREFIX}:{scope}");
-            match keyring::Entry::new(&service, key).and_then(|entry| entry.get_password()) {
-                Ok(secret) => return Ok(Some(secret)),
-                Err(keyring::Error::NoEntry) => {
-                    // Fall through to encrypted store in case this key was saved during fallback.
+        // Phase 1: fast check under state lock; never hold `inner` across OS keychain calls.
+        let epoch = {
+            let guard = self.lock_state()?;
+            if os_enabled {
+                if let Some(cached) = guard.os_cache.get(&slot) {
+                    return match cached {
+                        Some(val) => Ok(Some(val.clone())),
+                        None => self.read_fallback_secret(scope, key),
+                    };
                 }
-                Err(_) => {
-                    guard.fallback_active = true;
+                if !allow_interaction && guard.os_pending_auth.contains(&slot) {
+                    return self.read_fallback_secret(scope, key);
+                }
+                if allow_interaction && !bypass_cooldown {
+                    if let Some(denied_at) = guard.os_last_denied_at {
+                        if denied_at.elapsed() < PASSIVE_KEYCHAIN_DENIAL_COOLDOWN {
+                            return self.passive_denial_cooldown_error();
+                        }
+                    }
+                }
+            }
+            guard.cache_epoch
+        };
+
+        if os_enabled {
+            // Phase 2: serialize OS keychain access without blocking state readers.
+            let _io_guard = self.lock_os_io()?;
+            {
+                let guard = self.lock_state()?;
+                if let Some(cached) = guard.os_cache.get(&slot) {
+                    return match cached {
+                        Some(val) => Ok(Some(val.clone())),
+                        None => self.read_fallback_secret(scope, key),
+                    };
+                }
+                if !allow_interaction && guard.os_pending_auth.contains(&slot) {
+                    return self.read_fallback_secret(scope, key);
+                }
+                if allow_interaction && !bypass_cooldown {
+                    if let Some(denied_at) = guard.os_last_denied_at {
+                        if denied_at.elapsed() < PASSIVE_KEYCHAIN_DENIAL_COOLDOWN {
+                            return self.passive_denial_cooldown_error();
+                        }
+                    }
+                }
+            }
+
+            let service = format!("{SERVICE_PREFIX}:{scope}");
+            let os_result = self.os_backend.get_password(&service, key, allow_interaction);
+
+            match os_result {
+                Ok(secret) => {
+                    let mut guard = self.lock_state()?;
+                    guard.os_pending_auth.remove(&slot);
+                    guard.os_last_denied_at = None;
+                    if guard.cache_epoch == epoch {
+                        guard.os_cache.insert(slot.clone(), Some(secret.clone()));
+                        return Ok(Some(secret));
+                    }
+                    let guard = self.lock_state()?;
+                    return self.resolve_after_concurrent_mutation(scope, key, &guard);
+                }
+                Err(keyring::Error::NoEntry) => {
+                    let mut guard = self.lock_state()?;
+                    guard.os_pending_auth.remove(&slot);
+                    if guard.cache_epoch == epoch {
+                        guard.os_cache.insert(slot.clone(), None);
+                    }
+                }
+                Err(err) => {
+                    let mut guard = self.lock_state()?;
+                    guard.os_pending_auth.insert(slot.clone());
+                    if allow_interaction {
+                        guard.os_last_denied_at = Some(Instant::now());
+                    }
+                    if !allow_interaction {
+                        // Background / non-interactive read: never trip circuit breaker or fallback flag,
+                        // never prompt. Mark as pending user authorization so auto tasks stop retrying it.
+                        guard.os_pending_auth.insert(slot.clone());
+                        return self.read_fallback_secret(scope, key);
+                    }
+                    // Interactive read failed (user clicked Deny / Cancel, or keychain locked):
+                    // do NOT mark fallback as active (data was not written there) and allow user to retry.
+                    let code_hint = format!("{err}");
+                    if is_keychain_auth_denied_error(&err) {
+                        let detail = keyring_error_detail(&err);
+                        drop(guard);
+                        return Err(DesktopHostError::new(
+                            "desktop.keyring_access_denied",
+                            format!("未获得系统钥匙串授权（{detail}）。本次云端操作已取消，本地 Mock 与本地调试不受影响；你可以稍后重试。"),
+                            {
+                            let reason_en = match detail.as_str() {
+                                "已取消" => "canceled",
+                                "已拒绝" => "denied",
+                                "当前不允许交互授权" => "interaction not allowed",
+                                _ => "denied",
+                            };
+                            format!("OS keychain access was {reason_en} by the user. This operation was skipped; local Mock and local debugging are unaffected. You can retry anytime.")
+                        },
+                        ));
+                    }
+                    if code_hint.contains("errSecInteractionNotAllowed") || err_is_interaction_not_allowed(&err) {
+                        drop(guard);
+                        return Err(DesktopHostError::new(
+                            "desktop.keyring_access_denied",
+                            "当前环境不允许弹出钥匙串授权窗口。请在解锁的桌面会话中重试，或检查钥匙串锁定状态。".to_string(),
+                            "Keychain prompt is not allowed in the current session. Retry in an unlocked desktop session or check keychain lock state.".to_string(),
+                        ));
+                    }
+                    drop(guard);
+                    return Err(DesktopHostError::new(
+                        "desktop.keyring_access_failed",
+                        format!("读取系统钥匙串失败：{code_hint}。本地功能不受影响，可稍后重试。"),
+                        format!("Failed to read OS keychain: {code_hint}. Local features are unaffected; please try again later."),
+                    ));
                 }
             }
         }
 
+        self.read_fallback_secret(scope, key)
+    }
+
+    fn passive_denial_cooldown_error(&self) -> Result<Option<String>, DesktopHostError> {
+        Err(DesktopHostError::new(
+            "desktop.keyring_access_denied",
+            "刚才系统钥匙串授权未通过，为避免频繁弹窗，30 秒内暂不重复请求钥匙串（本地 Mock 与本地调试不受影响）；如需立即重试请点击「刷新」或重新登录。".to_string(),
+            "Recent OS keychain authorization was not granted; pausing keychain prompts for 30s to avoid repeated dialogs (local Mock and local debugging are unaffected). Click Refresh or sign in to retry immediately.".to_string(),
+        ))
+    }
+
+    fn lock_os_io(&self) -> Result<std::sync::MutexGuard<'_, ()>, DesktopHostError> {
+        self.os_io_lock.lock().map_err(|_| {
+            DesktopHostError::internal(
+                "凭据库 OS IO 锁已损坏",
+                "Credential vault OS I/O lock was poisoned",
+            )
+        })
+    }
+
+    fn read_fallback_secret(
+        &self,
+        scope: &str,
+        key: &str,
+    ) -> Result<Option<String>, DesktopHostError> {
         if !self.vault_file_path().exists() {
             return Ok(None);
         }
-
         let store = self.load_encrypted_store()?;
         Ok(store.get(scope).and_then(|bucket| bucket.get(key)).cloned())
+    }
+
+    fn resolve_after_concurrent_mutation(
+        &self,
+        scope: &str,
+        key: &str,
+        guard: &VaultState,
+    ) -> Result<Option<String>, DesktopHostError> {
+        if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
+            if let Some(cached) = guard.os_cache.get(&(scope.to_string(), key.to_string())) {
+                return Ok(cached.clone());
+            }
+        }
+        self.read_fallback_secret(scope, key)
     }
 
     /// Resolves a structured `secret_ref` across supported reference schemes:
@@ -359,6 +618,49 @@ impl KeyringVault {
     /// - `env://<project>/<env>/<key>` (mapping to `env:<project>:<env>`, fallback `simmock:<project>:<env>`)
     /// - `<scope>/<key>` or `<scope>:<key>` (splitting on the last `/` or `:`)
     pub fn resolve_secret_ref(&self, secret_ref: &str) -> Result<Option<String>, DesktopHostError> {
+        self.resolve_secret_ref_with_policy(secret_ref, true)
+    }
+
+    /// Resolves a server profile token with explicit interaction policy:
+    /// - `allow_interaction = false` (background/auto refresh): returns `Ok(None)` if not already
+    ///   cached and would require keychain approval; never prompts and never touches OS keychain twice.
+    /// - `allow_interaction = true` (user-initiated action): queries OS keychain if needed (at most once,
+    ///   cached on success) and returns `desktop.keyring_access_denied` on user deny/cancel so callers
+    ///   can surface a clear bilingual fallback notice without signing out or blocking retry.
+    pub(crate) fn resolve_server_profile_token_for_user(
+        &self,
+        profile_id: &str,
+        allow_interaction: bool,
+    ) -> Result<Option<String>, DesktopHostError> {
+        let (_, key) = server_profile_slot(profile_id)?;
+        self.get_secret_raw_with_policy("server-profile", &key, allow_interaction)
+    }
+
+    pub(crate) fn resolve_secret_ref_passive(
+        &self,
+        secret_ref: &str,
+    ) -> Result<Option<String>, DesktopHostError> {
+        let trimmed = secret_ref.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(DesktopHostError::invalid_input(
+                "凭据引用不能为空且不能包含控制字符",
+                "Secret reference must be non-empty and contain no control characters",
+            ));
+        }
+        let candidates = parse_secret_ref_candidates(trimmed)?;
+        for (scope, key) in candidates {
+            if let Some(val) = self.get_secret_raw_internal(&scope, &key, true, false)? {
+                return Ok(Some(val));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn resolve_secret_ref_with_policy(
+        &self,
+        secret_ref: &str,
+        allow_interaction: bool,
+    ) -> Result<Option<String>, DesktopHostError> {
         let trimmed = secret_ref.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
             return Err(DesktopHostError::invalid_input(
@@ -369,7 +671,7 @@ impl KeyringVault {
 
         let candidates = parse_secret_ref_candidates(trimmed)?;
         for (scope, key) in candidates {
-            if let Some(val) = self.get_secret_raw(&scope, &key)? {
+            if let Some(val) = self.get_secret_raw_with_policy(&scope, &key, allow_interaction)? {
                 return Ok(Some(val));
             }
         }
@@ -602,14 +904,67 @@ impl KeyringVault {
 #[async_trait::async_trait]
 impl SecretProvider for KeyringVault {
     async fn get_secret(&self, secret_ref: &str) -> Result<Option<String>, BilingualError> {
+        // Fast path: resolve purely from session cache without spawning a blocking thread.
+        {
+            let trimmed = secret_ref.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                if let Ok(candidates) = parse_secret_ref_candidates(trimmed) {
+                    if let Ok(guard) = self.inner.lock() {
+                        let mut all_cached = true;
+                        let fallback_file_exists = self.vault_file_path().exists();
+                        for (scope, key) in &candidates {
+                            let slot = (scope.clone(), key.clone());
+                            if let Some(Some(val)) = guard.os_cache.get(&slot) {
+                                return Ok(Some(val.clone()));
+                            }
+                            let os_known_miss_or_empty = match self.mode {
+                                KeyringBackendMode::EncryptedFileOnly => true,
+                                KeyringBackendMode::OsWithEncryptedFallback => {
+                                    matches!(guard.os_cache.get(&slot), Some(None))
+                                        || guard.os_pending_auth.contains(&slot)
+                                }
+                            };
+                            if !(os_known_miss_or_empty && !fallback_file_exists) {
+                                all_cached = false;
+                                break;
+                            }
+                        }
+                        if all_cached {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+
         match self.mode {
             KeyringBackendMode::EncryptedFileOnly => self
-                .resolve_secret_ref(secret_ref)
+                .resolve_secret_ref_passive(secret_ref)
                 .map_err(BilingualError::from),
             KeyringBackendMode::OsWithEncryptedFallback => {
+                // If all candidates are marked pending-auth and fallback file does not exist, return None immediately
+                // without even spawning a thread (passive lookups never prompt for pending-auth slots).
+                {
+                    if let Ok(candidates) = parse_secret_ref_candidates(secret_ref.trim()) {
+                        if !candidates.is_empty() {
+                            if let Ok(guard) = self.inner.lock() {
+                                let fb_exists = self.vault_file_path().exists();
+                                let all_skippable = !fb_exists
+                                    && candidates.iter().all(|(s, k)| {
+                                        let slot = (s.clone(), k.clone());
+                                        guard.os_cache.get(&slot).is_some_and(|v| v.is_none())
+                                            || guard.os_pending_auth.contains(&slot)
+                                    });
+                                if all_skippable {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                }
                 let vault = self.clone();
                 let owned_ref = secret_ref.to_string();
-                tokio::task::spawn_blocking(move || vault.resolve_secret_ref(&owned_ref))
+                tokio::task::spawn_blocking(move || vault.resolve_secret_ref_passive(&owned_ref))
                     .await
                     .map_err(|err| {
                         BilingualError::new(
@@ -622,6 +977,63 @@ impl SecretProvider for KeyringVault {
             }
         }
     }
+}
+
+
+fn is_keychain_auth_denied_error(err: &keyring::Error) -> bool {
+    if err_is_user_canceled(err) || err_is_auth_failed(err) || err_is_interaction_not_allowed(err) {
+        return true;
+    }
+    matches!(err, keyring::Error::NoStorageAccess(_))
+}
+
+fn keyring_os_code(err: &keyring::Error) -> Option<i32> {
+    let boxed: &dyn std::error::Error = match err {
+        keyring::Error::PlatformFailure(e) | keyring::Error::NoStorageAccess(e) => e.as_ref(),
+        _ => return None,
+    };
+    boxed
+        .downcast_ref::<security_framework::base::Error>()
+        .map(|e| e.code())
+}
+
+fn err_is_user_canceled(err: &keyring::Error) -> bool {
+    keyring_os_code(err) == Some(-128) || format!("{err}").to_lowercase().contains("cancel")
+}
+
+fn err_is_auth_failed(err: &keyring::Error) -> bool {
+    matches!(keyring_os_code(err), Some(-25293))
+}
+
+fn err_is_interaction_not_allowed(err: &keyring::Error) -> bool {
+    matches!(keyring_os_code(err), Some(-25308))
+}
+
+fn keyring_error_detail(err: &keyring::Error) -> String {
+    match keyring_os_code(err) {
+        Some(-128) => "已取消".to_string(),
+        Some(-25293) => "已拒绝".to_string(),
+        Some(-25308) => "当前不允许交互授权".to_string(),
+        _ => {
+            let s = err.to_string();
+            if s.contains("cancel") || s.contains("Canceled") {
+                "已取消".to_string()
+            } else if s.to_lowercase().contains("denied") || s.contains("PermissionDenied") || s.to_lowercase().contains("declined") {
+                "已拒绝".to_string()
+            } else {
+                sanitize_detail(&s)
+            }
+        }
+    }
+}
+
+fn sanitize_detail(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    cleaned
 }
 
 fn validate_scope_and_key(scope: &str, key: &str) -> Result<(), DesktopHostError> {
@@ -1139,5 +1551,464 @@ mod tests {
             env_slot("staging", "SECRET_KEY").expect("env slot"),
             ("env/staging".to_string(), "SECRET_KEY".to_string())
         );
+    }
+    struct FakeKeychain {
+        entries: std::sync::Mutex<BTreeMap<(String, String), String>>,
+        get_calls: std::sync::atomic::AtomicUsize,
+        interactive_get_calls: std::sync::atomic::AtomicUsize,
+        deny_access: std::sync::atomic::AtomicBool,
+        deny_noninteractive_only: std::sync::atomic::AtomicBool,
+        deny_next_interactive_once: std::sync::atomic::AtomicBool,
+        get_delay_ms: u64,
+    }
+
+    impl FakeKeychain {
+        fn new() -> Self {
+            Self {
+                entries: std::sync::Mutex::new(BTreeMap::new()),
+                get_calls: std::sync::atomic::AtomicUsize::new(0),
+                interactive_get_calls: std::sync::atomic::AtomicUsize::new(0),
+                deny_access: std::sync::atomic::AtomicBool::new(false),
+                deny_noninteractive_only: std::sync::atomic::AtomicBool::new(false),
+                deny_next_interactive_once: std::sync::atomic::AtomicBool::new(false),
+                get_delay_ms: 0,
+            }
+        }
+
+        fn with_delay(mut self, ms: u64) -> Self {
+            self.get_delay_ms = ms;
+            self
+        }
+
+        fn seed(&self, service: &str, key: &str, value: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((service.to_string(), key.to_string()), value.to_string());
+        }
+
+        fn get_calls(&self) -> usize {
+            self.get_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn interactive_get_calls(&self) -> usize {
+            self.interactive_get_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl OsKeychainBackend for FakeKeychain {
+        fn get_password(
+            &self,
+            service: &str,
+            key: &str,
+            allow_interaction: bool,
+        ) -> keyring::Result<String> {
+            self.get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if allow_interaction {
+                self.interactive_get_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.get_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.get_delay_ms));
+            }
+            if self.deny_access.load(std::sync::atomic::Ordering::SeqCst)
+                || (!allow_interaction && self.deny_noninteractive_only.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return Err(keyring::Error::NoStorageAccess(Box::new(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "user denied"),
+                )));
+            }
+            if allow_interaction
+                && self
+                    .deny_next_interactive_once
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(keyring::Error::PlatformFailure(Box::new(
+                    std::io::Error::new(std::io::ErrorKind::Interrupted, "errSecUserCanceled"),
+                )));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .get(&(service.to_string(), key.to_string()))
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+
+        fn set_password(&self, service: &str, key: &str, value: &str) -> keyring::Result<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((service.to_string(), key.to_string()), value.to_string());
+            Ok(())
+        }
+
+        fn delete_password(&self, service: &str, key: &str) -> keyring::Result<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_string(), key.to_string()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn os_keychain_secret_is_fetched_only_once_per_session() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "smu_token_once");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        for _ in 0..10 {
+            let val = vault
+                .resolve_secret_ref("server-profile/p1")
+                .unwrap()
+                .unwrap();
+            assert_eq!(val, "smu_token_once");
+        }
+        assert_eq!(
+            fake.get_calls(),
+            1,
+            "repeated resolves must hit memory cache instead of OS keychain"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_secret_lookups_coalesce_to_single_os_read() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new().with_delay(50));
+        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "smu_concurrent");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let v = vault.clone();
+            handles.push(tokio::spawn(async move {
+                v.resolve_secret_ref("server-profile/p1").unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), Some("smu_concurrent".to_string()));
+        }
+        assert_eq!(
+            fake.get_calls(),
+            1,
+            "concurrent lookups must share one in-flight OS keychain read"
+        );
+    }
+
+    #[test]
+    fn non_interactive_denial_never_prompts_and_never_poisons_fallback_state() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.deny_access.store(true, std::sync::atomic::Ordering::SeqCst);
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        // Background (non-interactive) lookups must never prompt and must quietly return None.
+        assert_eq!(
+            vault.resolve_secret_ref_with_policy("server-profile/missing", false).unwrap(),
+            None
+        );
+        assert_eq!(fake.interactive_get_calls(), 0);
+        for scope_key in [
+            ("env/dev", "API_KEY"),
+            ("bank-set/global", "TOKEN"),
+            ("bank-ds/pg", "password"),
+            ("refs", "custom-ref"),
+        ] {
+            assert_eq!(
+                vault.get_secret_raw_with_policy(scope_key.0, scope_key.1, false).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            fake.interactive_get_calls(),
+            0,
+            "non-interactive lookups must never trigger an interactive keychain prompt"
+        );
+        assert!(!vault.is_fallback_active());
+
+        // Interactive lookups that the user denies return a clear bilingual error and do NOT fall through
+        // to other candidates (so one click never pops multiple keychain dialogs).
+        let err = vault.resolve_secret_ref("server-profile/missing").unwrap_err();
+        assert_eq!(err.code, "desktop.keyring_access_denied");
+        assert!(!vault.is_fallback_active());
+    }
+
+    #[test]
+    fn multi_candidate_ref_stops_probing_os_after_first_denial() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.deny_access.store(true, std::sync::atomic::Ordering::SeqCst);
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        let err = vault
+            .resolve_secret_ref("env://checkout/dev/API_KEY")
+            .expect_err("interactive denial must surface explicit error");
+        assert_eq!(err.code, "desktop.keyring_access_denied");
+        assert_eq!(
+            fake.get_calls(),
+            1,
+            "candidate fallback list must stop immediately after first interactive denial"
+        );
+        assert_eq!(fake.interactive_get_calls(), 1);
+    }
+
+    #[test]
+    fn missing_secret_is_negative_cached_and_set_recovers_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "old-token");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        assert_eq!(vault.resolve_secret_ref("server-profile/never-set").unwrap(), None);
+        let calls_after_first_miss = fake.get_calls();
+        assert!(calls_after_first_miss >= 1);
+        for _ in 0..5 {
+            assert_eq!(vault.resolve_secret_ref("server-profile/never-set").unwrap(), None);
+        }
+        assert_eq!(
+            fake.get_calls(),
+            calls_after_first_miss,
+            "missing secret candidates must be negative cached"
+        );
+
+        fake.deny_access.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = vault.resolve_secret_ref("server-profile/p1").unwrap_err();
+        assert_eq!(err.code, "desktop.keyring_access_denied");
+
+        let saved = vault.set_server_profile_token("p1", "fresh-token").unwrap();
+        assert_eq!(saved, "server-profile/p1");
+        assert!(!vault.is_fallback_active());
+        let calls_before_read = fake.get_calls();
+        assert_eq!(
+            vault.resolve_secret_ref("server-profile/p1").unwrap(),
+            Some("fresh-token".to_string())
+        );
+        assert_eq!(fake.get_calls(), calls_before_read, "write-through populates cache without OS re-read");
+    }
+
+    #[test]
+    fn has_secret_and_cache_hits_do_not_block_while_keychain_prompt_is_open() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new().with_delay(300));
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+        fake.get_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        // Register index + cache via set_secret, then clear cache for p1 to simulate cold OS entry.
+        vault.set_secret("server-profile", "p2", "tok2").unwrap();
+        vault.set_secret("server-profile", "p1", "tok1").unwrap();
+        {
+            let mut guard = vault.lock_state().unwrap();
+            guard.os_cache.remove(&("server-profile".to_string(), "p1".to_string()));
+        }
+        fake.get_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            vault.get_secret_raw("server-profile", "p2").unwrap(),
+            Some("tok2".to_string())
+        );
+
+        let v2 = vault.clone();
+        let reader = std::thread::spawn(move || v2.get_secret_raw("server-profile", "p1").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let start = std::time::Instant::now();
+        assert!(vault.has_secret("server-profile", "p2"));
+        assert_eq!(
+            vault.get_secret_raw("server-profile", "p2").unwrap(),
+            Some("tok2".to_string())
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(120),
+            "cached reads and index queries must not block behind a pending keychain dialog"
+        );
+        assert_eq!(reader.join().unwrap(), Some("tok1".to_string()));
+    }
+
+    #[test]
+    fn logout_during_slow_keychain_read_prevents_stale_token_resurrection() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new().with_delay(300));
+        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "tok-before-logout");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        let v2 = vault.clone();
+        let reader = std::thread::spawn(move || v2.get_secret_raw("server-profile", "p1").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // User logs out while OS read is still pending.
+        vault.delete_server_profile_token("p1").unwrap();
+
+        // join() ensures the in-flight reader finished BEFORE delete_secret completed (since delete
+        // takes the OS I/O lock after the reader). Subsequent reads must see the tombstone, never stale token.
+        let _ = reader.join().unwrap();
+        assert_eq!(
+            vault.get_secret_raw("server-profile", "p1").unwrap(),
+            None,
+            "deleted token must remain evicted from cache after logout completes"
+        );
+    }
+    #[test]
+    fn non_interactive_background_miss_does_not_block_later_user_authorized_read() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "tok-noninteractive");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        // Simulate non-interactive backend behavior when ACL would prompt:
+        // FakeKeychain tracks allow_interaction; enforce non-interactive errors via deny_noninteractive flag.
+        fake.deny_noninteractive_only.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let val_noninteractive = vault
+            .resolve_secret_ref_with_policy("server-profile/p1", false)
+            .unwrap();
+        assert_eq!(
+            val_noninteractive, None,
+            "non-interactive lookup must return None without prompting"
+        );
+        assert_eq!(
+            fake.interactive_get_calls(),
+            0,
+            "non-interactive lookup must never allow interaction"
+        );
+
+        // User explicitly triggers interactive action (clicks Refresh): must be allowed to read & cache!
+        let val_interactive = vault
+            .resolve_secret_ref_with_policy("server-profile/p1", true)
+            .unwrap();
+        assert_eq!(val_interactive, Some("tok-noninteractive".to_string()));
+        assert_eq!(fake.interactive_get_calls(), 1);
+
+        // Subsequent auto refreshes (even non-interactive) must hit memory cache, zero OS calls.
+        for _ in 0..5 {
+            assert_eq!(
+                vault.resolve_secret_ref_with_policy("server-profile/p1", false).unwrap(),
+                Some("tok-noninteractive".to_string())
+            );
+        }
+        assert_eq!(fake.interactive_get_calls(), 1, "cached reads must not touch OS keychain");
+    }
+    #[test]
+    fn interactive_denial_returns_dedicated_error_and_allows_user_retry() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.seed("dev.mengdeck.desktop:server-profile", "p1", "real-server-token");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        // User clicks Refresh and presses Deny/Cancel once:
+        fake.deny_next_interactive_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let denied_err = vault
+            .resolve_server_profile_token_for_user("p1", true)
+            .expect_err("user denial must surface explicit bilingual error, not Ok(None)");
+        assert_eq!(denied_err.code, "desktop.keyring_access_denied");
+        assert!(denied_err.message_zh.contains("拒绝") || denied_err.message_zh.contains("取消"));
+        assert!(denied_err.message_en.to_lowercase().contains("denied") || denied_err.message_en.to_lowercase().contains("cancel"));
+        assert!(!vault.is_fallback_active(), "denial must NOT mark encrypted fallback as active");
+
+        // Non-interactive auto refresh in between must NOT prompt and must NOT hard-fail with denial:
+        let auto_res = vault.resolve_server_profile_token_for_user("p1", false);
+        assert_eq!(auto_res.unwrap(), None, "non-interactive auto lookup when uncached returns None without prompting");
+        assert_eq!(fake.interactive_get_calls(), 1, "auto non-interactive lookup must not trigger any interactive prompt");
+
+        // User retries by clicking again -> OS prompt is allowed again and succeeds!
+        let retried = vault
+            .resolve_server_profile_token_for_user("p1", true)
+            .expect("retry after denial must succeed");
+        assert_eq!(retried.as_deref(), Some("real-server-token"));
+        assert_eq!(fake.interactive_get_calls(), 2);
+
+        // Once cached in memory, subsequent auto or manual calls never touch OS keychain again.
+        for _ in 0..5 {
+            assert_eq!(
+                vault.resolve_server_profile_token_for_user("p1", false).unwrap(),
+                Some("real-server-token".to_string())
+            );
+        }
+        assert_eq!(fake.interactive_get_calls(), 2);
+    }
+    #[test]
+    fn passive_lookups_throttled_after_denial_but_manual_user_retry_bypasses_cooldown() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeKeychain::new());
+        fake.seed("dev.mengdeck.desktop:bank-set/global", "API_KEY", "secret-val");
+        fake.seed("dev.mengdeck.desktop:refs", "bank-set/global/API_KEY", "fallback-ref-val");
+        let vault = KeyringVault::with_os_backend(
+            dir.path().to_path_buf(),
+            KeyringBackendMode::OsWithEncryptedFallback,
+            fake.clone(),
+        );
+
+        // 1. Passive runtime lookup (e.g. Mock gateway step) gets denied by user:
+        fake.deny_next_interactive_once.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err1 = vault
+            .resolve_secret_ref_passive("keychain://simmock/bank-set/global/API_KEY")
+            .unwrap_err();
+        assert_eq!(err1.code, "desktop.keyring_access_denied");
+        assert_eq!(
+            fake.get_calls(),
+            1,
+            "after passive denial, must NOT keep probing fallback candidate `refs` and trigger a 2nd prompt"
+        );
+
+        // 2. Within cooldown, passive lookups return explicit cooldown notice with ZERO OS calls:
+        for _ in 0..10 {
+            let err_n = vault
+                .resolve_secret_ref_passive("keychain://simmock/bank-set/global/API_KEY")
+                .unwrap_err();
+            assert_eq!(err_n.code, "desktop.keyring_access_denied");
+        }
+        assert_eq!(fake.get_calls(), 1, "cooldown window must suppress passive OS keychain calls");
+
+        // 3. Explicit manual user refresh bypasses cooldown immediately:
+        let manual = vault
+            .resolve_secret_ref_with_policy("keychain://simmock/bank-set/global/API_KEY", true)
+            .unwrap();
+        assert_eq!(manual.as_deref(), Some("secret-val"));
+        assert_eq!(fake.get_calls(), 2);
+
+        // 4. After success, cache serves everything without OS access:
+        assert_eq!(
+            vault.resolve_secret_ref_passive("keychain://simmock/bank-set/global/API_KEY").unwrap(),
+            Some("secret-val".to_string())
+        );
+        assert_eq!(fake.get_calls(), 2);
     }
 }

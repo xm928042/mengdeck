@@ -3,7 +3,7 @@
 > **功能标识**：`capture-color-marks-and-filter`  
 > **创建日期**：`2026-12-25`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（仅前端内存态，零 Rust / SQLite / 跨仓改动）  
+> **涉及仓库**：`mengdeck`（仅前端内存态，零 Rust / SQLite / 跨仓改动）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -69,7 +69,7 @@ flowchart TD
 | `FR-05` | 顶部按色过滤、多选批量操作与一键清空标记 | 过滤栏方法下拉后提供 6 个色点多选筛选按钮（OR 语义）与「已标记」快速筛选按钮；点击色点且当前为「已标记」时自动关闭「已标记」以避免语义混淆，切为「已标记」时自动清空具体色点；左侧域名树保持展示所有可见域名；点击「重置」清空 `colors` 与 `onlyMarked`。色标筛选组末尾提供常驻「清空标记」按钮（显示当前标记总数 `colorMarkCount`，无标记时禁用）；抓包行、域名树及列表空白区右键菜单同步提供「清空全部颜色标记」入口。抓包列表支持 `Shift+点击` 连续范围选、`Ctrl/Cmd+点击` 离散增删选、`Shift+↑/↓` 键盘扩选、`Ctrl/Cmd+A` 全选当前筛选结果、`Delete/Backspace` 批量删除与 `Esc` 取消多选；多选后通过右键菜单（右键已选行保持多选）与快捷键对当前可见已选集合执行批量标色/清除独立标记、批量导出 HAR 与批量删除（支持撤销/重做），不展示顶部多选提示条。左侧域名树同样支持 `Shift+点击` 连续范围选与 `Ctrl/Cmd+点击` 离散多选（联合过滤右侧抓包列表），右键多选域名时可批量标色/清除域名标记（接入统一撤销重做）、批量隐藏噪音域名与单步可撤销批量删除全部记录。 |
 | `FR-06` | 生命周期、撤销/重做与内存清理 | 颜色映射仅存于 `useCaptureStore` 响应式内存（`hostColors`、`entryColors`），客户端重启自动失效。全部颜色标记动作（单域名标色/清除、单条行标色/清除、多选批量标色/清除、一键清空全部标记）均接入抓包统一撤销/重做时间线（`⌘Z`/`Ctrl+Z`、`⇧⌘Z`/`Ctrl+Shift+Z`、顶部菜单栏与命令面板），并与后端删除/清空操作按时间顺序交错；无变化 no-op 不入栈；撤销一键清空标记同步恢复按色筛选与「已标记」状态。`deleteEntries(ids)` 清理对应 `entryColors`；`deleteEntriesByHost(host)` 清理该域名 `hostColors` 与旗下全部 `entryColors`；`clearEntries()` 清空两张映射表并复位过滤；`flushBatchQueue()` 热窗裁剪时移除已被淘汰 `id` 的 `entryColors`；`clearAllColorMarks()` 一键清空两张映射表与颜色筛选并返回清空总数（> 0 时提示可撤销 Toast）。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - **入口位置**：
   - 左侧域名树节点右键菜单顶部内联色点条；
   - 右侧抓包表格行右键菜单顶部内联色点条；
@@ -90,7 +90,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 本期不涉及。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯前端内存结构**：
   - `captureHelpers.ts`：`CAPTURE_COLOR_MARKS`、`CaptureColorMark`、`CaptureColorState`、`normalizeCaptureHostKey`、`resolveEntryColorMark`，以及扩展 `CaptureClientFilter`（新增 `colors: CaptureColorMark[]`、`onlyMarked: boolean`）。
   - `stores/capture.ts`：`hostColors`、`entryColors` 两个 `ref<Record<string, CaptureColorMark>>({})` 响应式字典与对应 getter/setter/filter/cleanup 方法。
@@ -140,7 +140,7 @@ flowchart TD
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **交付顺序**：仅 `simmock-desktop/frontend` 与 `simmock-desktop/docs` 单仓交付。
+- **交付顺序**：仅 `mengdeck/frontend` 与 `mengdeck/docs` 单仓交付。
 - **已知风险与缓解措施**：
   - *虚拟行改色不刷新* → 在 `cap-row` `v-memo` 数组中加入有效颜色值；
   - *选中/挂起行遮盖颜色* → 在 `.col-host` 前保留紧凑圆点，并调整 CSS 声明顺序保证状态边框优先；

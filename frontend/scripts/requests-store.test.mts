@@ -68,9 +68,9 @@ test('requests store CRUD, directory rename/delete, copyFromMockApis, and persis
   req.url = 'https://api.example.com/v1/invoices'
   assert.ok(requests.upsertRequest(req))
   assert.equal(requests.isDirty, true)
-  assert.equal(workspace.requestsDirty, true)
+  assert.equal(workspace.requestsDirty, false)
   assert.equal(workspace.apisDirty, false)
-  assert.equal(workspace.hasUnsavedChanges, true)
+  assert.equal(workspace.hasUnsavedChanges, false)
 
   const copy = requests.duplicateRequest(req.id)
   assert.ok(copy)
@@ -143,7 +143,7 @@ test('requests store moveRequest, moveDirectory, custom order round-trip, and re
   // Save & verify custom non-alphabetical order round-trips
   const savedSnap = await requests.saveRequests()
   assert.ok(savedSnap)
-  assert.deepEqual(savedSnap.request_directories, ['zeta', 'zeta/alpha', 'zeta/alpha/sub'])
+  assert.deepEqual(savedSnap.directories, ['zeta', 'zeta/alpha', 'zeta/alpha/sub'])
 })
 
 test('requests store materializeRootDirectory, moveRootDirectory, deleteDirectoryWithRequests, and deleteRootRequests', async () => {
@@ -233,7 +233,7 @@ test('requests store persistTreeStructure decouples tree auto-save from unsaved 
   assert.equal(await requests.persistTreeStructure(), true)
   assert.equal(requests.isDirty, false)
   assert.equal(
-    workspace.snapshot?.requests.find((r) => r.id === baseReq.id)?.name,
+    requests.personalRequests.find((r) => r.id === baseReq.id)?.name,
     'List Orders',
   )
 
@@ -261,14 +261,14 @@ test('requests store persistTreeStructure decouples tree auto-save from unsaved 
   assert.equal(await requests.persistTreeStructure(), true)
 
   // Persisted snapshot has moved baseReq in billing with OLD url & NO secret header
-  const diskBase = workspace.snapshot?.requests.find((r) => r.id === baseReq.id)
+  const diskBase = requests.personalRequests.find((r) => r.id === baseReq.id)
   assert.ok(diskBase)
   assert.equal(diskBase.directory_path, 'billing')
   assert.equal(diskBase.url, 'https://api.example.com/orders')
   assert.equal(diskBase.headers.length, 0)
   // Brand-new unsaved draft was NOT written to disk
   assert.equal(
-    workspace.snapshot?.requests.some((r) => r.id === unsavedNew.id),
+    requests.personalRequests.some((r) => r.id === unsavedNew.id),
     false,
   )
   // Yet both unsaved edits remain intact in memory and isDirty stays true
@@ -322,7 +322,7 @@ test('requests store secret rejection keeps draft intact and isolates dirty stat
   const list = await workspace.refreshWorkspaces()
   await workspace.selectWorkspace(list[0].record.id)
 
-  // 1. Dirty both project (`apisDirty`) and requests (`requestsDirty`)
+  // 1. Dirty both Mock project (`apisDirty`) and personal requests (`requests.isDirty`)
   workspace.mutateDraftProject((proj) => {
     proj.project.description = 'Unsaved mock edit'
   })
@@ -334,7 +334,8 @@ test('requests store secret rejection keeps draft intact and isolates dirty stat
   requests.upsertRequest(cleanReq)
 
   assert.equal(workspace.apisDirty, true)
-  assert.equal(workspace.requestsDirty, true)
+  assert.equal(requests.isDirty, true)
+  assert.equal(workspace.requestsDirty, false)
 
   // Saving requests must NOT clear workspace.apisDirty or clobber draftProject edits
   const afterReqSave = await requests.saveRequests()
@@ -348,12 +349,11 @@ test('requests store secret rejection keeps draft intact and isolates dirty stat
   const secondReq = requests.createDefaultSavedRequest('graphql', 'orders')
   secondReq.name = 'Second GQL Req'
   requests.upsertRequest(secondReq)
-  assert.equal(workspace.requestsDirty, true)
+  assert.equal(requests.isDirty, true)
 
   const afterProjSave = await workspace.saveWorkspace()
   assert.ok(afterProjSave)
   assert.equal(workspace.apisDirty, false)
-  assert.equal(workspace.requestsDirty, true)
   assert.equal(requests.isDirty, true)
   assert.equal(requests.activeRequests.length, 2)
 
@@ -371,49 +371,25 @@ test('requests store secret rejection keeps draft intact and isolates dirty stat
   assert.equal(requests.lastError?.code, 'desktop.request_secret_plaintext_forbidden')
   assert.equal(isSecretLeakError(requests.lastError), true)
   assert.equal(requests.isDirty, true)
-  assert.equal(workspace.requestsDirty, true)
   assert.ok(requests.activeRequests.some((r) => r.id === leakyReq.id))
 })
 
-test('external workspace reload protects unsaved requestsDirty edits and refreshes clean requests without clobbering apisDirty', async () => {
+test('external Mock project reload never wipes or clobbers local personal requests drafts', async () => {
   const { workspace, requests, setRemoteNameOverride } = setupStores()
   const list = await workspace.refreshWorkspaces()
   const wsId = list[0].record.id
   await workspace.selectWorkspace(wsId)
 
-  // Dirty requests only
+  // Dirty personal requests only
   const draftReq = requests.createDefaultSavedRequest('http')
   draftReq.name = 'Unsaved Request'
   requests.upsertRequest(draftReq)
-  assert.equal(workspace.requestsDirty, true)
+  assert.equal(requests.isDirty, true)
+  assert.equal(workspace.requestsDirty, false)
   assert.equal(workspace.apisDirty, false)
 
-  // External change inside requests/ while requestsDirty === true must trigger conflict banner
-  await workspace.handleExternalWorkspaceChanged({
-    workspace_id: wsId,
-    root_path: '/demo/simmock-demo',
-    changed_relative_paths: ['requests/collection.json'],
-    parse_errors: [],
-    mock_reloaded: false,
-    reloaded_at_utc: new Date().toISOString(),
-    reload_error: null,
-  })
-  assert.ok(workspace.externalChangeConflict)
-  assert.equal(requests.activeRequests.length, 1)
-
-  // Accept reload clears conflict and reloads clean state
+  // External Mock project change must NOT overwrite personal requests drafts
   setRemoteNameOverride('Reloaded Workspace')
-  const reloaded = await workspace.acceptExternalReload()
-  assert.ok(reloaded)
-  assert.equal(workspace.externalChangeConflict, null)
-  assert.equal(workspace.requestsDirty, false)
-  assert.equal(requests.isDirty, false)
-  assert.equal(requests.activeRequests.length, 0)
-
-  // External change inside apis/ while requestsDirty === true and apisDirty === false
-  // must NOT wipe unsaved requestsDirty
-  requests.upsertRequest(draftReq)
-  assert.equal(requests.isDirty, true)
   await workspace.handleExternalWorkspaceChanged({
     workspace_id: wsId,
     root_path: '/demo/simmock-demo',
@@ -424,7 +400,12 @@ test('external workspace reload protects unsaved requestsDirty edits and refresh
     reload_error: null,
   })
   assert.equal(workspace.externalChangeConflict, null)
-  assert.equal(workspace.requestsDirty, true)
+  assert.equal(requests.isDirty, true)
+  assert.equal(requests.activeRequests.length, 1)
+
+  // Explicit acceptExternalReload on Mock project must NOT touch personal requests
+  const reloaded = await workspace.acceptExternalReload()
+  assert.ok(reloaded)
   assert.equal(requests.isDirty, true)
   assert.equal(requests.activeRequests.length, 1)
 })

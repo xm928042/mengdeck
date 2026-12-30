@@ -294,7 +294,7 @@ test('Mock-to-API and Traffic-to-API reverse launch hydrate debug tabs and switc
     builtTraffic.headers.map((h) => [h.key, h.value]),
     [
       ['X-Actor', 'qa'],
-      ['user-agent', 'SimMock'],
+      ['user-agent', 'MengDeck'],
     ],
   )
 
@@ -358,9 +358,10 @@ test('end-to-end save-to-mock persistence and requests_only import dirty isolati
   assert.equal(workbench.selectedMockStubName, 'Charge Success')
   assert.equal(workbench.activeModule, 'mock_service')
 
-  // Verify requests_only import flow only marks requestsDirty without polluting apisDirty
+  // Verify requests_only import flow only marks personal requests dirty without polluting workspace.apisDirty
   const copied = requests.copyFromMockApis(workspace.activeApis, workspace.activeBaseUrl)
   assert.ok(copied.length > 0)
-  assert.equal(workspace.requestsDirty, true)
+  assert.equal(requests.isDirty, true)
+  assert.equal(workspace.requestsDirty, false)
   assert.equal(workspace.apisDirty, false)
 })

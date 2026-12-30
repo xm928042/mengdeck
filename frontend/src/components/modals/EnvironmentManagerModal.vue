@@ -13,6 +13,8 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
+import { useNotificationsStore } from '../../stores/notifications.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvVariableSpec, EnvironmentScope, EnvironmentSpec } from '../../types/host.ts'
@@ -33,6 +35,46 @@ interface EditableEnvVariable extends EnvVariableSpec {
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
+
+const isProjectMode = computed(() => Boolean(workspace.activeWorkspaceId))
+
+// Local draft buffer used when editing Personal Domain environments.
+const personalDraftEnvs = ref<EnvironmentSpec[]>([])
+const personalDeletedSlugs = ref<Set<string>>(new Set())
+const personalRenamedMap = ref<Record<string, string>>({})
+const personalDirty = ref(false)
+const personalSaving = ref(false)
+
+function cloneEnv(env: EnvironmentSpec): EnvironmentSpec {
+  return {
+    ...env,
+    variables: env.variables.map((v) => ({ ...v })),
+  }
+}
+
+function syncPersonalDraftFromStore(): void {
+  personalDraftEnvs.value = storage.personalEnvs.map((env) => cloneEnv(env))
+  personalDeletedSlugs.value = new Set()
+  personalRenamedMap.value = {}
+  personalDirty.value = false
+}
+
+const activeEnvList = computed<EnvironmentSpec[]>(() =>
+  isProjectMode.value ? workspace.activeEnvironments : personalDraftEnvs.value,
+)
+
+const currentActiveEnvSlug = computed<string | null>(() =>
+  isProjectMode.value ? workspace.activeEnvSlug : storage.activePersonalEnvSlug,
+)
+
+const isModalDirty = computed(() =>
+  isProjectMode.value ? workspace.isDirty : personalDirty.value,
+)
+
+const isModalSaving = computed(() =>
+  isProjectMode.value ? workspace.saving : personalSaving.value,
+)
 
 let nextRowId = 1
 let envSelectSeq = 0
@@ -53,14 +95,24 @@ const secretInputs = ref<Record<number, string>>({})
 const secretBusy = ref(false)
 const statusMessage = ref('')
 const errorMessage = ref('')
+const notifications = useNotificationsStore()
+
+watch(errorMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'workspace', title: msg })
+})
+watch(statusMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'workspace', title: msg })
+})
 
 const localEnvs = computed(() =>
-  workspace.activeEnvironments.filter((env) => env.scope === 'local'),
+  activeEnvList.value.filter((env) => env.scope === 'local'),
 )
 
 const serverEnvs = computed(() =>
-  workspace.activeEnvironments.filter((env) => env.scope === 'server'),
+  activeEnvList.value.filter((env) => env.scope === 'server'),
 )
+
+const isSelectedLocalEnv = computed(() => draftScope.value === 'local')
 
 const currentSecretScope = computed(() =>
   committedSlug.value ? envSecretScope(committedSlug.value) : '',
@@ -96,18 +148,19 @@ const renameWarningScopeLabel = computed(() =>
 const renameWarningCountValue = computed(() => initialScopeSecretsCount.value)
 
 const selectedEnvIsActive = computed(
-  () => Boolean(committedSlug.value && workspace.activeEnvSlug === committedSlug.value),
+  () => Boolean(committedSlug.value && currentActiveEnvSlug.value === committedSlug.value),
 )
 
-const canSetSelectedEnvActive = computed(() =>
-  Boolean(
-    committedSlug.value &&
-      !slugError.value &&
-      !selectedEnvIsActive.value &&
+const canSetSelectedEnvActive = computed(() => {
+  if (!committedSlug.value || slugError.value || selectedEnvIsActive.value) return false
+  if (isProjectMode.value) {
+    return Boolean(
       workspace.snapshot?.project.environments.some((e) => e.slug === committedSlug.value) &&
-      workspace.activeEnvironments.some((e) => e.slug === committedSlug.value),
-  ),
-)
+        workspace.activeEnvironments.some((e) => e.slug === committedSlug.value),
+    )
+  }
+  return personalDraftEnvs.value.some((e) => e.slug === committedSlug.value)
+})
 
 function envHasInvalidVariables(env: EnvironmentSpec): boolean {
   const seen = new Set<string>()
@@ -123,7 +176,7 @@ function envHasInvalidVariables(env: EnvironmentSpec): boolean {
 
 const workspaceHasInvalidVars = computed<boolean>(
   () =>
-    workspace.activeEnvironments.some((env) => envHasInvalidVariables(env)) ||
+    activeEnvList.value.some((env) => envHasInvalidVariables(env)) ||
     draftVariables.value.some((row) => !isValidVarKey(row)),
 )
 
@@ -175,11 +228,87 @@ function loadEnvIntoEditor(env: EnvironmentSpec | null): void {
   draftVariables.value = toEditableVars(env.variables)
 }
 
+function upsertPersonalDraft(spec: EnvironmentSpec, replaceSlug?: string): EnvironmentSpec | null {
+  const targetKey = replaceSlug ?? spec.slug
+  const collision = personalDraftEnvs.value.some(
+    (e) => e.slug !== targetKey && e.slug === spec.slug,
+  )
+  if (collision) return null
+
+  const nextList = personalDraftEnvs.value.map((e) => cloneEnv(e))
+  if (spec.is_default) {
+    for (const item of nextList) {
+      item.is_default = false
+    }
+  }
+  const normalized = cloneEnv(spec)
+  const idx = nextList.findIndex((e) => e.slug === targetKey)
+  if (idx >= 0) {
+    nextList[idx] = normalized
+  } else {
+    nextList.push(normalized)
+  }
+  personalDraftEnvs.value = nextList
+
+  if (replaceSlug && replaceSlug !== spec.slug) {
+    if (storage.personalEnvs.some((e) => e.slug === replaceSlug)) {
+      const nextDeleted = new Set(personalDeletedSlugs.value)
+      nextDeleted.add(replaceSlug)
+      personalDeletedSlugs.value = nextDeleted
+    }
+    const nextMap = { ...personalRenamedMap.value }
+    let remapped = false
+    for (const [orig, dest] of Object.entries(nextMap)) {
+      if (dest === replaceSlug) {
+        if (orig === spec.slug) {
+          delete nextMap[orig]
+        } else {
+          nextMap[orig] = spec.slug
+        }
+        remapped = true
+      }
+    }
+    if (!remapped && storage.personalEnvs.some((e) => e.slug === replaceSlug)) {
+      nextMap[replaceSlug] = spec.slug
+    }
+    personalRenamedMap.value = nextMap
+  }
+  if (personalDeletedSlugs.value.has(spec.slug)) {
+    const nextDeleted = new Set(personalDeletedSlugs.value)
+    nextDeleted.delete(spec.slug)
+    personalDeletedSlugs.value = nextDeleted
+  }
+
+  personalDirty.value = true
+  return normalized
+}
+
+function deletePersonalDraft(slug: string): boolean {
+  const exists = personalDraftEnvs.value.some((e) => e.slug === slug)
+  if (!exists) return false
+  personalDraftEnvs.value = personalDraftEnvs.value.filter((e) => e.slug !== slug)
+  if (storage.personalEnvs.some((e) => e.slug === slug)) {
+    const nextDeleted = new Set(personalDeletedSlugs.value)
+    nextDeleted.add(slug)
+    personalDeletedSlugs.value = nextDeleted
+  }
+  personalDirty.value = true
+  return true
+}
+
+function setDefaultPersonalDraft(slug: string): void {
+  personalDraftEnvs.value = personalDraftEnvs.value.map((e) => ({
+    ...cloneEnv(e),
+    is_default: e.slug === slug,
+  }))
+  personalDirty.value = true
+}
+
 async function selectEnv(slug: string): Promise<void> {
   clearNotices()
   const seq = ++envSelectSeq
   const opWorkspaceId = workspace.activeWorkspaceId
-  const target = workspace.activeEnvironments.find((e) => e.slug === slug) ?? null
+  const target = activeEnvList.value.find((e) => e.slug === slug) ?? null
   loadEnvIntoEditor(target)
   if (target) {
     await workspace.refreshSecretKeys(envSecretScope(target.slug))
@@ -193,14 +322,21 @@ async function hydrateOnOpen(): Promise<void> {
   clearNotices()
   const seq = ++envSelectSeq
   const opWorkspaceId = workspace.activeWorkspaceId
-  const envs = workspace.activeEnvironments
+  if (!isProjectMode.value) {
+    await storage.refreshPersonalEnvs()
+    if (seq !== envSelectSeq || workspace.activeWorkspaceId !== opWorkspaceId) {
+      return
+    }
+    syncPersonalDraftFromStore()
+  }
+  const envs = activeEnvList.value
   if (envs.length === 0) {
     loadEnvIntoEditor(null)
     return
   }
   const preferred =
     envs.find((e) => e.slug === selectedSlug.value) ??
-    envs.find((e) => e.slug === workspace.activeEnvSlug) ??
+    envs.find((e) => e.slug === currentActiveEnvSlug.value) ??
     envs.find((e) => e.is_default) ??
     envs[0]
   loadEnvIntoEditor(preferred)
@@ -236,7 +372,7 @@ function validateDraftSlug(candidateSlug: string): string {
   if (!isValidEnvSlug(trimmed)) {
     return t('envManager.slugInvalid')
   }
-  const collision = workspace.activeEnvironments.some(
+  const collision = activeEnvList.value.some(
     (e) => e.slug !== committedSlug.value && e.slug === trimmed,
   )
   if (collision) {
@@ -247,7 +383,12 @@ function validateDraftSlug(candidateSlug: string): string {
 
 function commitNonSlugEdits(): void {
   if (!committedSlug.value) return
-  workspace.upsertEnvironment(buildCurrentEnvSpec(committedSlug.value), committedSlug.value)
+  const spec = buildCurrentEnvSpec(committedSlug.value)
+  if (isProjectMode.value) {
+    workspace.upsertEnvironment(spec, committedSlug.value)
+  } else {
+    upsertPersonalDraft(spec, committedSlug.value)
+  }
 }
 
 function commitSlugRename(): boolean {
@@ -265,7 +406,9 @@ function commitSlugRename(): boolean {
 
   const origSlug = committedSlug.value
   const spec = buildCurrentEnvSpec(targetSlug)
-  const updated = workspace.upsertEnvironment(spec, origSlug)
+  const updated = isProjectMode.value
+    ? workspace.upsertEnvironment(spec, origSlug)
+    : upsertPersonalDraft(spec, origSlug)
   if (!updated) {
     slugError.value = t('envManager.slugDuplicate')
     return false
@@ -279,11 +422,13 @@ function commitSlugRename(): boolean {
 }
 
 function handleSlugInput(): void {
+  if (isSelectedLocalEnv.value) return
   clearNotices()
   slugError.value = validateDraftSlug(draftSlug.value)
 }
 
 function handleSlugCommit(): void {
+  if (isSelectedLocalEnv.value) return
   clearNotices()
   commitSlugRename()
 }
@@ -294,6 +439,7 @@ function handleMetaOrVarsChange(): void {
 }
 
 function handleScopeChange(nextScope: EnvironmentScope): void {
+  if (draftScope.value === 'local' || nextScope === 'local') return
   if (draftScope.value === nextScope) return
   draftScope.value = nextScope
   handleMetaOrVarsChange()
@@ -303,17 +449,24 @@ function handleDefaultToggle(): void {
   clearNotices()
   if (!committedSlug.value) return
   if (draftIsDefault.value) {
-    workspace.setDefaultEnvironment(committedSlug.value)
+    if (isProjectMode.value) {
+      workspace.setDefaultEnvironment(committedSlug.value)
+    } else {
+      setDefaultPersonalDraft(committedSlug.value)
+    }
   } else {
     commitNonSlugEdits()
   }
 }
 
 async function handleCreateEnv(scope: EnvironmentScope): Promise<void> {
+  if (scope !== 'server') return
   clearNotices()
-  const existingSlugs = workspace.activeEnvironments.map((e) => e.slug)
+  const existingSlugs = activeEnvList.value.map((e) => e.slug)
   const fresh = createDefaultEnvironment(scope, existingSlugs)
-  const inserted = workspace.upsertEnvironment(fresh)
+  const inserted = isProjectMode.value
+    ? workspace.upsertEnvironment(fresh)
+    : upsertPersonalDraft(fresh)
   if (inserted) {
     loadEnvIntoEditor(inserted)
     await workspace.refreshSecretKeys(envSecretScope(inserted.slug))
@@ -321,6 +474,7 @@ async function handleCreateEnv(scope: EnvironmentScope): Promise<void> {
 }
 
 async function handleDeleteEnv(env: EnvironmentSpec): Promise<void> {
+  if (env.scope === 'local') return
   clearNotices()
   if (
     typeof window !== 'undefined' &&
@@ -328,15 +482,39 @@ async function handleDeleteEnv(env: EnvironmentSpec): Promise<void> {
   ) {
     return
   }
-  const deleted = workspace.deleteEnvironment(env.slug)
+  const deleted = isProjectMode.value
+    ? workspace.deleteEnvironment(env.slug)
+    : deletePersonalDraft(env.slug)
   if (!deleted) return
 
   if (selectedSlug.value === env.slug) {
-    const nextEnv = workspace.activeEnvironments[0] ?? null
+    const nextEnv = activeEnvList.value[0] ?? null
     loadEnvIntoEditor(nextEnv)
     if (nextEnv) {
       await workspace.refreshSecretKeys(envSecretScope(nextEnv.slug))
     }
+  }
+}
+
+async function persistPersonalDrafts(): Promise<boolean> {
+  personalSaving.value = true
+  try {
+    const ok = await storage.savePersonalEnvBatch(
+      personalDraftEnvs.value,
+      Array.from(personalDeletedSlugs.value),
+      personalRenamedMap.value,
+    )
+    if (ok) {
+      syncPersonalDraftFromStore()
+      initialSelectedSlug.value = committedSlug.value
+      return true
+    }
+    if (storage.lastError) {
+      errorMessage.value = formatHostError(storage.lastError, workbench.locale)
+    }
+    return false
+  } finally {
+    personalSaving.value = false
   }
 }
 
@@ -353,6 +531,24 @@ async function handleSetActiveEnv(): Promise<void> {
   }
   const opSlug = committedSlug.value
   const opWorkspaceId = workspace.activeWorkspaceId
+  if (!isProjectMode.value) {
+    if (personalDirty.value || hasPendingSlugRename.value) {
+      if (committedSlug.value && !commitSlugRename()) {
+        errorMessage.value = t('envManager.fixSlugBeforeSave')
+        return
+      }
+      if (workspaceHasInvalidVars.value) {
+        errorMessage.value = t('envManager.fixVarsBeforeSave')
+        return
+      }
+      const saved = await persistPersonalDrafts()
+      if (!saved) return
+    }
+    const targetSlug = committedSlug.value || opSlug
+    storage.setActivePersonalEnvSlug(targetSlug)
+    statusMessage.value = t('envManager.setActiveSuccess', { slug: targetSlug })
+    return
+  }
   const rec = await workspace.setActiveEnv(opSlug)
   if (workspace.activeWorkspaceId !== opWorkspaceId || committedSlug.value !== opSlug) return
   if (rec) {
@@ -515,12 +711,19 @@ async function handleSaveWorkspace(): Promise<void> {
     errorMessage.value = t('envManager.fixVarsBeforeSave')
     return
   }
-  const saved = await workspace.saveWorkspace()
+  if (isProjectMode.value) {
+    const saved = await workspace.saveWorkspace()
+    if (saved) {
+      statusMessage.value = t('envManager.workspaceSaved')
+      initialSelectedSlug.value = committedSlug.value
+    } else if (workspace.lastError) {
+      errorMessage.value = formatHostError(workspace.lastError, workbench.locale)
+    }
+    return
+  }
+  const saved = await persistPersonalDrafts()
   if (saved) {
-    statusMessage.value = t('envManager.workspaceSaved')
-    initialSelectedSlug.value = committedSlug.value
-  } else if (workspace.lastError) {
-    errorMessage.value = formatHostError(workspace.lastError, workbench.locale)
+    statusMessage.value = t('envManager.personalSaved')
   }
 }
 
@@ -598,14 +801,6 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="sm-btn sm-btn--sm env-create-btn"
-                data-testid="env-add-local"
-                @click="handleCreateEnv('local')"
-              >
-                {{ t('envManager.addLocal') }}
-              </button>
-              <button
-                type="button"
-                class="sm-btn sm-btn--sm env-create-btn"
                 data-testid="env-add-server"
                 @click="handleCreateEnv('server')"
               >
@@ -613,7 +808,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div v-if="workspace.activeEnvironments.length === 0" class="env-rail-empty">
+            <div v-if="activeEnvList.length === 0" class="env-rail-empty">
               {{ t('envManager.emptyList') }}
             </div>
 
@@ -632,26 +827,19 @@ onBeforeUnmount(() => {
                 >
                   <div class="env-rail-item-top">
                     <span class="env-rail-name truncate">{{ env.name || env.slug }}</span>
-                    <button
-                      type="button"
-                      class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm danger-hover"
-                      :title="t('envManager.deleteEnv')"
-                      :aria-label="t('envManager.deleteEnv')"
-                      @click.stop="handleDeleteEnv(env)"
-                    >
-                      <Trash2 :size="12" />
-                    </button>
                   </div>
                   <div class="env-rail-item-meta">
-                    <span class="sm-mono env-rail-slug truncate">{{ env.slug }}</span>
                     <span
-                      v-if="workspace.activeEnvSlug === env.slug"
+                      class="sm-pill-badge sm-pill-badge--neutral"
+                      data-testid="env-local-system-badge"
+                    >
+                      {{ t('envManager.systemBadge') }}
+                    </span>
+                    <span
+                      v-if="currentActiveEnvSlug === env.slug"
                       class="sm-pill-badge sm-pill-badge--success"
                     >
                       {{ t('envManager.activeBadge') }}
-                    </span>
-                    <span v-if="env.is_default" class="sm-pill-badge sm-pill-badge--accent">
-                      {{ t('envManager.defaultBadge') }}
                     </span>
                   </div>
                 </div>
@@ -684,7 +872,7 @@ onBeforeUnmount(() => {
                   <div class="env-rail-item-meta">
                     <span class="sm-mono env-rail-slug truncate">{{ env.slug }}</span>
                     <span
-                      v-if="workspace.activeEnvSlug === env.slug"
+                      v-if="currentActiveEnvSlug === env.slug"
                       class="sm-pill-badge sm-pill-badge--success"
                     >
                       {{ t('envManager.activeBadge') }}
@@ -700,15 +888,6 @@ onBeforeUnmount(() => {
 
           <!-- Right Editor -->
           <section class="env-editor sm-scroll">
-            <div v-if="errorMessage" class="sm-alert sm-alert--danger" role="alert">
-              <AlertTriangle :size="14" class="alert-icon" />
-              <span>{{ errorMessage }}</span>
-            </div>
-            <div v-else-if="statusMessage" class="sm-alert sm-alert--success">
-              <CheckCircle2 :size="14" class="alert-icon" />
-              <span>{{ statusMessage }}</span>
-            </div>
-
             <div v-if="!selectedSlug" class="sm-empty-state env-empty">
               <Layers :size="24" class="title-icon" />
               <span>{{ t('envManager.selectPrompt') }}</span>
@@ -726,6 +905,12 @@ onBeforeUnmount(() => {
                       {{ draftScope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal') }}
                     </span>
                     <span class="sm-section-title">{{ draftName || committedSlug }}</span>
+                    <span
+                      v-if="isSelectedLocalEnv"
+                      class="sm-pill-badge sm-pill-badge--neutral"
+                    >
+                      {{ t('envManager.systemBadge') }}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -742,7 +927,7 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
 
-                <div class="sm-field-grid">
+                <div class="sm-field-grid" :class="{ 'sm-field-grid--single': isSelectedLocalEnv }">
                   <div class="sm-field">
                     <label class="sm-field-label" for="sm-env-name">{{ t('envManager.nameLabel') }}</label>
                     <input
@@ -755,7 +940,7 @@ onBeforeUnmount(() => {
                     />
                   </div>
 
-                  <div class="sm-field">
+                  <div v-if="!isSelectedLocalEnv" class="sm-field">
                     <label class="sm-field-label" for="sm-env-slug">{{ t('envManager.slugLabel') }}</label>
                     <input
                       id="sm-env-slug"
@@ -776,34 +961,23 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div class="env-scope-row">
+                <p
+                  v-if="isSelectedLocalEnv"
+                  class="scope-hint local-locked-hint"
+                  data-testid="env-local-locked-hint"
+                >
+                  {{ t('envManager.systemLocalLockedHint') }}
+                </p>
+
+                <div v-else class="env-scope-row">
                   <div class="sm-field env-scope-field">
                     <span class="sm-field-label">{{ t('envManager.scopeLabel') }}</span>
-                    <div class="segmented">
-                      <button
-                        type="button"
-                        class="seg-btn"
-                        :class="{ 'is-active': draftScope === 'local' }"
-                        @click="handleScopeChange('local')"
-                      >
-                        {{ t('workbench.envScopeLocal') }}
-                      </button>
-                      <button
-                        type="button"
-                        class="seg-btn"
-                        :class="{ 'is-active': draftScope === 'server' }"
-                        @click="handleScopeChange('server')"
-                      >
+                    <div class="env-scope-readonly">
+                      <span class="sm-env-pill sm-env-pill--server">
                         {{ t('workbench.envScopeServer') }}
-                      </button>
+                      </span>
+                      <span class="scope-hint">{{ t('envManager.scopeServerHint') }}</span>
                     </div>
-                    <span class="scope-hint">
-                      {{
-                        draftScope === 'server'
-                          ? t('envManager.scopeServerHint')
-                          : t('envManager.scopeLocalHint')
-                      }}
-                    </span>
                   </div>
 
                   <label class="sm-checkbox-label env-default-check">
@@ -996,9 +1170,9 @@ onBeforeUnmount(() => {
           <div class="footer-status">
             <span
               class="sm-pill-badge"
-              :class="workspace.isDirty ? 'sm-pill-badge--warning' : 'sm-pill-badge--success'"
+              :class="isModalDirty ? 'sm-pill-badge--warning' : 'sm-pill-badge--success'"
             >
-              {{ workspace.isDirty ? t('envManager.dirtyIndicator') : t('envManager.cleanIndicator') }}
+              {{ isModalDirty ? t('envManager.dirtyIndicator') : t('envManager.cleanIndicator') }}
             </span>
           </div>
           <div class="footer-actions">
@@ -1008,13 +1182,19 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="sm-btn sm-btn--primary"
-              :disabled="workspace.saving"
+              :disabled="isModalSaving"
               data-testid="env-save-workspace-btn"
               @click="handleSaveWorkspace"
             >
               <Save :size="13" />
               <span>
-                {{ workspace.saving ? t('envManager.savingWorkspace') : t('envManager.saveWorkspace') }}
+                {{
+                  isModalSaving
+                    ? t('envManager.savingWorkspace')
+                    : isProjectMode
+                      ? t('envManager.saveWorkspace')
+                      : t('envManager.savePersonal')
+                }}
               </span>
             </button>
           </div>
@@ -1183,36 +1363,20 @@ onBeforeUnmount(() => {
   flex: 1 1 240px;
 }
 
-.segmented {
-  display: inline-flex;
-  align-self: flex-start;
-  padding: 2px;
-  border-radius: var(--sm-wb-radius-sm);
-  border: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-panel-alt);
-  gap: 2px;
+.sm-field-grid--single {
+  grid-template-columns: 1fr;
 }
 
-.seg-btn {
+.env-scope-readonly {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 10px;
-  border: none;
-  border-radius: var(--sm-wb-radius-xs);
-  background: transparent;
-  color: var(--sm-wb-text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-.seg-btn:hover {
-  color: var(--sm-wb-text);
-}
-
-.seg-btn.is-active {
-  background: var(--sm-wb-accent-soft);
-  color: var(--sm-wb-accent);
+.local-locked-hint {
+  margin: 0;
+  line-height: 1.45;
 }
 
 .scope-hint {

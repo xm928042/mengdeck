@@ -20,6 +20,7 @@ import {
   resolveWorkspaceDataDirPreview,
 } from '../utils/workspacePath.ts'
 import { classifyCaptureResourceType } from '../utils/captureHelpers.ts'
+import { parseDemoPostmanCollectionToRequests } from '../utils/postmanRequestImport.ts'
 import {
   EVENT_CAPTURE_ENTRY_BATCH,
   EVENT_CAPTURE_INTERCEPT_PENDING,
@@ -89,6 +90,7 @@ import {
   type MockProjectSummary,
   type MockServerStatus,
   type PasswordLoginRequest,
+  type PersonalRequestImportReport,
   type PersonalRequestsSnapshot,
   type PersonalSyncPlanResponse,
   type PersonalSyncPushOutcome,
@@ -134,7 +136,7 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (153 canonical commands in Rust)
+// Canonical IPC Command Registry (156 canonical commands in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
@@ -156,6 +158,7 @@ export const HOST_IPC_COMMANDS = {
   workspaceImportContent: 'workspace_import_content',
   workspacePreviewCsvAsset: 'workspace_preview_csv_asset',
   workspaceSaveCsvAsset: 'workspace_save_csv_asset',
+  workspaceSaveProtoAsset: 'workspace_save_proto_asset',
   // Mock Server & Example Snapshots (8)
   mockStart: 'mock_start',
   mockStop: 'mock_stop',
@@ -266,9 +269,10 @@ export const HOST_IPC_COMMANDS = {
   captureSaveRewriteRule: 'capture_save_rewrite_rule',
   captureDeleteRewriteRule: 'capture_delete_rewrite_rule',
   captureGetLanInfo: 'capture_get_lan_info',
-  // Storage Root, Unified Multi-Project Gateway & Personal Domain (21)
+  // Storage Root, Unified Multi-Project Gateway & Personal Domain (23)
   storageGetStatus: 'storage_get_status',
   storageChangeRoot: 'storage_change_root',
+  storageOpenRoot: 'storage_open_root',
   gatewayStart: 'gateway_start',
   gatewayStop: 'gateway_stop',
   gatewayStatus: 'gateway_status',
@@ -287,7 +291,9 @@ export const HOST_IPC_COMMANDS = {
   personalBankOpRun: 'personal_bank_op_run',
   personalRequestList: 'personal_request_list',
   personalRequestSave: 'personal_request_save',
+  personalRequestSaveAll: 'personal_request_save_all',
   personalRequestDelete: 'personal_request_delete',
+  personalRequestImportPostman: 'personal_request_import_postman',
   // Team Server Profiles, PKCE Auth, Cloud Projects & Personal Sync (13)
   serverProfileList: 'server_profile_list',
   serverProfileActivate: 'server_profile_activate',
@@ -432,6 +438,22 @@ const DEMO_USERS_CSV =
 
 const MAX_DEMO_CSV_PREVIEW_BYTES = 256 * 1024
 const MAX_DEMO_CSV_ASSET_BYTES = 5 * 1024 * 1024
+const MAX_DEMO_PROTO_ASSET_BYTES = 32 * 1024 * 1024
+const DEMO_PROTECTED_ASSET_FILES = new Set([
+  'simmock.project.json',
+  '.gitignore',
+  'assets/assets.json',
+])
+const DEMO_PROTECTED_ASSET_TOP_DIRS = new Set([
+  'apis',
+  'environments',
+  'bank',
+  'scenarios',
+  'load_plans',
+  'requests',
+  '.git',
+  '.simmock-cache',
+])
 
 function buildDemoProtoSource(): string {
   return [
@@ -1255,6 +1277,62 @@ function sanitizeDemoCsvFilename(raw: string): string {
     )
   }
   return normalized
+}
+
+function normalizeDemoProtoRelativePath(raw: string): string {
+  if (
+    !raw ||
+    raw !== raw.trim() ||
+    raw.startsWith('/') ||
+    raw.includes('\\') ||
+    raw.includes('\u0000') ||
+    /[\u0000-\u001f\u007f]/.test(raw)
+  ) {
+    throw hostError(
+      'desktop.invalid_input',
+      `非法的 Proto 资源路径 \`${raw}\``,
+      `Invalid Proto asset path \`${raw}\``,
+    )
+  }
+  const segments: string[] = []
+  for (const segment of raw.split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      throw hostError(
+        'desktop.invalid_input',
+        `检测到工作区路径越界穿越 \`${raw}\``,
+        `Workspace path traversal rejected for \`${raw}\``,
+      )
+    }
+    segments.push(segment)
+  }
+  if (segments.length === 0) {
+    throw hostError(
+      'desktop.invalid_input',
+      `非法的 Proto 资源路径 \`${raw}\``,
+      `Invalid Proto asset path \`${raw}\``,
+    )
+  }
+  const joined = segments.join('/')
+  const lower = joined.toLowerCase()
+  if (
+    DEMO_PROTECTED_ASSET_FILES.has(lower) ||
+    DEMO_PROTECTED_ASSET_TOP_DIRS.has(segments[0].toLowerCase())
+  ) {
+    throw hostError(
+      'desktop.invalid_input',
+      `Proto 资源路径 \`${raw}\` 指向工作区受管文件或目录，禁止覆写`,
+      `Proto asset path \`${raw}\` targets a workspace-managed file or directory and is rejected`,
+    )
+  }
+  if (!lower.endsWith('.proto')) {
+    throw hostError(
+      'desktop.invalid_input',
+      `Proto 资源路径 \`${raw}\` 必须以 .proto 结尾`,
+      `Proto asset path \`${raw}\` must end with .proto`,
+    )
+  }
+  return joined
 }
 
 function parseDemoCsvPreview(
@@ -2220,6 +2298,45 @@ export function createBrowserDemoTransport(): HostTransport {
           sha256,
           size_bytes: byteLength,
           mime_type: 'text/csv',
+        }
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSaveProtoAsset: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const assetKey = String(args.assetKey ?? '').trim()
+        const relativePathRaw = String(args.relativePath ?? '')
+        const content = String(args.content ?? '')
+        const entry = requireWorkspace(workspaceId)
+        if (
+          !assetKey ||
+          assetKey.length > 128 ||
+          assetKey.includes('..') ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(assetKey)
+        ) {
+          throw hostError(
+            'desktop.invalid_input',
+            `非法的 Proto 资源键 \`${assetKey}\``,
+            `Invalid Proto asset key \`${assetKey}\``,
+          )
+        }
+        const relativePath = normalizeDemoProtoRelativePath(relativePathRaw)
+        const byteLength = new TextEncoder().encode(content).byteLength
+        if (byteLength > MAX_DEMO_PROTO_ASSET_BYTES) {
+          throw hostError(
+            'desktop.invalid_input',
+            'Proto 文件大小超出 32 MiB 上限',
+            'Proto content exceeds 32 MiB limit',
+          )
+        }
+        entry.snapshot.proto_sources[relativePath] = content
+        const sha256 = await computeDemoSha256Hex(content)
+        return {
+          asset_key: assetKey,
+          kind: 'proto',
+          relative_path: relativePath,
+          sha256,
+          size_bytes: byteLength,
+          mime_type: 'text/plain; charset=utf-8',
         }
       }
 
@@ -3463,6 +3580,7 @@ export function createBrowserDemoTransport(): HostTransport {
 
       case HOST_IPC_COMMANDS.setWindowThemeBg:
       case HOST_IPC_COMMANDS.openLogsDir:
+      case HOST_IPC_COMMANDS.storageOpenRoot:
       case HOST_IPC_COMMANDS.updateTrayServices:
       case HOST_IPC_COMMANDS.setCloseBehavior:
       case HOST_IPC_COMMANDS.setAppLocale:
@@ -3855,9 +3973,10 @@ export function createBrowserDemoTransport(): HostTransport {
       }
       case HOST_IPC_COMMANDS.captureReplayAdvanced: {
         const req = args.req as ReplayAdvancedRequest
+        const total = req.per_worker ? req.count * req.concurrency : req.count
         const report: ReplayAdvancedReport = {
-          total: req.count,
-          succeeded: req.count,
+          total,
+          succeeded: total,
           failed: 0,
           min_ms: 12,
           avg_ms: 18,
@@ -4323,6 +4442,7 @@ export function createBrowserDemoTransport(): HostTransport {
         return {
           requests: Array.from(demoPersonalRequests.values()).map((req) => cloneDeep(req)),
           directories: [...demoPersonalDirectories],
+          parse_errors: [],
         } satisfies PersonalRequestsSnapshot
       }
       case HOST_IPC_COMMANDS.personalRequestSave: {
@@ -4331,14 +4451,43 @@ export function createBrowserDemoTransport(): HostTransport {
           throw hostError('desktop.invalid_input', '请求 ID 不能为空', 'Request ID must not be empty')
         }
         demoPersonalRequests.set(req.id, req)
+        const dir = String(req.directory_path ?? '').trim()
+        if (dir && !demoPersonalDirectories.includes(dir)) {
+          demoPersonalDirectories.push(dir)
+        }
         return {
           requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
           directories: [...demoPersonalDirectories],
+          parse_errors: [],
+        } satisfies PersonalRequestsSnapshot
+      }
+      case HOST_IPC_COMMANDS.personalRequestSaveAll: {
+        const reqs = Array.isArray(args.requests)
+          ? (args.requests as SavedRequestSpec[]).map((item) => cloneDeep(item))
+          : []
+        const dirs = Array.isArray(args.directories)
+          ? (args.directories as string[]).map((d) => String(d).trim()).filter(Boolean)
+          : []
+        const uniqueDirs = Array.from(new Set(dirs))
+        validateSavedRequestsInMemory(reqs, uniqueDirs)
+        demoPersonalRequests.clear()
+        for (const req of reqs) {
+          demoPersonalRequests.set(req.id.trim(), { ...req, id: req.id.trim() })
+        }
+        demoPersonalDirectories.splice(0, demoPersonalDirectories.length, ...uniqueDirs)
+        return {
+          requests: Array.from(demoPersonalRequests.values()).map((item) => cloneDeep(item)),
+          directories: [...demoPersonalDirectories],
+          parse_errors: [],
         } satisfies PersonalRequestsSnapshot
       }
       case HOST_IPC_COMMANDS.personalRequestDelete: {
         const id = String(args.id ?? '').trim()
         return demoPersonalRequests.delete(id)
+      }
+      case HOST_IPC_COMMANDS.personalRequestImportPostman: {
+        const content = String(args.content ?? '')
+        return parseDemoPostmanCollectionToRequests(content)
       }
       case HOST_IPC_COMMANDS.serverProfileList: {
         return Array.from(demoServerProfiles.values()).map((p) => cloneDeep(p))
@@ -4753,6 +4902,20 @@ export class HostClient {
       workspaceId,
       assetKey,
       filename,
+      content,
+    })
+  }
+
+  workspaceSaveProtoAsset(
+    workspaceId: string,
+    assetKey: string,
+    relativePath: string,
+    content: string,
+  ): Promise<AssetManifestEntry> {
+    return this.invoke<AssetManifestEntry>(HOST_IPC_COMMANDS.workspaceSaveProtoAsset, {
+      workspaceId,
+      assetKey,
+      relativePath,
       content,
     })
   }
@@ -5460,6 +5623,10 @@ export class HostClient {
     })
   }
 
+  storageOpenRoot(): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.storageOpenRoot)
+  }
+
   gatewayStart(portOverride?: number | null): Promise<UnifiedGatewayStatus> {
     return this.invoke<UnifiedGatewayStatus>(HOST_IPC_COMMANDS.gatewayStart, {
       portOverride: portOverride ?? null,
@@ -5566,8 +5733,25 @@ export class HostClient {
     })
   }
 
+  personalRequestSaveAll(
+    requests: SavedRequestSpec[],
+    directories: string[],
+  ): Promise<PersonalRequestsSnapshot> {
+    return this.invoke<PersonalRequestsSnapshot>(HOST_IPC_COMMANDS.personalRequestSaveAll, {
+      requests,
+      directories,
+    })
+  }
+
   personalRequestDelete(id: string): Promise<boolean> {
     return this.invoke<boolean>(HOST_IPC_COMMANDS.personalRequestDelete, { id })
+  }
+
+  personalRequestImportPostman(content: string): Promise<PersonalRequestImportReport> {
+    return this.invoke<PersonalRequestImportReport>(
+      HOST_IPC_COMMANDS.personalRequestImportPostman,
+      { content },
+    )
   }
 
   // ---------------------------------------------------------------------------
@@ -5614,8 +5798,10 @@ export class HostClient {
     })
   }
 
-  cloudProjectList(): Promise<CloudProjectListResponse> {
-    return this.invoke<CloudProjectListResponse>(HOST_IPC_COMMANDS.cloudProjectList)
+  cloudProjectList(interactive = true): Promise<CloudProjectListResponse> {
+    return this.invoke<CloudProjectListResponse>(HOST_IPC_COMMANDS.cloudProjectList, {
+      interactive,
+    })
   }
 
   cloudProjectPull(projectCode: string): Promise<MockProjectSummary> {

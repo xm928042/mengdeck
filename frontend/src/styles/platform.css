@@ -1,5 +1,5 @@
 :root[data-platform='macos'] {
-  --sm-topbar-left-inset: 78px;
+  --sm-topbar-left-inset: 94px;
 }
 
 :root[data-platform='windows'],

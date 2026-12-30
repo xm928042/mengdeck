@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
   Copy,
-  Layers,
   Plus,
   RefreshCw,
   Send,
 } from 'lucide-vue-next'
 import CaptureCertGuideModal from './components/capture/CaptureCertGuideModal.vue'
+import TrafficCaptureWorkbenchPane from './components/capture/TrafficCaptureWorkbenchPane.vue'
+import GlobalTooltipOverlay from './components/common/GlobalTooltipOverlay.vue'
+import ModuleErrorBoundary from './components/common/ModuleErrorBoundary.vue'
+import NotificationCenterDrawer from './components/notifications/NotificationCenterDrawer.vue'
+import ToastViewport from './components/notifications/ToastViewport.vue'
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
 import DataBankWorkbenchPane from './components/bank/DataBankWorkbenchPane.vue'
 import LoadNonLoopbackConfirmModal from './components/load/LoadNonLoopbackConfirmModal.vue'
@@ -22,7 +26,6 @@ import AboutModal from './components/modals/AboutModal.vue'
 import ConfirmDialogModal from './components/modals/ConfirmDialogModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
 import ImportExportModal from './components/modals/ImportExportModal.vue'
-import ParseErrorDrawer from './components/modals/ParseErrorDrawer.vue'
 import PortConflictDialog from './components/modals/PortConflictDialog.vue'
 import SettingsModal from './components/modals/SettingsModal.vue'
 import ScenarioWorkbenchPane from './components/scenarios/ScenarioWorkbenchPane.vue'
@@ -35,13 +38,14 @@ import StatusBar from './components/workbench/StatusBar.vue'
 import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
 import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
 import { setLocale as setI18nLocale } from './i18n/index.ts'
-import { hostClient, isTauriRuntime } from './services/hostClient.ts'
+import { hostClient } from './services/hostClient.ts'
 import { useBankStore } from './stores/bank.ts'
 import { useCaptureStore } from './stores/capture.ts'
 import { useDebugStore } from './stores/debug.ts'
 import { useLoadStore } from './stores/load.ts'
 import { useMockProjectsStore } from './stores/mockProjects.ts'
-import { useRequestsStore } from './stores/requests.ts'
+import { useNotificationsStore, type LiveIssueDescriptor } from './stores/notifications.ts'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from './stores/requests.ts'
 import { useScenariosStore } from './stores/scenarios.ts'
 import { useStorageStore } from './stores/storage.ts'
 import { useSyncStore } from './stores/sync.ts'
@@ -69,16 +73,27 @@ import {
   setCompletionVarSets,
   setCompletionWorkspaceVars,
 } from './utils/tplCompletionProvider.ts'
+import {
+  executeCopyTerminalProxyCmd,
+  executeDismissStaleProxy,
+  executeLaunchCaptureBrowser,
+  executeLaunchCaptureTerminal,
+  executeRecheckCaTrust,
+  executeRedetectUpstream,
+  executeRestoreStaleProxy,
+  executeStartAndEnableSystemProxy,
+  executeSwitchUpstreamToDirect,
+  openCaptureCertGuide,
+  openCaptureSettings,
+} from './utils/captureActions.ts'
 import { collectWorkspaceVarCatalog } from './utils/varContext.ts'
 
 const { t } = useI18n()
-const TrafficCaptureWorkbenchPane = defineAsyncComponent(
-  () => import('./components/capture/TrafficCaptureWorkbenchPane.vue'),
-)
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const notifications = useNotificationsStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
@@ -113,13 +128,6 @@ function handleDocumentFocusOut(event: FocusEvent): void {
 }
 
 watch(
-  () => workspace.activeWorkspaceId,
-  () => {
-    undoHistory.clearAll()
-  },
-)
-
-watch(
   () => capture.mutationSeq,
   () => {
     activeInputHasLocalEdits = false
@@ -137,15 +145,20 @@ const unlistenFns: UnlistenFn[] = []
 const hasWorkbenchSidebar = computed(
   () =>
     !workbench.homePageOpen &&
-    Boolean(workspace.activeWorkspaceId) &&
     (workbench.activeModule === 'api_caller' ||
-      (workbench.activeModule === 'mock_service' && Boolean(mockProjects.editingProjectId))),
+      (workbench.activeModule === 'mock_service' &&
+        Boolean(workspace.activeWorkspaceId) &&
+        Boolean(mockProjects.editingProjectId))),
 )
 
 const hasSidebar = computed(
   () =>
     !workbench.homePageOpen &&
     (workbench.activeModule === 'traffic_capture' || hasWorkbenchSidebar.value),
+)
+
+const activeModuleViewKey = computed(() =>
+  workbench.homePageOpen ? 'home' : workbench.activeModule,
 )
 
 const SIDEBAR_ANIMATION_FALLBACK_MS = 300
@@ -214,13 +227,6 @@ function handleToggleActiveSidebar(): void {
   }
 }
 
-const showWelcome = computed(
-  () =>
-    workbench.activeModule === 'api_caller' &&
-    !workspace.activeWorkspaceId &&
-    tabs.tabs.length === 0,
-)
-
 const externalConflictPaths = computed(() => {
   const conflict = workspace.externalChangeConflict
   if (!conflict) return ''
@@ -228,6 +234,299 @@ const externalConflictPaths = computed(() => {
     ? conflict.changed_relative_paths.join(', ')
     : conflict.root_path
 })
+
+function buildLiveIssueDescriptors(): LiveIssueDescriptor[] {
+  const items: LiveIssueDescriptor[] = []
+  const inCaptureView = !workbench.homePageOpen && workbench.activeModule === 'traffic_capture'
+
+  if (capture.status.stale_proxy_snapshot) {
+    const snap = capture.status.stale_proxy_snapshot
+    items.push({
+      key: 'capture_stale_proxy',
+      signature: `${snap.captured_port}:${snap.service_or_scope}`,
+      level: 'error',
+      source: 'capture',
+      title: t('capture.sysProxy.staleBannerTitle'),
+      detail: t('capture.sysProxy.staleBannerDesc', {
+        port: snap.captured_port,
+        scope: snap.service_or_scope,
+      }),
+      shouldToast: true,
+      durationMs: 0,
+      actions: [
+        {
+          id: 'restore-stale',
+          label: t('capture.sysProxy.restoreNow'),
+          variant: 'primary',
+          onClick: () => executeRestoreStaleProxy(t),
+        },
+        {
+          id: 'dismiss-stale',
+          label: t('capture.sysProxy.dismissStale'),
+          variant: 'ghost',
+          onClick: () => executeDismissStaleProxy(t),
+        },
+      ],
+    })
+  }
+
+  if (
+    capture.status.active_upstream_proxy &&
+    capture.status.upstream_proxy_error &&
+    !capture.upstreamErrorBannerDismissed
+  ) {
+    const proxy = capture.status.active_upstream_proxy
+    const detail = capture.status.upstream_proxy_error
+    items.push({
+      key: 'capture_upstream_error',
+      signature: `${proxy}|${detail}`,
+      level: 'error',
+      source: 'capture',
+      title: t('capture.guide.upstreamErrorTitle', { proxy }),
+      detail: t('capture.guide.upstreamErrorDesc', { detail }),
+      shouldToast: true,
+      actions: [
+        {
+          id: 'switch-direct',
+          label: t('capture.guide.switchDirectBtn'),
+          variant: 'primary',
+          onClick: () => executeSwitchUpstreamToDirect(t),
+        },
+        ...(capture.settings.upstream_proxy_mode !== 'manual'
+          ? [
+              {
+                id: 'redetect-upstream',
+                label: t('capture.guide.redetectUpstreamBtn'),
+                variant: 'default' as const,
+                onClick: () => executeRedetectUpstream(t),
+              },
+            ]
+          : []),
+        {
+          id: 'open-proxy-settings',
+          label: t('capture.guide.openProxySettingsBtn'),
+          variant: 'ghost',
+          onClick: () => openCaptureSettings(),
+        },
+      ],
+    })
+  }
+
+  if (
+    capture.status.system_proxy_enabled &&
+    capture.status.sys_proxy_override_interface &&
+    !capture.tunBannerDismissed
+  ) {
+    const iface = capture.status.sys_proxy_override_interface
+    items.push({
+      key: 'capture_tun_override',
+      signature: iface,
+      level: 'warning',
+      source: 'capture',
+      title: t('capture.guide.tunOverrideTitle', { iface }),
+      detail: t('capture.guide.tunOverrideDesc'),
+      shouldToast: inCaptureView,
+      actions: [
+        {
+          id: 'launch-browser',
+          label: t('capture.guide.launchBrowserNowBtn'),
+          variant: 'default',
+          onClick: () => executeLaunchCaptureBrowser(t),
+        },
+        {
+          id: 'launch-terminal',
+          label: t('capture.guide.launchTerminalNowBtn'),
+          variant: 'ghost',
+          onClick: () => executeLaunchCaptureTerminal(t),
+        },
+      ],
+    })
+  }
+
+  if (
+    capture.status.running &&
+    !capture.status.system_proxy_enabled &&
+    !capture.sysProxyOffBannerDismissed
+  ) {
+    const host = capture.status.bind_host
+    const port = capture.status.port
+    items.push({
+      key: 'capture_sysproxy_off',
+      signature: `${host}:${port}`,
+      level: 'info',
+      source: 'capture',
+      title: t('capture.guide.sysProxyOffTitle', { host, port }),
+      detail: t('capture.guide.sysProxyOffDesc'),
+      shouldToast: inCaptureView,
+      actions: [
+        {
+          id: 'enable-sysproxy',
+          label: t('capture.guide.enableSysProxyBtn'),
+          variant: 'primary',
+          onClick: () => executeStartAndEnableSystemProxy(t),
+        },
+        {
+          id: 'launch-browser',
+          label: t('capture.guide.launchBrowserNowBtn'),
+          variant: 'default',
+          onClick: () => executeLaunchCaptureBrowser(t),
+        },
+        {
+          id: 'copy-env',
+          label: t('capture.guide.copyEnvBtn'),
+          variant: 'ghost',
+          onClick: () => executeCopyTerminalProxyCmd(t),
+        },
+      ],
+    })
+  }
+
+  if (
+    capture.status.running &&
+    !capture.status.https_mitm_active &&
+    !capture.httpOnlyBannerDismissed
+  ) {
+    const isManual = capture.settings.https_decrypt_mode === 'http_only'
+    items.push({
+      key: 'capture_http_only',
+      signature: `${capture.settings.https_decrypt_mode}:${capture.status.port}`,
+      level: 'warning',
+      source: 'capture',
+      title: isManual
+        ? t('capture.guide.httpOnlyManualTitle')
+        : t('capture.guide.httpOnlyTitle'),
+      detail: isManual
+        ? t('capture.guide.httpOnlyManualDesc')
+        : t('capture.guide.httpOnlyDesc'),
+      shouldToast: inCaptureView,
+      actions: isManual
+        ? [
+            {
+              id: 'view-details',
+              label: t('notifications.viewDetails'),
+              variant: 'ghost',
+              onClick: () => notifications.openDrawer('issues'),
+            },
+          ]
+        : [
+            {
+              id: 'open-cert-guide',
+              label: t('capture.guide.openCertGuideBtn'),
+              variant: 'default',
+              onClick: () => openCaptureCertGuide(),
+            },
+            {
+              id: 'recheck-trust',
+              label: t('capture.guide.recheckTrustBtn'),
+              variant: 'ghost',
+              onClick: () => executeRecheckCaTrust(t),
+            },
+          ],
+    })
+  }
+
+  if (workspace.externalChangeConflict) {
+    items.push({
+      key: 'external_conflict',
+      signature: externalConflictPaths.value,
+      level: 'warning',
+      source: 'workspace',
+      title: t('workbench.externalReloadTitle'),
+      detail: t('workbench.externalReloadDesc', { paths: externalConflictPaths.value }),
+      shouldToast: true,
+      actions: [
+        {
+          id: 'accept-reload',
+          label: t('workbench.externalReloadAccept'),
+          variant: 'primary',
+          onClick: () => handleAcceptExternalReload(),
+        },
+        {
+          id: 'keep-draft',
+          label: t('workbench.externalReloadKeep'),
+          variant: 'default',
+          onClick: () => handleDismissExternalReload(),
+        },
+      ],
+    })
+  }
+
+  if (workspace.parseErrors.length > 0) {
+    const sig = workspace.parseErrors.map((e) => `${e.relative_path}:${e.error.code}`).join('|')
+    items.push({
+      key: 'parse_errors_mock',
+      signature: sig,
+      level: 'error',
+      source: 'mock',
+      title: t('workbench.parseErrorBannerTitle', { n: workspace.parseErrors.length }),
+      detail: t('parseErrors.subtitle'),
+      shouldToast: true,
+      actions: [
+        {
+          id: 'view-mock-parse-errors',
+          label: t('notifications.viewDetails'),
+          variant: 'primary',
+          onClick: () => notifications.openDrawer('issues'),
+        },
+      ],
+    })
+  }
+
+  if (requests.parseErrors.length > 0) {
+    const sig = requests.parseErrors.map((e) => `${e.relative_path}:${e.error.code}`).join('|')
+    items.push({
+      key: 'parse_errors_personal',
+      signature: sig,
+      level: 'error',
+      source: 'api',
+      title: t('notifications.parseErrorPersonalToast', { n: requests.parseErrors.length }),
+      detail: t('parseErrors.subtitle'),
+      shouldToast: true,
+      actions: [
+        {
+          id: 'view-personal-parse-errors',
+          label: t('notifications.viewDetails'),
+          variant: 'primary',
+          onClick: () => notifications.openDrawer('issues'),
+        },
+      ],
+    })
+  }
+
+  return items
+}
+
+watch(
+  () => [
+    workbench.homePageOpen,
+    workbench.activeModule,
+    workbench.locale,
+    capture.status.stale_proxy_snapshot?.captured_port,
+    capture.status.stale_proxy_snapshot?.service_or_scope,
+    capture.status.active_upstream_proxy,
+    capture.status.upstream_proxy_error,
+    capture.status.system_proxy_enabled,
+    capture.status.sys_proxy_override_interface,
+    capture.status.running,
+    capture.status.bind_host,
+    capture.status.port,
+    capture.status.https_mitm_active,
+    capture.settings.upstream_proxy_mode,
+    capture.settings.https_decrypt_mode,
+    capture.upstreamErrorBannerDismissed,
+    capture.tunBannerDismissed,
+    capture.sysProxyOffBannerDismissed,
+    capture.httpOnlyBannerDismissed,
+    workspace.externalChangeConflict?.root_path,
+    externalConflictPaths.value,
+    workspace.parseErrors.map((e) => `${e.relative_path}:${e.error.code}`).join('|'),
+    requests.parseErrors.map((e) => `${e.relative_path}:${e.error.code}`).join('|'),
+  ],
+  () => {
+    notifications.syncLiveIssues(buildLiveIssueDescriptors())
+  },
+  { immediate: true },
+)
 
 const quickCreateProtocols: Array<{
   protocol: ProtocolKind
@@ -276,18 +575,6 @@ watch(
 )
 
 watch(
-  () => workspace.snapshotRevision,
-  () => {
-    const wsId = workspace.activeWorkspaceId
-    if (!wsId || !workspace.snapshot) return
-    const { syncedTabs } = tabs.reconcileWorkspaceRequests(wsId, requests.activeRequests)
-    for (const item of syncedTabs) {
-      debug.hydrateFromSavedRequest(item.tabId, item.request)
-    }
-  },
-)
-
-watch(
   () => workspace.activeWorkspaceId,
   (nextWsId, prevWsId) => {
     if (nextWsId !== prevWsId) {
@@ -322,12 +609,22 @@ const activeTabExtractVarNames = computed<string[]>(() => {
 
 watch(
   () => [
+    workspace.activeWorkspaceId,
     workspace.draftProject,
     workspace.activeEnvSlug,
     workspace.secretKeyCache,
+    storage.activePersonalEnvSlug,
+    storage.personalEnvs,
   ] as const,
-  ([project, envSlug, secretKeys]) => {
-    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys)
+  ([wsId, project, wsEnvSlug, secretKeys, personalEnvSlug, personalEnvs]) => {
+    const effectiveEnvSlug = wsId ? wsEnvSlug : personalEnvSlug
+    const catalog = collectWorkspaceVarCatalog(
+      project,
+      effectiveEnvSlug,
+      secretKeys,
+      [],
+      personalEnvs,
+    )
     setCompletionEnvVars(
       catalog.envVars.map((item) => ({
         key: item.key,
@@ -350,14 +647,8 @@ watch(
 )
 
 function handleQuickCreateRequest(protocol: ProtocolKind): void {
-  const wsId = workspace.activeWorkspaceId
-  if (!wsId) {
-    workbench.setActiveModule('api_caller')
-    tabs.openQuickRequestTab(protocol)
-    return
-  }
   const draft = requests.createDefaultSavedRequest(protocol)
-  const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
+  const port = workspace.activeMockStatus?.port ?? storage.gatewayPort
   if (draft.url.includes('127.0.0.1:9000')) {
     draft.url = draft.url.replace('127.0.0.1:9000', `127.0.0.1:${port}`)
   }
@@ -365,66 +656,43 @@ function handleQuickCreateRequest(protocol: ProtocolKind): void {
   const created = requests.upsertRequest(draft)
   if (created) {
     undoHistory.recordTreeMutation(
-      wsId,
+      PERSONAL_REQUEST_SCOPE,
       beforeTree,
       requests.captureTreeSnapshot(),
       'undo.createRequest',
     )
     workbench.setActiveModule('api_caller')
-    const opened = tabs.openRequestTab(wsId, created)
+    const opened = tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, created)
     tabs.markTabDirty(opened.id, true)
   }
 }
 
 function handleCopyFromMockInEmptyState(): void {
-  const wsId = workspace.activeWorkspaceId
-  if (!wsId || workspace.activeApis.length === 0) return
+  if (workspace.activeApis.length === 0) return
   const beforeTree = requests.captureTreeSnapshot()
   const copied = requests.copyFromMockApis(workspace.activeApis, workspace.activeBaseUrl)
   if (copied.length > 0) {
     undoHistory.recordTreeMutation(
-      wsId,
+      PERSONAL_REQUEST_SCOPE,
       beforeTree,
       requests.captureTreeSnapshot(),
       'undo.copyFromMockRoutes',
     )
-    const firstTab = tabs.openRequestTab(wsId, copied[0])
+    const firstTab = tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, copied[0])
     tabs.markTabDirty(firstTab.id, true)
   }
 }
 
-async function handleOpenLocalFolder(): Promise<void> {
-  if (!isTauriRuntime()) {
-    undoHistory.showUndoToast('danger', t('workbench.browserPreviewPickFolderHint'), 4000)
-    return
-  }
+async function handleOpenStorageFolder(): Promise<void> {
   try {
-    const picked = await hostClient.pickFolder()
-    if (!picked) return
-    if (
-      workspace.hasUnsavedChanges &&
-      !(await workbench.requestConfirm({
-        title: t('workbench.workspaceSelect'),
-        message: t('workbench.confirmDiscardUnsavedSwitch'),
-        detail: picked,
-        confirmText: t('confirm.confirmAction'),
-        tone: 'warning',
-      }))
-    ) {
-      return
-    }
-    const prevWorkspaceId = workspace.activeWorkspaceId
-    const snap = await workspace.openWorkspace(picked)
-    if (snap) {
-      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
-        tabs.closeWorkspaceTabs(prevWorkspaceId)
-      }
-      workbench.setActiveModule('api_caller')
-    } else if (workspace.lastError) {
-      undoHistory.showUndoToast('danger', formatHostError(workspace.lastError, workbench.locale), 4000)
-    }
+    await hostClient.storageOpenRoot()
   } catch (err: unknown) {
-    undoHistory.showUndoToast('danger', formatHostError(err, workbench.locale), 4000)
+    notifications.notify({
+      level: 'error',
+      source: 'workspace',
+      title: formatHostError(err, workbench.locale),
+      durationMs: 4000,
+    })
   }
 }
 
@@ -535,7 +803,12 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
       event.preventDefault()
       void capture.toggleProxy().then((ok) => {
         if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
-          undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+          notifications.notify({
+            level: 'error',
+            source: 'capture',
+            title: formatHostError(capture.lastError, workbench.locale),
+            durationMs: 4000,
+          })
         }
       })
       return
@@ -544,7 +817,12 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
       event.preventDefault()
       void capture.setSystemProxy(!capture.status.system_proxy_enabled).then((ok) => {
         if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
-          undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+          notifications.notify({
+            level: 'error',
+            source: 'capture',
+            title: formatHostError(capture.lastError, workbench.locale),
+            durationMs: 4000,
+          })
         }
       })
       return
@@ -553,7 +831,12 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
       event.preventDefault()
       void capture.setBreakpointsEnabled(!capture.status.breakpoints_enabled).then((ok) => {
         if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
-          undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+          notifications.notify({
+            level: 'error',
+            source: 'capture',
+            title: formatHostError(capture.lastError, workbench.locale),
+            durationMs: 4000,
+          })
         }
       })
       return
@@ -746,7 +1029,7 @@ async function handleMenuAction(action: string): Promise<void> {
       if (!hasBlockingModalOpen()) handleQuickCreateRequest('http')
       break
     case 'open_folder':
-      await handleOpenLocalFolder()
+      await handleOpenStorageFolder()
       break
     case 'import_export':
       workbench.setImportExportModalOpen(true)
@@ -881,6 +1164,7 @@ onMounted(async () => {
   void capture.subscribeEvents()
 
   await storage.initialize()
+  await requests.loadPersonalCollection(true)
   await mockProjects.refreshProjects()
   if (!unmounted && storage.isServerSignedIn) {
     void mockProjects.refreshCloudProjects()
@@ -929,33 +1213,6 @@ function badgeForRequest(req: SavedRequestSpec) {
 
     <!-- Zone 1: Top Workbench Bar -->
     <TopWorkbenchBar />
-
-    <!-- Non-blocking Workspace Parse Error Banner (surfaces critical errors above bottom status bar) -->
-    <div
-      v-if="workspace.parseErrors.length > 0"
-      class="parse-error-banner"
-      role="alert"
-      data-testid="parse-error-banner"
-    >
-      <div class="conflict-copy">
-        <AlertTriangle :size="15" class="conflict-icon" />
-        <div class="conflict-text">
-          <strong class="conflict-title">
-            {{ t('workbench.parseErrorBannerTitle', { n: workspace.parseErrors.length }) }}
-          </strong>
-        </div>
-      </div>
-      <div class="conflict-actions">
-        <button
-          type="button"
-          class="sm-btn sm-btn--sm sm-btn--danger"
-          data-testid="parse-error-banner-open"
-          @click="workbench.setParseErrorDrawerOpen(true)"
-        >
-          <span>{{ t('workbench.parseErrorBannerAction') }}</span>
-        </button>
-      </div>
-    </div>
 
     <!-- Non-blocking External Disk Change Draft Conflict Banner -->
     <div
@@ -1015,14 +1272,17 @@ function badgeForRequest(req: SavedRequestSpec) {
         @transitionend="handleSidebarTransitionEnd"
       >
         <div class="sm-sidebar-slot-inner" data-sm-motion-preserve>
-          <RequestCollectionSidebar v-if="workbench.activeModule === 'api_caller'" />
-          <MockRoutesSidebar v-else-if="workbench.activeModule === 'mock_service'" />
+          <ModuleErrorBoundary :reset-key="activeModuleViewKey">
+            <RequestCollectionSidebar v-if="workbench.activeModule === 'api_caller'" />
+            <MockRoutesSidebar v-else-if="workbench.activeModule === 'mock_service'" />
+          </ModuleErrorBoundary>
         </div>
       </div>
 
       <main class="sm-workbench-main" data-testid="workbench-main">
-        <!-- Home / Welcome Screen (explicit home view, or cold start with no active workspace & tabs) -->
-        <HomeWelcomePane v-if="workbench.homePageOpen || showWelcome" />
+        <ModuleErrorBoundary :reset-key="activeModuleViewKey">
+        <!-- Home / Welcome Screen (explicit home view at cold start or via rail Home) -->
+        <HomeWelcomePane v-if="workbench.homePageOpen" />
 
         <!-- Three-Way Sync & Conflict Diff Workbench -->
         <SyncWorkbenchPane v-else-if="workbench.activeModule === 'sync'" />
@@ -1103,10 +1363,7 @@ function badgeForRequest(req: SavedRequestSpec) {
                     :key="req.id"
                     type="button"
                     class="recent-api-chip"
-                    @click="
-                      workspace.activeWorkspaceId &&
-                        tabs.openRequestTab(workspace.activeWorkspaceId, req)
-                    "
+                    @click="tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, req)"
                   >
                     <span
                       class="sm-proto-badge sm-proto-badge--sm"
@@ -1122,6 +1379,7 @@ function badgeForRequest(req: SavedRequestSpec) {
             </div>
           </section>
         </template>
+        </ModuleErrorBoundary>
       </main>
     </div>
 
@@ -1131,7 +1389,7 @@ function badgeForRequest(req: SavedRequestSpec) {
     <!-- Global Modals & Drawers -->
     <CreateMockProjectModal />
     <PortConflictDialog />
-    <ParseErrorDrawer />
+    <NotificationCenterDrawer />
     <CommandPaletteModal />
     <SettingsModal />
     <AboutModal />
@@ -1140,33 +1398,12 @@ function badgeForRequest(req: SavedRequestSpec) {
     <LoadNonLoopbackConfirmModal />
     <ConfirmDialogModal />
     <CaptureCertGuideModal />
-
-    <div
-      v-if="undoHistory.toast"
-      class="undo-toast"
-      :class="`undo-toast--${undoHistory.toast.tone}`"
-      role="status"
-      aria-live="polite"
-      data-testid="undo-toast"
-    >
-      {{ undoHistory.toast.text }}
-    </div>
+    <ToastViewport />
+    <GlobalTooltipOverlay />
   </div>
 </template>
 
 <style scoped>
-.parse-error-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 14px;
-  background: var(--sm-wb-danger-soft);
-  border-bottom: 1px solid var(--sm-wb-danger-border);
-  color: var(--sm-wb-danger);
-  flex-shrink: 0;
-}
-
 .external-conflict-banner {
   display: flex;
   align-items: center;
@@ -1380,29 +1617,5 @@ function badgeForRequest(req: SavedRequestSpec) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.undo-toast {
-  position: fixed;
-  left: 50%;
-  bottom: 40px;
-  transform: translateX(-50%);
-  z-index: var(--sm-wb-z-toast);
-  max-width: min(460px, calc(100vw - 32px));
-  padding: 6px 14px;
-  border-radius: var(--sm-wb-radius-md);
-  border: 1px solid var(--sm-wb-border-strong);
-  background: var(--sm-wb-elevated);
-  color: var(--sm-wb-text);
-  box-shadow: var(--sm-wb-shadow-popover);
-  font-size: 12px;
-  font-weight: 500;
-  pointer-events: none;
-}
-
-.undo-toast--danger {
-  border-color: var(--sm-wb-danger-border);
-  background: var(--sm-wb-danger-soft);
-  color: var(--sm-wb-danger);
 }
 </style>

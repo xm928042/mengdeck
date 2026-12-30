@@ -22,7 +22,11 @@
         "resizable": true,
         "visible": false,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 14,
+          "y": 27
+        }
       }
     ],
     "security": {

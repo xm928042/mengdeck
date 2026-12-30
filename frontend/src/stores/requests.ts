@@ -1,11 +1,13 @@
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   ApiSpec,
   DesktopHostError,
+  PersonalRequestsSnapshot,
   ProtocolKind,
   SavedRequestSpec,
+  WorkspaceParseError,
   WorkspaceSnapshot,
 } from '../types/host.ts'
 import { cloneValue, defaultMethodForProtocol } from '../utils/apiDraft.ts'
@@ -23,7 +25,8 @@ import {
   type MoveDirectoryResult,
   type RequestMoveAnchor,
 } from '../utils/requestTree.ts'
-import { useWorkspaceStore } from './workspace.ts'
+
+export const PERSONAL_REQUEST_SCOPE = '__personal__'
 
 export interface RequestTreeSnapshot {
   requests: SavedRequestSpec[]
@@ -82,8 +85,6 @@ function parseGrpcPath(path: string): { service: string; method: string } {
 }
 
 export const useRequestsStore = defineStore('requests', () => {
-  const workspace = useWorkspaceStore()
-
   let client: HostClient = hostClient
   let requestEditSeq = 0
   let lastSyncedWorkspaceId: string | null = null
@@ -96,18 +97,50 @@ export const useRequestsStore = defineStore('requests', () => {
   const draftDirectories = ref<string[]>([])
   const personalRequests = shallowRef<SavedRequestSpec[]>([])
   const personalDirectories = ref<string[]>([])
+  const parseErrors = ref<WorkspaceParseError[]>([])
+  const loaded = ref<boolean>(false)
   const personalSaving = ref<boolean>(false)
   const isDirty = ref<boolean>(false)
   const saving = ref<boolean>(false)
   const lastError = ref<DesktopHostError | null>(null)
   const requestsRevision = ref<number>(0)
+  const dirtyContentRevision = ref<number>(0)
 
   const activeRequests = computed<SavedRequestSpec[]>(() => [...draftRequests.value])
   const activeDirectories = computed<string[]>(() => [...draftDirectories.value])
+  const dirtyRequestIds = computed<string[]>(() => {
+    void dirtyContentRevision.value
+    return Array.from(dirtyContentRequestIds)
+  })
+
+  function markContentDirtyId(id: string): void {
+    dirtyContentRequestIds.add(id)
+    dirtyContentRevision.value += 1
+  }
+
+  function unmarkContentDirtyId(id: string): void {
+    if (dirtyContentRequestIds.delete(id)) {
+      dirtyContentRevision.value += 1
+    }
+  }
+
+  function clearContentDirtyIds(): void {
+    if (dirtyContentRequestIds.size > 0) {
+      dirtyContentRequestIds.clear()
+      dirtyContentRevision.value += 1
+    }
+  }
+
+  function replaceContentDirtyIds(ids: Iterable<string>): void {
+    dirtyContentRequestIds.clear()
+    for (const id of ids) {
+      dirtyContentRequestIds.add(id)
+    }
+    dirtyContentRevision.value += 1
+  }
 
   function markDirty(dirty: boolean): void {
     isDirty.value = dirty
-    workspace.setRequestsDirty(dirty)
   }
 
   function bumpEditSeq(): void {
@@ -136,10 +169,7 @@ export const useRequestsStore = defineStore('requests', () => {
   function restoreTreeSnapshot(snap: RequestTreeSnapshot): void {
     draftRequests.value = cloneValue(snap.requests)
     draftDirectories.value = [...snap.directories]
-    dirtyContentRequestIds.clear()
-    for (const id of snap.dirtyContentRequestIds) {
-      dirtyContentRequestIds.add(id)
-    }
+    replaceContentDirtyIds(snap.dirtyContentRequestIds)
     treeRenamedNames.clear()
     for (const [id, name] of snap.treeRenamedNames) {
       treeRenamedNames.set(id, name)
@@ -148,17 +178,27 @@ export const useRequestsStore = defineStore('requests', () => {
   }
 
   function clearContentDirty(requestId: string): void {
-    dirtyContentRequestIds.delete(requestId)
+    unmarkContentDirtyId(requestId)
+  }
+
+  function applyPersistedPersonalSnapshot(snap: PersonalRequestsSnapshot): void {
+    const nextReqs = cloneValue(snap.requests ?? [])
+    const nextDirs = [...(snap.directories ?? [])]
+    personalRequests.value = nextReqs
+    personalDirectories.value = nextDirs
+    parseErrors.value = cloneValue(snap.parse_errors ?? [])
+    loaded.value = true
   }
 
   function resetForWorkspace(): void {
     requestEditSeq += 1
     lastSyncedWorkspaceId = null
-    dirtyContentRequestIds.clear()
+    clearContentDirtyIds()
     treeRenamedNames.clear()
     treeSavePending = false
     draftRequests.value = []
     draftDirectories.value = []
+    parseErrors.value = []
     markDirty(false)
     saving.value = false
     lastError.value = null
@@ -175,7 +215,7 @@ export const useRequestsStore = defineStore('requests', () => {
       return
     }
     lastSyncedWorkspaceId = snap.record.id
-    dirtyContentRequestIds.clear()
+    clearContentDirtyIds()
     treeRenamedNames.clear()
     treeSavePending = false
     draftRequests.value = cloneValue(snap.requests ?? [])
@@ -185,18 +225,27 @@ export const useRequestsStore = defineStore('requests', () => {
     requestsRevision.value += 1
   }
 
-  watch(
-    () => [workspace.activeWorkspaceId, workspace.snapshotRevision] as const,
-    ([wsId]) => {
-      if (!wsId) {
-        resetForWorkspace()
-        return
+  async function loadPersonalCollection(force = false): Promise<SavedRequestSpec[]> {
+    lastError.value = null
+    try {
+      const snap = await client.personalRequestList()
+      applyPersistedPersonalSnapshot(snap)
+      if (force || !isDirty.value) {
+        lastSyncedWorkspaceId = PERSONAL_REQUEST_SCOPE
+        clearContentDirtyIds()
+        treeRenamedNames.clear()
+        treeSavePending = false
+        draftRequests.value = cloneValue(snap.requests ?? [])
+        draftDirectories.value = [...(snap.directories ?? [])]
+        markDirty(false)
+        requestsRevision.value += 1
       }
-      const force = wsId !== lastSyncedWorkspaceId || !workspace.requestsDirty
-      syncFromSnapshot(workspace.snapshot, force)
-    },
-    { immediate: true },
-  )
+      return [...draftRequests.value]
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return [...draftRequests.value]
+    }
+  }
 
   function createDefaultSavedRequest(
     protocol: ProtocolKind = 'http',
@@ -284,7 +333,7 @@ export const useRequestsStore = defineStore('requests', () => {
     }
     draftRequests.value = nextList
     if (options?.markContentDirty !== false) {
-      dirtyContentRequestIds.add(trimmedId)
+      markContentDirtyId(trimmedId)
       treeRenamedNames.delete(trimmedId)
     }
     bumpEditSeq()
@@ -314,7 +363,7 @@ export const useRequestsStore = defineStore('requests', () => {
     const nextList = [...draftRequests.value]
     nextList.splice(idx, 1)
     draftRequests.value = nextList
-    dirtyContentRequestIds.delete(id)
+    unmarkContentDirtyId(id)
     treeRenamedNames.delete(id)
     bumpEditSeq()
     return true
@@ -667,7 +716,7 @@ export const useRequestsStore = defineStore('requests', () => {
     draftDirectories.value = nextDirs
     draftRequests.value = nextReqs
     for (const id of removedIds) {
-      dirtyContentRequestIds.delete(id)
+      unmarkContentDirtyId(id)
       treeRenamedNames.delete(id)
     }
     bumpEditSeq()
@@ -687,7 +736,7 @@ export const useRequestsStore = defineStore('requests', () => {
     if (removedIds.length === 0) return []
     draftRequests.value = nextReqs
     for (const id of removedIds) {
-      dirtyContentRequestIds.delete(id)
+      unmarkContentDirtyId(id)
       treeRenamedNames.delete(id)
     }
     bumpEditSeq()
@@ -713,27 +762,42 @@ export const useRequestsStore = defineStore('requests', () => {
     return true
   }
 
-  function copyFromMockApis(apis: ApiSpec[], baseUrl: string): SavedRequestSpec[] {
+  function copyFromMockApis(
+    apis: ApiSpec[],
+    baseUrl: string,
+    options?: { targetDir?: string },
+  ): SavedRequestSpec[] {
     if (apis.length === 0) return []
+
+    const baseDir = normalizeDirectoryPath(options?.targetDir ?? '')
+    const withBaseDir = (raw: string): string => {
+      const clean = normalizeDirectoryPath(raw)
+      if (!baseDir) return clean
+      return clean ? `${baseDir}/${clean}` : baseDir
+    }
 
     const existingSignatures = new Set(
       draftRequests.value.map(
-        (req) => `${req.protocol}:${req.method.trim().toUpperCase()}:${req.url.trim()}`,
+        (req) =>
+          `${normalizeDirectoryPath(req.directory_path)}:${req.protocol}:${req.method.trim().toUpperCase()}:${req.url.trim()}`,
       ),
     )
     const nextDirs = new Set(draftDirectories.value)
+    if (baseDir) {
+      nextDirs.add(baseDir)
+    }
     const created: SavedRequestSpec[] = []
 
     for (const api of apis) {
       const method = (api.method || defaultMethodForProtocol(api.protocol)).toUpperCase()
       const url = buildLocalMockRequestUrl(api, baseUrl)
-      const signature = `${api.protocol}:${method}:${url.trim()}`
+      const dir = withBaseDir(api.directory_path)
+      const signature = `${dir}:${api.protocol}:${method}:${url.trim()}`
       if (existingSignatures.has(signature)) {
         continue
       }
       existingSignatures.add(signature)
 
-      const dir = normalizeDirectoryPath(api.directory_path)
       if (dir) {
         nextDirs.add(dir)
       }
@@ -784,14 +848,77 @@ export const useRequestsStore = defineStore('requests', () => {
     return created
   }
 
-  async function runSingleTreePersist(): Promise<boolean> {
-    const wsId = workspace.activeWorkspaceId
-    if (!wsId) return false
+  function importSavedRequests(
+    incoming: SavedRequestSpec[],
+    incomingDirs: string[] = [],
+    options?: { targetDir?: string },
+  ): { added: SavedRequestSpec[]; skippedDuplicates: number } {
+    const baseDir = normalizeDirectoryPath(options?.targetDir ?? '')
+    const withBaseDir = (raw: string): string => {
+      const clean = normalizeDirectoryPath(raw)
+      if (!baseDir) return clean
+      return clean ? `${baseDir}/${clean}` : baseDir
+    }
 
+    const nextDirs = new Set(
+      draftDirectories.value.map((d) => normalizeDirectoryPath(d)).filter(Boolean),
+    )
+    if (baseDir) {
+      nextDirs.add(baseDir)
+    }
+    for (const rawDir of incomingDirs) {
+      const clean = withBaseDir(rawDir)
+      if (clean) nextDirs.add(clean)
+    }
+
+    const sigOf = (req: SavedRequestSpec): string =>
+      `${normalizeDirectoryPath(req.directory_path)}|${req.protocol}|${req.method.trim().toUpperCase()}|${req.url.trim()}|${req.name.trim()}`
+
+    const existingSigs = new Set(draftRequests.value.map(sigOf))
+    const usedIds = new Set(draftRequests.value.map((r) => r.id))
+    const added: SavedRequestSpec[] = []
+    let skippedDuplicates = 0
+
+    for (const item of incoming) {
+      const dir = withBaseDir(item.directory_path)
+      if (dir) nextDirs.add(dir)
+
+      const cloned: SavedRequestSpec = {
+        ...cloneValue(item),
+        directory_path: dir,
+        method: (item.method || defaultMethodForProtocol(item.protocol)).toUpperCase(),
+        sort_order: draftRequests.value.length + added.length,
+      }
+      const sig = sigOf(cloned)
+      if (existingSigs.has(sig)) {
+        skippedDuplicates += 1
+        continue
+      }
+      existingSigs.add(sig)
+
+      if (!cloned.id || usedIds.has(cloned.id)) {
+        cloned.id = generateRequestId()
+      }
+      usedIds.add(cloned.id)
+      added.push(cloned)
+    }
+
+    const dirsChanged = nextDirs.size !== draftDirectories.value.length
+    if (added.length > 0 || dirsChanged) {
+      draftDirectories.value = Array.from(nextDirs)
+      if (added.length > 0) {
+        draftRequests.value = [...draftRequests.value, ...added]
+      }
+      bumpEditSeq()
+    }
+    return { added, skippedDuplicates }
+  }
+
+  async function runSingleTreePersist(): Promise<boolean> {
     const savingEditSeq = requestEditSeq
     const renamedSnapshot = new Map(treeRenamedNames)
     const persistedById = new Map<string, SavedRequestSpec>()
-    for (const item of workspace.snapshot?.requests ?? []) {
+    for (const item of personalRequests.value) {
       persistedById.set(item.id, item)
     }
 
@@ -817,11 +944,8 @@ export const useRequestsStore = defineStore('requests', () => {
     const payloadDirs = [...draftDirectories.value]
     lastError.value = null
     try {
-      const saved = await client.workspaceSaveRequests(wsId, payloadRequests, payloadDirs)
-      if (workspace.activeWorkspaceId !== wsId) {
-        return true
-      }
-      workspace.applyRequestsSnapshot(saved)
+      const saved = await client.personalRequestSaveAll(payloadRequests, payloadDirs)
+      applyPersistedPersonalSnapshot(saved)
       for (const [id, name] of renamedSnapshot.entries()) {
         if (treeRenamedNames.get(id) === name) {
           treeRenamedNames.delete(id)
@@ -830,19 +954,17 @@ export const useRequestsStore = defineStore('requests', () => {
       if (requestEditSeq === savingEditSeq) {
         if (dirtyContentRequestIds.size === 0) {
           draftRequests.value = cloneValue(saved.requests ?? [])
-          draftDirectories.value = cloneValue(saved.request_directories ?? [])
+          draftDirectories.value = [...(saved.directories ?? [])]
           markDirty(false)
           requestsRevision.value += 1
         } else {
-          draftDirectories.value = cloneValue(saved.request_directories ?? [])
+          draftDirectories.value = [...(saved.directories ?? [])]
           markDirty(true)
         }
       }
       return true
     } catch (err: unknown) {
-      if (workspace.activeWorkspaceId === wsId) {
-        lastError.value = parseHostError(err)
-      }
+      lastError.value = parseHostError(err)
       return false
     }
   }
@@ -867,36 +989,28 @@ export const useRequestsStore = defineStore('requests', () => {
     return treeSavePromise
   }
 
-  async function saveRequests(): Promise<WorkspaceSnapshot | null> {
-    const wsId = workspace.activeWorkspaceId
-    if (!wsId) return null
-
+  async function saveRequests(): Promise<PersonalRequestsSnapshot | null> {
     const savingEditSeq = requestEditSeq
     saving.value = true
     lastError.value = null
     try {
-      const saved = await client.workspaceSaveRequests(
-        wsId,
+      const saved = await client.personalRequestSaveAll(
         cloneValue(draftRequests.value),
         [...draftDirectories.value],
       )
-      if (workspace.activeWorkspaceId === wsId) {
-        workspace.applyRequestsSnapshot(saved)
-        if (requestEditSeq === savingEditSeq) {
-          dirtyContentRequestIds.clear()
-          treeRenamedNames.clear()
-          draftRequests.value = cloneValue(saved.requests ?? [])
-          draftDirectories.value = cloneValue(saved.request_directories ?? [])
-          markDirty(false)
-          requestsRevision.value += 1
-        }
+      applyPersistedPersonalSnapshot(saved)
+      if (requestEditSeq === savingEditSeq) {
+        clearContentDirtyIds()
+        treeRenamedNames.clear()
+        draftRequests.value = cloneValue(saved.requests ?? [])
+        draftDirectories.value = [...(saved.directories ?? [])]
+        markDirty(false)
+        requestsRevision.value += 1
       }
       return saved
     } catch (err: unknown) {
       // Keep draftRequests and isDirty intact on save failures (including secret-leak blocks).
-      if (workspace.activeWorkspaceId === wsId) {
-        lastError.value = parseHostError(err)
-      }
+      lastError.value = parseHostError(err)
       return null
     } finally {
       saving.value = false
@@ -907,8 +1021,13 @@ export const useRequestsStore = defineStore('requests', () => {
     lastError.value = null
     try {
       const snap = await client.personalRequestList()
-      personalRequests.value = cloneValue(snap.requests ?? [])
-      personalDirectories.value = [...(snap.directories ?? [])]
+      applyPersistedPersonalSnapshot(snap)
+      if (!isDirty.value) {
+        lastSyncedWorkspaceId = PERSONAL_REQUEST_SCOPE
+        draftRequests.value = cloneValue(snap.requests ?? [])
+        draftDirectories.value = [...(snap.directories ?? [])]
+        requestsRevision.value += 1
+      }
       return personalRequests.value
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
@@ -937,8 +1056,12 @@ export const useRequestsStore = defineStore('requests', () => {
       payload.pre_steps = cloneValue(payload.pre_steps ?? [])
       payload.post_steps = cloneValue(payload.post_steps ?? [])
       const snap = await client.personalRequestSave(payload)
-      personalRequests.value = cloneValue(snap.requests ?? [])
-      personalDirectories.value = [...(snap.directories ?? [])]
+      applyPersistedPersonalSnapshot(snap)
+      if (!isDirty.value) {
+        draftRequests.value = cloneValue(snap.requests ?? [])
+        draftDirectories.value = [...(snap.directories ?? [])]
+        requestsRevision.value += 1
+      }
       return personalRequests.value.find((item) => item.id === trimmedId) ?? payload
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
@@ -956,6 +1079,10 @@ export const useRequestsStore = defineStore('requests', () => {
       const ok = await client.personalRequestDelete(trimmedId)
       if (ok) {
         personalRequests.value = personalRequests.value.filter((item) => item.id !== trimmedId)
+        if (!isDirty.value) {
+          draftRequests.value = draftRequests.value.filter((item) => item.id !== trimmedId)
+          requestsRevision.value += 1
+        }
       }
       return ok
     } catch (err: unknown) {
@@ -969,9 +1096,12 @@ export const useRequestsStore = defineStore('requests', () => {
     draftDirectories,
     personalRequests,
     personalDirectories,
+    parseErrors,
+    loaded,
     personalSaving,
     activeRequests,
     activeDirectories,
+    dirtyRequestIds,
     isDirty,
     saving,
     lastError,
@@ -980,6 +1110,7 @@ export const useRequestsStore = defineStore('requests', () => {
     clearError,
     resetForWorkspace,
     syncFromSnapshot,
+    loadPersonalCollection,
     createDefaultSavedRequest,
     upsertRequest,
     renameRequest,
@@ -997,6 +1128,7 @@ export const useRequestsStore = defineStore('requests', () => {
     deleteDirectoryWithRequests,
     deleteRootRequests,
     copyFromMockApis,
+    importSavedRequests,
     captureTreeSnapshot,
     restoreTreeSnapshot,
     clearContentDirty,

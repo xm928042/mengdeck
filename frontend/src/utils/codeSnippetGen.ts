@@ -1,4 +1,5 @@
 import type {
+  EnvironmentSpec,
   GrpcCallType,
   MultipartFieldSpec,
   ProtocolKind,
@@ -750,6 +751,7 @@ export function buildSnippetVariableContext(
   project: SimMockProjectEnvelope | null | undefined,
   activeEnvSlug: string | null | undefined,
   secretKeyCache: Record<string, string[]> = {},
+  personalEnvs: EnvironmentSpec[] = [],
 ): SnippetVariableContext {
   const envVars: Record<string, string> = {}
   const globalVars: Record<string, string> = {}
@@ -759,6 +761,8 @@ export function buildSnippetVariableContext(
     project,
     activeEnvSlug,
     secretKeyCache,
+    [],
+    personalEnvs,
   )
   for (const entry of catalog.envVars) {
     if (entry.isSecret) {
@@ -1401,7 +1405,7 @@ export function normalizeSnippetRequest(
 
   if (opts.includeAutoHeaders && protocolGroup === 'http') {
     if (!disabledSet.has('user-agent') && !customKeys.has('user-agent')) {
-      headers.push({ key: 'User-Agent', value: 'SimMock/1.0.0' })
+      headers.push({ key: 'User-Agent', value: 'MengDeck/1.0.0' })
       customKeys.add('user-agent')
     }
     if (isSse && !disabledSet.has('accept') && !customKeys.has('accept')) {

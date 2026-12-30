@@ -13,6 +13,17 @@ use crate::menu::{MenuActionPayload, UiLocale, EVENT_MENU_ACTION};
 /// Identifier used to register and update the primary desktop tray icon.
 pub const MAIN_TRAY_ID: &str = "main_tray";
 
+#[cfg(target_os = "macos")]
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-icon-template.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-icon.png");
+
+/// Loads the platform-appropriate transparent system tray icon image.
+pub fn load_tray_icon() -> Result<tauri::image::Image<'static>, String> {
+    tauri::image::Image::from_bytes(TRAY_ICON_PNG)
+        .map_err(|e| format!("failed to decode tray icon PNG: {e}"))
+}
+
 /// Running mock service summary synchronized into the desktop system tray.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrayServiceSummary {
@@ -420,7 +431,16 @@ impl TrayState {
                 }
             });
 
-        if let Some(icon) = app.default_window_icon().cloned() {
+        if let Ok(icon) = load_tray_icon() {
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.icon_templated(icon);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder = builder.icon(icon);
+            }
+        } else if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon);
         }
 
@@ -512,5 +532,49 @@ mod tests {
         assert_eq!(tray.current_locale(), UiLocale::EnUs);
         tray.set_locale(None, UiLocale::ZhCn).expect("set zh");
         assert_eq!(tray.current_locale(), UiLocale::ZhCn);
+    }
+
+    #[test]
+    fn tray_icon_assets_decode_with_transparent_corners() {
+        let template_bytes = include_bytes!("../icons/tray-icon-template.png");
+        let template =
+            tauri::image::Image::from_bytes(template_bytes).expect("decode template icon");
+        assert_eq!((template.width(), template.height()), (44, 44));
+        let t_rgba = template.rgba();
+        let t_corners = [
+            (0usize, 0usize),
+            (43, 0),
+            (0, 43),
+            (43, 43),
+        ];
+        for (x, y) in t_corners {
+            let idx = (y * 44 + x) * 4;
+            assert_eq!(t_rgba[idx + 3], 0, "template corner ({x},{y}) must be transparent");
+        }
+        let mut t_opaque = 0usize;
+        for px in t_rgba.chunks_exact(4) {
+            if px[3] > 0 {
+                assert_eq!(
+                    (px[0], px[1], px[2]),
+                    (0, 0, 0),
+                    "macOS template icon pixels must be pure black RGB"
+                );
+                if px[3] >= 200 {
+                    t_opaque += 1;
+                }
+            }
+        }
+        assert!(t_opaque > 150, "template icon must contain visible foreground mark");
+
+        let color_bytes = include_bytes!("../icons/tray-icon.png");
+        let color = tauri::image::Image::from_bytes(color_bytes).expect("decode color tray icon");
+        assert_eq!((color.width(), color.height()), (64, 64));
+        let c_rgba = color.rgba();
+        for (x, y) in [(0usize, 0usize), (63, 0), (0, 63), (63, 63)] {
+            let idx = (y * 64 + x) * 4;
+            assert_eq!(c_rgba[idx + 3], 0, "color tray corner ({x},{y}) must be transparent");
+        }
+        let c_opaque = c_rgba.chunks_exact(4).filter(|px| px[3] >= 200).count();
+        assert!(c_opaque > 1000, "color tray icon must contain rounded badge foreground");
     }
 }

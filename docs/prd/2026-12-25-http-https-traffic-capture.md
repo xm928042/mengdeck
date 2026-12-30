@@ -3,9 +3,9 @@
 > **功能标识**：`http-https-traffic-capture`  
 > **创建日期**：`2026-12-25`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（单仓原生能力，零修改 `simmock-core` 与 `simmock-server`）  
+> **涉及仓库**：`mengdeck`（单仓原生能力，零修改 `simmock-core` 与 `simmock-server`）  
 > **关联架构文档**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md) · [2026-12-25-product-positioning-and-module-boundaries.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/2026-12-25-product-positioning-and-module-boundaries.md)  
-> **关联 UI 设计规格**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/pages/traffic-capture.md)
+> **关联 UI 设计规格**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/design-system/mengdeck/pages/traffic-capture.md)
 
 ---
 
@@ -13,10 +13,10 @@
 
 ### 1.1 要解决的真实痛点
 
-- **现有流量观测范围受限**：桌面端目前已具备 Mock 入站流量抽屉 [LiveTrafficDrawer.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/traffic/LiveTrafficDrawer.vue) 与出站调试日志抽屉 [OutboundConsoleDrawer.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/traffic/OutboundConsoleDrawer.vue)，但它们**仅覆盖经过本地 Mock 端口或 SimMock 自身发出的请求**，无法捕获浏览器、桌面客户端、命令行工具或第三方应用发往真实服务的 HTTP/HTTPS 流量。
+- **现有流量观测范围受限**：桌面端目前已具备 Mock 入站流量抽屉 [LiveTrafficDrawer.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/traffic/LiveTrafficDrawer.vue) 与出站调试日志抽屉 [OutboundConsoleDrawer.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/traffic/OutboundConsoleDrawer.vue)，但它们**仅覆盖经过本地 Mock 端口或 SimMock 自身发出的请求**，无法捕获浏览器、桌面客户端、命令行工具或第三方应用发往真实服务的 HTTP/HTTPS 流量。
 - **排障链路割裂**：测试与研发工程师通常需要同时打开抓包工具、代理软件（如 Clash/公司代理）与 API 调试/Mock 工具，在抓包后手动复制 cURL、改参重放、截取请求或篡改响应模拟异常，操作割裂且容易把真实鉴权凭据带进 Git 仓。
 - **体积与性能矛盾**：市面上跨平台抓包工具往往基于 Electron 或 JVM，安装包体积动辄上百 MB、空闲内存数百 MB；SimMock 需要以**极小二进制增量与原生 Rust 高性能**交付完整的抓包、HTTPS 解密、系统代理接管、发送/接收断点拦截修改与重放闭环。
-- **低耦合优先落地**：相较于涉及三仓契约联动的「环境 / 数据银行 / 多 Server 连接源」重构，本地代理抓包能力高度独立，可作为 `simmock-desktop` 单仓原生能力优先交付。
+- **低耦合优先落地**：相较于涉及三仓契约联动的「环境 / 数据银行 / 多 Server 连接源」重构，本地代理抓包能力高度独立，可作为 `mengdeck` 单仓原生能力优先交付。
 
 ### 1.2 标杆产品深度对标（Reqable / Fiddler / Charles）
 
@@ -57,7 +57,7 @@
 - **发送前/接收后截取修改（请求/响应断点）**：声明式断点规则、全局总开关、挂起队列可视化编辑器（改参数/Headers/Cookies/Body、直接伪造响应、中止、原样放行、一键全部放行）及防死锁超时护栏。
 - **重放与编辑参数重放**：原样一键重放（Repeat）、高级批量重放（Repeat Advanced）、编辑参数重放（Edit & Replay，打通 API 调试器并支持与原响应 Diff）。
 - **双视图、过滤、全能检视与闭环流转**：Sequence 序列列表 + Structure 域名树、多维复合过滤、Overview（Timing 五段微条）/ Request / Response（Pretty·Raw·Hex·Image）检视、一键存为请求 / 存为 Mock 规则/Stub / 复制 cURL / HAR 1.2 导入导出、敏感头脱敏。
-- **完整宿主入口集成**：改造 [SettingsModal.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/modals/SettingsModal.vue)（升级 4 页签）、[menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/menu.rs)（macOS 顶部「抓包」原生菜单）、[tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/tray.rs)（系统托盘动态开关与状态）、4 大场景右键菜单与 [StatusBar.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/workbench/StatusBar.vue) 状态胶囊。
+- **完整宿主入口集成**：改造 [SettingsModal.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/modals/SettingsModal.vue)（升级 4 页签）、[menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/src-tauri/src/menu.rs)（macOS 顶部「抓包」原生菜单）、[tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/src-tauri/src/tray.rs)（系统托盘动态开关与状态）、4 大场景右键菜单与 [StatusBar.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/workbench/StatusBar.vue) 状态胶囊。
 - **全栈 i18n 国际化**：前端 `zh-CN` / `en-US` 分层命名空间、后端 `BilingualError`、原生菜单与托盘实时切换语言、键对称自动化单测。
 - **小体积与高性能架构**：严格落实第 5.1 节的依赖克制、零整包流式透传、SQLite WAL 批写、IPC 批合并与 Vue 3 虚拟滚动预算。
 
@@ -133,12 +133,12 @@ flowchart TD
 | `FR-08` | 双视图、跟随与容量控制 | **Sequence（序列列表）** + **Structure（域名树）** 双视图联动；域名树按 `scheme://host:port` → 路径层级聚合计数与错误红点，点击即时筛选。支持「自动滚动」「暂停录制（保网停录）」「清空全部」。内存热窗默认 `2,000` 条，SQLite 滚动上限默认 `10,000` 条（FIFO 自动裁剪，设置页可调）。 |
 | `FR-09` | 多维复合过滤栏 | 多条件 AND 组合且输入防抖 `150ms`：关键词/线性正则（URL/Host/Path，可选含 Headers/Body）、协议、资源类型（Fetch/XHR / Doc / CSS / JS / Font / Img / Media / Manifest / WS / SSE / Wasm / Tunnel / Other，按 Chrome DevTools 风格优先识别 `Sec-Fetch-Dest` 与 `X-Requested-With` 并兼容历史数据）、HTTP 方法、状态码分组（2xx/3xx/4xx/5xx/失败）、断点/重放标记筛选、仅看选中域名。 |
 | `FR-10` | 全能请求/响应检视器 | **Overview**（完整元数据 + Timing 五段微条：DNS / TCP / TLS / TTFB / Download）、**Request**（Headers / Query / Cookies / Body `Pretty·Raw·Hex`）、**Response**（Headers / Set-Cookies / Body `Pretty·Raw·Hex·Image`）；复用 `prettyJsonLossless`，单文本超 `200,000` 字符自动降级纯文本防卡死。 |
-| `FR-11` | 一键流转与无工作区独立模式 | 一键「存为已保存请求」「存为 Mock 规则/Stub」（复用 [SaveResponseToMockModal.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/modals/SaveResponseToMockModal.vue)）、「复制 cURL」、「导入/导出 HAR 1.2」。无工作区时除「存为请求 / 存为 Mock」需弹出打开/新建工作区引导外，其余全部能力完整可用。 |
+| `FR-11` | 一键流转与无工作区独立模式 | 一键「存为已保存请求」「存为 Mock 规则/Stub」（复用 [SaveResponseToMockModal.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/modals/SaveResponseToMockModal.vue)）、「复制 cURL」、「导入/导出 HAR 1.2」。无工作区时除「存为请求 / 存为 Mock」需弹出打开/新建工作区引导外，其余全部能力完整可用。 |
 | `FR-12` | 敏感头脱敏与隐私清除 | 「存为 Mock / 导出 HAR / 复制 cURL」默认勾选敏感头脱敏（替换 `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`/`X-Api-Key`/`X-Auth-Token` 为 `<REDACTED>`）；「重放 / 编辑参数重放」默认保留原鉴权头以便本地复现并展示弱提示。支持设置「退出应用时自动清空抓包缓存」。 |
 
 ### 4.2 设置弹窗（`SettingsModal.vue`）改造规格（`FR-13`）
 
-将现有单页平铺的 [SettingsModal.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/frontend/src/components/modals/SettingsModal.vue) 升级为清晰左侧/顶部 **4 页签结构**（「通用」「代理抓包」「钥匙串凭据」「快捷键」），防止设置项堆叠过长。其中新增 **「代理抓包」** 页签作为全部抓包参数的权威管理入口，含 4 大分组：
+将现有单页平铺的 [SettingsModal.vue](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/frontend/src/components/modals/SettingsModal.vue) 升级为清晰左侧/顶部 **4 页签结构**（「通用」「代理抓包」「钥匙串凭据」「快捷键」），防止设置项堆叠过长。其中新增 **「代理抓包」** 页签作为全部抓包参数的权威管理入口，含 4 大分组：
 
 | 分组 | 配置项 | 控件类型 | 默认值 | 说明与联动行为 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -159,7 +159,7 @@ flowchart TD
 
 ### 4.3 macOS 顶部原生菜单栏（`menu.rs`）与系统托盘（`tray.rs`）改造规格（`FR-14`）
 
-#### macOS 原生顶部菜单栏（在 [menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/menu.rs) `Mock` 菜单后新增「抓包 / Capture」菜单）
+#### macOS 原生顶部菜单栏（在 [menu.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/src-tauri/src/menu.rs) `Mock` 菜单后新增「抓包 / Capture」菜单）
 
 | 菜单项 ID | 中文标签 | 英文标签 | 类型 | 快捷键 | 行为 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -175,7 +175,7 @@ flowchart TD
 
 > 同步在 `menu:quit` 与 `RunEvent::ExitRequested` 退出路径中接入**强制还原系统代理**钩子（仅当进程本次接管过系统代理时执行，超时保护 `2s` 防止阻塞退出）。
 
-#### 三端系统托盘右键菜单（扩展 [tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/src-tauri/src/tray.rs)）
+#### 三端系统托盘右键菜单（扩展 [tray.rs](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/src-tauri/src/tray.rs)）
 
 - 在现有「显示 SimMock / 退出」之间插入紧凑抓包状态组：
   - `显示 SimMock` / `Show SimMock`
@@ -221,7 +221,7 @@ flowchart TD
 | **高并发防卡顿** | 代理采集路径投递至有界 `mpsc` 通道（满则丢采样计数而不阻塞转发）；后台写库协程按 **`100 ms` 或 `50` 条合并为单事务批量写入 SQLite WAL**；向前端推送按 **`50 ms` 或 `100` 条合并轻量摘要**（不含 Body，详情按选中行懒加载） | 100+ req/s 下零转发阻塞、前端 **60 fps** |
 | **内存防膨胀** | 前端 `shallowRef<CaptureEntrySummary[]>([])` 避免深度 Proxy 开销；虚拟列表行组件 `v-memo` 精准更新；大文本（`> 200,000` 字符）自动切纯文本；热窗上限 `2,000` 条 + SQLite FIFO 上限 `10,000` 条 + 断点队列硬上限 `32` 个连接 / `4 MB` | 空闲增量 **< 2 MB**；满热窗约 **< 25 MB** |
 
-### 5.2 Rust 宿主模块拓扑（`simmock-desktop/src-tauri/`）
+### 5.2 Rust 宿主模块拓扑（`mengdeck/src-tauri/`）
 
 - 新增独立目录 `src-tauri/src/capture/`：
   - `mod.rs`：`CaptureManager` 状态机、Tauri IPC 命令、节流批推送调度、退出自还原勾子；
@@ -293,7 +293,7 @@ flowchart TD
 
 - **风险定档**：**`T2` 全套**（涉及 TLS MITM 安全边界、OS 系统代理修改与崩溃恢复、断点挂起并发与防死锁、上游代理链与二进制体积/性能门禁）。
 - **自动化验证清单**：
-  1. **Rust 单测与集成测试（`simmock-desktop/src-tauri`）**：
+  1. **Rust 单测与集成测试（`mengdeck/src-tauri`）**：
      - ECDSA P-256 根 CA 生成、私钥 `0600`、导出仅含公钥、SAN 与 LRU 512 命中；
      - HTTP/1.1 明文转发、大包流式透传与 `2 MB` 截断标记、`gzip/deflate/br/zstd` 无损采样解压；
      - HTTPS CONNECT 直通与本地测试信任下的 MITM 解密闭环；
@@ -301,7 +301,7 @@ flowchart TD
      - 原样重放与高级并发重放、代理自循环 `508` 拦截、上游代理链转发与故障区分；
      - 系统代理适配器（Mock 命令层验证 macOS/Windows/Linux 快照保存、端口重绑更新与崩溃自愈）；
      - `menu.rs` 与 `tray.rs` 中英双语标签及动作映射单测；SQLite WAL 批写、FIFO 淘汰与 HAR 1.2 往返。
-  2. **前端单测、i18n 与构建门禁（`simmock-desktop/frontend`）**：
+  2. **前端单测、i18n 与构建门禁（`mengdeck/frontend`）**：
      - `vue-tsc --noEmit`、`npm run build` 全绿，验证抓包懒加载 chunk `< 35 KB (gzip)`；
      - `zh-CN.capture` 与 `en-US.capture` **叶子键 100% 对称**且无空串测试；
      - 过滤组合、域名树增量聚合、脱敏转换、虚拟滚动窗口计算与 `shallowRef` 批处理 Store 单测。
@@ -314,7 +314,7 @@ flowchart TD
   - [ ] 配置请求断点改参、伪造响应；配置响应断点改状态码与 JSON Body；验证超 `120s` 自动放行
   - [ ] 执行原样重放、高级批量重放与编辑参数重放（跳转 API Caller 并与原响应 Diff）
   - [ ] 验证 macOS 顶部「抓包」菜单、托盘菜单与 4 处右键菜单全功能及中英文即时切换
-  - [ ] 模拟强杀重启验证残留代理快照一键还原；更新 [USER_MANUAL.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/docs/USER_MANUAL.md)
+  - [ ] 模拟强杀重启验证残留代理快照一键还原；更新 [USER_MANUAL.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/docs/USER_MANUAL.md)
 
 ---
 
@@ -325,7 +325,7 @@ flowchart TD
 1. **Phase A — 代理与 CA 内核**：`mitm_ca.rs` + `proxy_server.rs`（HTTP/1.1、CONNECT 直通/MITM、ALPN、上游代理链、防自循环、解压与 2MB 流式采样、Timing 埋点）+ 集成测试。
 2. **Phase B — 系统代理、崩溃自愈与 SQLite 存储**：`sys_proxy.rs`（三端适配 + 原代理探测 + 快照恢复）+ `capture_store.rs`（WAL 批写、FIFO、HAR 1.2）+ IPC 命令与 `50ms` 批推送。
 3. **Phase C — 断点截取与重放引擎**：`breakpoints.rs`（请求/响应断点、伪造响应、超时/并发/`4 MB` 护栏）+ `replay.rs`（原样/高级重放）。
-4. **Phase D — 全套 UI、设置页签、菜单托盘、右键与 i18n**：按 [traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/pages/traffic-capture.md) 实现工作台、虚拟列表、断点编辑器、`SettingsModal` 4 页签改造、`menu.rs` / `tray.rs` / `StatusBar` / 4 处右键菜单及全量双语 `i18n`。
+4. **Phase D — 全套 UI、设置页签、菜单托盘、右键与 i18n**：按 [traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/design-system/mengdeck/pages/traffic-capture.md) 实现工作台、虚拟列表、断点编辑器、`SettingsModal` 4 页签改造、`menu.rs` / `tray.rs` / `StatusBar` / 4 处右键菜单及全量双语 `i18n`。
 5. **Phase E — 流转闭环、体积性能核验与 T2 审修验收**：打通 API 调试器编辑重放与 Diff、存为请求/Mock、无工作区引导、二进制/包体核验、Playwright 审计及 3～5 轮内收敛的对抗审阅。
 
 ### 9.2 待锁版确认项（Open Questions）

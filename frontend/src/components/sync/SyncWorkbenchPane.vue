@@ -22,6 +22,7 @@ import {
 } from 'lucide-vue-next'
 import SmSelect from '../common/SmSelect.vue'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -52,11 +53,56 @@ const { t } = useI18n()
 const sync = useSyncStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const notifications = useNotificationsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 
 const personalNotice = ref('')
 const projectsError = ref('')
+
+watch(personalNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'sync', title: msg })
+})
+watch(projectsError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'sync', title: msg })
+})
+watch(
+  () => sync.personalError,
+  (err) => {
+    if (err) {
+      notifications.notify({
+        level: 'error',
+        source: 'sync',
+        title: formatHostError(err, workbench.locale),
+      })
+    }
+  },
+)
+watch(
+  () => sync.lastError,
+  (err) => {
+    if (err) {
+      notifications.notify({
+        level: 'error',
+        source: 'sync',
+        title: formatHostError(err, workbench.locale),
+      })
+    }
+  },
+)
+watch(
+  () => sync.lastOutcome,
+  (outcome) => {
+    if (!outcome) return
+    notifications.notify({
+      level: outcome.pushed ? 'success' : 'warning',
+      source: 'sync',
+      title: outcome.pushed
+        ? t('sync.pushSuccessMsg', { n: Object.keys(outcome.updated_base_hashes).length })
+        : t('sync.pushBlockedMsg'),
+    })
+  },
+)
 
 const personalStrategyOptions = computed<SmSelectOption[]>(() => [
   { value: '', label: t('sync.personalStrategyDefault') },
@@ -105,7 +151,7 @@ async function handleCommitPersonalPush(): Promise<void> {
 
 async function handleRefreshProjectsOverview(): Promise<void> {
   projectsError.value = ''
-  await mockProjects.refreshAll()
+  await mockProjects.refreshAll({ forceCloud: true })
   if (mockProjects.lastError) {
     projectsError.value = formatHostError(mockProjects.lastError, workbench.locale)
   } else if (mockProjects.cloudError) {
@@ -153,6 +199,16 @@ const tokenError = ref('')
 
 const commitSuccessMessage = ref('')
 const saveFirstError = ref('')
+
+watch(tokenError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'sync', title: msg })
+})
+watch(tokenNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'sync', title: msg })
+})
+watch(commitSuccessMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'sync', title: msg })
+})
 
 const serverSyncKeys = computed<string[]>(() => workspace.secretKeyCache['server-sync'] ?? [])
 
@@ -531,16 +587,6 @@ onBeforeUnmount(() => {
               </span>
             </div>
           </div>
-
-          <div v-if="sync.personalError" class="sm-alert sm-alert--danger" role="alert">
-            <AlertTriangle :size="15" class="alert-icon" />
-            <span>{{ formatHostError(sync.personalError, workbench.locale) }}</span>
-          </div>
-
-          <div v-if="personalNotice" class="sm-alert sm-alert--success" data-testid="personal-sync-success">
-            <CheckCircle2 :size="15" class="alert-icon" />
-            <span>{{ personalNotice }}</span>
-          </div>
         </div>
 
         <div v-if="!sync.personalPlan" class="sync-empty-wrap">
@@ -686,11 +732,6 @@ onBeforeUnmount(() => {
             <RefreshCw :size="12" />
             <span>{{ t('sync.projectRefreshBtn') }}</span>
           </button>
-        </div>
-
-        <div v-if="projectsError" class="sm-alert sm-alert--danger" role="alert">
-          <AlertTriangle :size="14" class="alert-icon" />
-          <span>{{ projectsError }}</span>
         </div>
 
         <div v-if="mockProjects.hubEntries.length === 0" class="projects-overview-empty">
@@ -945,13 +986,6 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <div v-if="tokenError" class="sm-alert sm-alert--danger" role="alert">
-            <span>{{ tokenError }}</span>
-          </div>
-          <div v-else-if="tokenNotice" class="sm-alert sm-alert--success">
-            <span>{{ tokenNotice }}</span>
-          </div>
-
           <form class="token-writer-grid" @submit.prevent="handleSaveTokenSecret">
             <div class="sm-field">
               <label class="sm-field-label" for="sm-sync-token-key">{{ t('sync.tokenKeyLabel') }}</label>
@@ -1052,34 +1086,6 @@ onBeforeUnmount(() => {
             <RefreshCw :size="12" />
             <span>{{ t('sync.recomputeBtn') }}</span>
           </button>
-        </div>
-
-        <div v-if="sync.lastError" class="sm-alert sm-alert--danger" role="alert">
-          <AlertTriangle :size="15" class="alert-icon" />
-          <span>{{ formatHostError(sync.lastError, workbench.locale) }}</span>
-        </div>
-
-        <div
-          v-if="sync.lastOutcome"
-          class="sm-alert"
-          :class="sync.lastOutcome.pushed ? 'sm-alert--success' : 'sm-alert--warning'"
-        >
-          <CheckCircle2 v-if="sync.lastOutcome.pushed" :size="15" class="alert-icon" />
-          <AlertTriangle v-else :size="15" class="alert-icon" />
-          <span>
-            {{
-              sync.lastOutcome.pushed
-                ? t('sync.pushSuccessMsg', {
-                    n: Object.keys(sync.lastOutcome.updated_base_hashes).length,
-                  })
-                : t('sync.pushBlockedMsg')
-            }}
-          </span>
-        </div>
-
-        <div v-if="commitSuccessMessage" class="sm-alert sm-alert--success">
-          <CheckCircle2 :size="15" class="alert-icon" />
-          <span>{{ commitSuccessMessage }}</span>
         </div>
       </div>
 

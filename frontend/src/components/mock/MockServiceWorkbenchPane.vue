@@ -22,6 +22,7 @@ import MockRulesEditor from '../api/MockRulesEditor.vue'
 import StepPipelineEditor from '../api/StepPipelineEditor.vue'
 import SmSelect from '../common/SmSelect.vue'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -124,11 +125,10 @@ const portError = ref('')
 const showGlobalProxy = ref(false)
 const showRouteSteps = ref(false)
 const copiedUrl = ref(false)
-const actionToast = ref<{ tone: 'success' | 'danger'; text: string } | null>(null)
+const notifications = useNotificationsStore()
 
 const portDropdownRef = ref<HTMLElement | null>(null)
 
-let toastTimer: ReturnType<typeof setTimeout> | null = null
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
@@ -179,11 +179,11 @@ const quickCreateProtocols: Array<{
 ]
 
 function showToast(tone: 'success' | 'danger', text: string): void {
-  actionToast.value = { tone, text }
-  if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => {
-    actionToast.value = null
-  }, 3000)
+  notifications.notify({
+    level: tone === 'danger' ? 'error' : 'success',
+    source: 'mock',
+    title: text,
+  })
 }
 
 const isMockRunning = computed(() => Boolean(workspace.activeMockStatus?.running))
@@ -441,7 +441,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (toastTimer) clearTimeout(toastTimer)
   if (copyTimer) clearTimeout(copyTimer)
   document.removeEventListener('mousedown', handleDocumentClick)
   window.removeEventListener('keydown', handleKeyDown)
@@ -504,7 +503,7 @@ onBeforeUnmount(() => {
               :{{ displayPort }}
             </button>
 
-            <div v-if="portPopoverOpen" class="port-popover">
+            <div v-if="portPopoverOpen" v-popover-fit="{ align: 'left', gap: 6 }" class="port-popover">
               <div class="popover-title">{{ t('mock.portOverrideTitle') }}</div>
               <p class="popover-hint">{{ t('mock.portOverrideHint') }}</p>
               <div class="port-edit-row">
@@ -779,10 +778,6 @@ onBeforeUnmount(() => {
           <Send :size="12" />
           <span>{{ t('mockService.debugInApiCaller') }}</span>
         </button>
-
-        <div v-if="actionToast" class="meta-toast" :class="`meta-toast--${actionToast.tone}`">
-          {{ actionToast.text }}
-        </div>
       </div>
 
       <div class="route-editor-scroll sm-scroll">
@@ -1108,20 +1103,6 @@ onBeforeUnmount(() => {
   height: 26px;
   padding: 0 6px;
   font-size: 11.5px;
-}
-
-.meta-toast {
-  margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.meta-toast--success {
-  color: var(--sm-wb-success);
-}
-
-.meta-toast--danger {
-  color: var(--sm-wb-danger);
 }
 
 .route-editor-scroll {

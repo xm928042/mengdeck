@@ -21,6 +21,7 @@ import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 import SmSelect from '../common/SmSelect.vue'
 import { hostClient } from '../../services/hostClient.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -505,12 +506,11 @@ function handleFormatTemplate(): void {
   mutateSelectedStub((target) => {
     target.response_body = res.text
   })
-  formatNotice.value = res.message
-  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
-  formatNoticeTimer = setTimeout(() => {
-    formatNotice.value = ''
-    formatNoticeTimer = null
-  }, 2000)
+  useNotificationsStore().notify({
+    level: 'success',
+    source: 'mock',
+    title: res.message,
+  })
 }
 
 async function handlePreviewTemplate(): Promise<void> {
@@ -563,7 +563,13 @@ async function handlePreviewTemplate(): Promise<void> {
     ) {
       return
     }
-    previewError.value = formatHostError(err, workbench.locale)
+    const msg = formatHostError(err, workbench.locale)
+    previewError.value = msg
+    useNotificationsStore().notify({
+      level: 'error',
+      source: 'mock',
+      title: `${t('mock.previewErrorTitle')}: ${msg}`,
+    })
   } finally {
     if (seq === previewSeq) {
       previewRunning.value = false
@@ -755,7 +761,13 @@ async function refreshSnapshots(): Promise<void> {
     snapshots.value = list
   } catch (err: unknown) {
     if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
-    snapshotError.value = formatHostError(err, workbench.locale)
+    const msg = formatHostError(err, workbench.locale)
+    snapshotError.value = msg
+    useNotificationsStore().notify({
+      level: 'error',
+      source: 'mock',
+      title: msg,
+    })
   } finally {
     if (seq === snapshotSeq) {
       snapshotsLoading.value = false
@@ -783,10 +795,21 @@ async function handleCreateSnapshot(): Promise<void> {
     if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
     snapshotNote.value = ''
     snapshotNotice.value = t('mock.snapshotSaved')
+    useNotificationsStore().notify({
+      level: 'success',
+      source: 'mock',
+      title: t('mock.snapshotSaved'),
+    })
     await refreshSnapshots()
   } catch (err: unknown) {
     if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
-    snapshotError.value = formatHostError(err, workbench.locale)
+    const msg = formatHostError(err, workbench.locale)
+    snapshotError.value = msg
+    useNotificationsStore().notify({
+      level: 'error',
+      source: 'mock',
+      title: msg,
+    })
   } finally {
     if (seq === snapshotSeq) {
       snapshotsLoading.value = false
@@ -820,12 +843,23 @@ async function handleRollbackSnapshot(versionId: number): Promise<void> {
       }
     }
     snapshotNotice.value = t('mock.snapshotRolledBack')
+    useNotificationsStore().notify({
+      level: 'success',
+      source: 'mock',
+      title: t('mock.snapshotRolledBack'),
+    })
     if (currentApiKey.value === apiKey) {
       await refreshSnapshots()
     }
   } catch (err: unknown) {
     if (seq !== snapshotSeq || props.workspaceId !== wsId) return
-    snapshotError.value = formatHostError(err, workbench.locale)
+    const msg = formatHostError(err, workbench.locale)
+    snapshotError.value = msg
+    useNotificationsStore().notify({
+      level: 'error',
+      source: 'mock',
+      title: msg,
+    })
   } finally {
     if (seq === snapshotSeq) {
       snapshotsLoading.value = false
@@ -1272,7 +1306,6 @@ onBeforeUnmount(() => {
           <div class="sm-section-header">
             <h4 class="sm-section-title">{{ t('mock.responseBodyLabel') }}</h4>
             <div class="inline-actions">
-              <span v-if="formatNotice" class="notice-ok">{{ formatNotice }}</span>
               <button
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--sm"
@@ -1307,10 +1340,6 @@ onBeforeUnmount(() => {
               }
             "
           />
-
-          <div v-if="previewError" class="sm-alert sm-alert--danger" role="alert">
-            <span>{{ t('mock.previewErrorTitle') }}: {{ previewError }}</span>
-          </div>
 
           <div v-if="previewOutput" class="preview-box">
             <div class="sm-field-label">{{ t('mock.previewOutputLabel') }}</div>
@@ -1706,13 +1735,6 @@ onBeforeUnmount(() => {
                   <Save :size="12" />
                   <span>{{ t('mock.createSnapshot') }}</span>
                 </button>
-              </div>
-
-              <div v-if="snapshotError" class="sm-alert sm-alert--danger" role="alert">
-                <span>{{ snapshotError }}</span>
-              </div>
-              <div v-else-if="snapshotNotice" class="sm-alert sm-alert--success">
-                <span>{{ snapshotNotice }}</span>
               </div>
 
               <div v-if="snapshots.length === 0" class="matcher-empty">

@@ -3,7 +3,7 @@
 > **功能标识**：`env-sync-bank-and-scenarios`  
 > **创建日期**：`2026-12-07`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（仅扩展桌面宿主同步确认原语，零上游 `simmock-core` 契约改动）  
+> **涉及仓库**：`mengdeck`（仅扩展桌面宿主同步确认原语，零上游 `simmock-core` 契约改动）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)（第 4.2 节）
 
 ---
@@ -11,7 +11,7 @@
 ## 1. 背景与问题定义
 
 - **要解决的真实痛点**：
-  - `simmock-desktop` 已完成原生 Rust Tauri 宿主替换（`PRD-03A`）以及类 Postman 五区工作台、五协议调试/Mock 融合工作台与集合侧边栏（`PRD-03B`），但当前 `Activity Rail` 中的 `Data Bank`、`Scenarios` 与 `Sync & History` 仍为只读概览占位视图，顶部 `TopWorkbenchBar` 仅支持切换已有环境，尚无法在前端创建、编辑与安全托管 `Local / Server` 双轨环境与系统钥匙串凭据，也无法进行三路同步冲突比对、数据银行 SQL/Redis 连通性自检与实时执行、以及三段式 `Scenario` 可视化编排与逐步诊断。
+  - `mengdeck` 已完成原生 Rust Tauri 宿主替换（`PRD-03A`）以及类 Postman 五区工作台、五协议调试/Mock 融合工作台与集合侧边栏（`PRD-03B`），但当前 `Activity Rail` 中的 `Data Bank`、`Scenarios` 与 `Sync & History` 仍为只读概览占位视图，顶部 `TopWorkbenchBar` 仅支持切换已有环境，尚无法在前端创建、编辑与安全托管 `Local / Server` 双轨环境与系统钥匙串凭据，也无法进行三路同步冲突比对、数据银行 SQL/Redis 连通性自检与实时执行、以及三段式 `Scenario` 可视化编排与逐步诊断。
   - 当前宿主层仅提供 `sync_pull`、`sync_compute_plan` 与 `sync_push`，缺少在桌面端完成拉取合并或手工裁决冲突（保留本地 `keep_local` / 采用远端 `accept_remote`）后原子推进本地 SQLite `last_sync_hashes_json` 同步基线的原语；若直接用 `workspace_save` 保存而不推进基线，会导致后续推送产生虚假冲突或反复拉取覆盖。
 - **目标用户与使用场景**：
   - **本地单兵与团队联调开发者**：区分仅限个人机器使用的 `Local` 环境与需与团队共享的 `Server` 环境，并通过 OS 钥匙串托管数据库连接密码、环境变量密钥及 `smp_` 团队同步令牌。
@@ -94,7 +94,7 @@ flowchart TD
 | `FR-05` | 三段式场景可视化画布 | `ScenarioWorkbenchPane` 左侧管理场景 CRUD（唯一 `id` 校验、复制、删除、含 `Main` 阶段 DB 警徽），右侧展示元信息、环境选择、初始/覆盖变量编辑器以及 `Setup` / `Main` / `Teardown` 三段泳道；每步支持在四类 `ScenarioStepKind` 间切换、上移/下移、跨段一键移动、`extract` 变量提取、`AssertionsEditor` 断言表以及删除；本地静态与宿主返回均检查 `Main` 阶段直接/间接调用 `bank_op` 并高亮警告横幅；执行结果面板分三段展示各步耗时、状态码、流量字节、提取变量、断言条目与 `final_vars`。 |
 | `FR-06` | 未保存草稿一致性门禁 | 因为 Rust 宿主命令（`sync_compute_plan`、`sync_push`、`bank_test_datasource`、`bank_execute_operation`、`scenario_execute`）读取磁盘已保存快照，所有相关视图在 `workspace.isDirty === true` 时显式显示未保存提示横幅，并允许一键保存或确认先保存再执行，避免用户误用陈旧配置。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **入口位置**：
   - 顶部栏（`TopWorkbenchBar`）：环境切换下拉底部「管理环境变量」触发 `EnvironmentManagerModal`；同步快捷徽标点击直达 `Sync & History`；
   - 左侧 `ActivityRail`：`Scenarios`、`Data Bank`、`Sync & History` 分别渲染各自独立全功能工作台视图；
@@ -117,7 +117,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 只读消费既有 `simmock-protocol`、`simmock-runner` 与 `contracts.ts`（`SyncPlan`、`SyncItemDiff`、`BankSpec`、`ScenarioSpec`、`ScenarioExecutionReport` 等），零改动、零分支分叉。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯文本目录结构**：严格复用 `workspace_store.rs` 既定布局，绝不修改目录规范，确保 Git diff 友好。
 - **应用私有 SQLite (WAL) 变动**：复用既有 `workspaces.last_sync_hashes_json` 与 `remote_server_url` / `remote_project_id` 字段，新增 `sync_commit_resolution` 命令仅更新已确认实体哈希，无 DDL 表结构变动。
 - **OS 钥匙串凭据槽位**：
@@ -163,7 +163,7 @@ flowchart TD
   - [ ] Rust 宿主独立锁仓构建与测试：`cargo check --locked --all-targets`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` 全绿，且 `Cargo.lock` 无 `[patch]` 污染；
   - [ ] 前端类型与单测：`vue-tsc --noEmit`、`npm test`（含 `host-client`、`api-draft`、`workbench-stores`、`design-tokens`、`migrated-utils`、`workbench-hygiene` 与新增 `iter3c-stores`）与 `npm run build` 全绿；
   - [ ] 核心交互与安全场景验证通过：双轨环境增删改与钥匙串零泄露、三路同步 diff 裁决与 `keep_local`/`accept_remote` 基线推进、`managed_by_server` 防护、数据银行测通与试跑、`Scenario` 三段编辑/移动/`Main` 高危提醒与逐步诊断；
-  - [ ] `simmock-desktop/README.md` 与双语 `zh-CN`/`en-US` 词条 100% 同步更新。
+  - [ ] `mengdeck/README.md` 与双语 `zh-CN`/`en-US` 词条 100% 同步更新。
 
 ---
 

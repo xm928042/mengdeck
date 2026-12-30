@@ -41,7 +41,11 @@ function setupStores() {
 
   const transport: HostTransport = {
     async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-      if (cmd === HOST_IPC_COMMANDS.workspaceSaveRequests && failSaveRequests) {
+      if (
+        (cmd === HOST_IPC_COMMANDS.workspaceSaveRequests ||
+          cmd === HOST_IPC_COMMANDS.personalRequestSaveAll) &&
+        failSaveRequests
+      ) {
         throw {
           code: 'IO_ERROR',
           message_zh: '模拟写入失败',
@@ -387,18 +391,19 @@ test('undoHistory store undoes/redoes tree mutations and rolls back on persist f
   const list = await workspace.refreshWorkspaces()
   const wsId = list[0].record.id
   await workspace.selectWorkspace(wsId)
+  const scope = '__personal__'
 
   const beforeDir = requests.captureTreeSnapshot()
   assert.equal(requests.addDirectory('orders'), true)
-  undoHistory.recordTreeMutation(wsId, beforeDir, requests.captureTreeSnapshot(), 'undo.createDirectory')
+  undoHistory.recordTreeMutation(scope, beforeDir, requests.captureTreeSnapshot(), 'undo.createDirectory')
   assert.equal(await requests.persistTreeStructure(), true)
 
   const req = requests.createDefaultSavedRequest('http', 'orders')
   req.name = 'List Orders'
   const beforeReq = requests.captureTreeSnapshot()
   const created = requests.upsertRequest(req, { markContentDirty: false })!
-  tabs.openRequestTab(wsId, created)
-  undoHistory.recordTreeMutation(wsId, beforeReq, requests.captureTreeSnapshot(), 'undo.createRequest')
+  tabs.openRequestTab(scope, created)
+  undoHistory.recordTreeMutation(scope, beforeReq, requests.captureTreeSnapshot(), 'undo.createRequest')
   assert.equal(await requests.persistTreeStructure(), true)
 
   // Undo createRequest closes its open tab and removes it from tree
@@ -575,9 +580,9 @@ test('undoHistory store undoes/redoes debug history delete and clear without wip
   const hNew = makeHistoryRecord('h-new', wsId, '2026-12-24T03:00:00Z')
   await client.debugHistoryRestore([h1, h2])
 
-  // Single delete -> undo -> redo
+  // Single delete -> undo -> redo (global/personal debug history scope is null)
   assert.equal(await client.debugHistoryDelete('h-1'), true)
-  undoHistory.recordDebugHistoryDeletion(wsId, [h1], 'undo.deleteHistory')
+  undoHistory.recordDebugHistoryDeletion(null, [h1], 'undo.deleteHistory')
   const rev0 = undoHistory.debugHistoryRevision
 
   const undoSingle = await undoHistory.executeUndo({
@@ -605,7 +610,7 @@ test('undoHistory store undoes/redoes debug history delete and clear without wip
   await client.debugHistoryRestore([h1])
   const cleared = await client.debugHistoryClearReturning(wsId)
   assert.equal(cleared.length, 2)
-  undoHistory.recordDebugHistoryDeletion(wsId, cleared, 'undo.clearHistory', {
+  undoHistory.recordDebugHistoryDeletion(null, cleared, 'undo.clearHistory', {
     count: cleared.length,
   })
 

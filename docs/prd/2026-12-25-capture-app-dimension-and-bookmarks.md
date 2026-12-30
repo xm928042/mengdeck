@@ -3,16 +3,16 @@
 > **功能标识**：`capture-app-dimension-and-bookmarks`  
 > **创建日期**：`2026-12-25`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`  
+> **涉及仓库**：`mengdeck`  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)  
-> **关联设计规范**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-desktop/design-system/mengdeck/pages/traffic-capture.md)
+> **关联设计规范**：[traffic-capture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/mengdeck/design-system/mengdeck/pages/traffic-capture.md)
 
 ---
 
 ## 1. 背景与问题定义
 
 - **要解决的真实痛点**：当前桌面端「接口抓包」工作台左侧仅提供按域名（Host）扁平聚合的统计列表。当本机同时开启浏览器、IDE、命令行工具与桌面客户端产生混合流量时，开发者难以快速回答「这些请求分别来自哪个应用」「某个应用访问了哪些域名」，也无法把高频排查的应用或域名置顶固定。
-- **目标用户与使用场景**：使用 `SimMock Desktop` 进行本地联调、客户端抓包与移动端代理抓包的开发者和测试工程师。高频动作包括：按应用隔离噪声流量、展开查看单一应用访问的域名列表、同时组合「应用 + 域名」交叉筛选，以及通过书签快速切换常用排查对象。
+- **目标用户与使用场景**：使用 `MengDeck` 进行本地联调、客户端抓包与移动端代理抓包的开发者和测试工程师。高频动作包括：按应用隔离噪声流量、展开查看单一应用访问的域名列表、同时组合「应用 + 域名」交叉筛选，以及通过书签快速切换常用排查对象。
 - **核心价值与成功指标**：
   - 零新增 Rust 第三方依赖，纯 Rust 实现 macOS / Windows / Linux 三端本机源端口 → PID → 应用名归因；
   - 异步反查且带短超时兜底，不阻塞代理转发热路径（超时回退 `unknown` / `remote_device`）；
@@ -81,7 +81,7 @@ flowchart TD
 | `FR-09` | 主表与详情透出 | 宽屏（容器 `>= 1200px`）流量表显示 `App` 列（`96px`，图标 + 截断名），窄屏自动隐藏；右侧 Overview 检视器新增「客户端应用」元数据行，同时保留 `client_addr`。 |
 | `FR-10` | 性能与隐私设置 | `设置 → 抓包代理` 新增「识别本机应用进程」开关（默认开启）及已隐藏应用管理区。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - **左侧抓包侧栏**：顶部 `[域名 | 应用]` 分段 tablist → 随视图切换 placeholder 的搜索框（应用视图搜索同时匹配应用名与子域名并自动展开命中项）→ 可折叠「书签」区块（仅非空展示）→ `全部流量` → 域名树 / 应用二级树。
 - **快捷键与无障碍**：分段 Tab 支持 `←/→`；应用节点支持 `↑/↓` 移动、`→` 展开域名、`←` 收起、`Enter/Space` 聚焦；支持 `Cmd/Ctrl` 多选与 `Shift` 连选；所有纯图标按钮提供 `aria-label` 与 Tooltip，装饰图标标记 `aria-hidden="true"`。
 - **持久化分工**：`treeViewMode` 与 `bookmarksExpanded` 为纯 UI 布局偏好，写入 `localStorage` 白名单键 `simmock.capture.uiPrefs`；`identify_client_app`、`hidden_apps` 与 `pinned_bookmarks` 写入应用私有 SQLite `capture_settings`。
@@ -93,7 +93,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 本期不涉及 `simmock-core` 任何改动。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **Rust DTO（`src-tauri/src/capture/types.rs`）**：
   - 新增 `ClientAppKind`（`local_app` / `remote_device` / `replay` / `unknown`）、`CaptureBookmarkKind`（`host` / `app`）、`CaptureBookmark { kind, key, label }`；
   - `CaptureEntrySummary` 新增 `client_app_id: Option<String>`、`client_app_name: Option<String>`、`client_pid: Option<u32>`、`client_app_kind: ClientAppKind`（全部 `#[serde(default)]`）；
@@ -151,7 +151,7 @@ flowchart TD
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **交付顺序**（单仓 `simmock-desktop`）：
+- **交付顺序**（单仓 `mengdeck`）：
   1. 文档与规范锁版（PRD + `traffic-capture.md` + `USER_MANUAL.md`）；
   2. Rust 类型、三端 `app_resolver`、代理/重放接入、SQLite 迁移、撤销与 IPC 命令；
   3. 前端类型、IPC、聚合辅助函数、Pinia Store、侧栏/过滤栏/主表/检视器/右键菜单/设置页与双语 i18n；

@@ -3,7 +3,7 @@
 > **功能标识**：`load-runner-and-traffic-drawer`  
 > **创建日期**：`2026-12-07`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（零上游 `simmock-core` 契约与 `Cargo.lock` 改动）  
+> **涉及仓库**：`mengdeck`（零上游 `simmock-core` 契约与 `Cargo.lock` 改动）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)（第 4.2 节）
 
 ---
@@ -11,7 +11,7 @@
 ## 1. 背景与问题定义
 
 - **要解决的真实痛点**：
-  - `simmock-desktop` 已在原生 Rust 宿主层完成 `simmock-cli worker` 子进程压测管理（`load_worker.rs`）、SQLite WAL 压测报告归档与指标对比（`load_start` / `load_stop` / `load_active_runs` / `load_reports_*`）、非环回高负载确认门禁（`desktop.load_confirm_required`）、以及单端口全协议 Mock 流量落库与 `mock:traffic` 实时推送；同时在前面迭代中已上线 `Collections`、`Scenarios`、`Data Bank` 与 `Sync & History`。
+  - `mengdeck` 已在原生 Rust 宿主层完成 `simmock-cli worker` 子进程压测管理（`load_worker.rs`）、SQLite WAL 压测报告归档与指标对比（`load_start` / `load_stop` / `load_active_runs` / `load_reports_*`）、非环回高负载确认门禁（`desktop.load_confirm_required`）、以及单端口全协议 Mock 流量落库与 `mock:traffic` 实时推送；同时在前面迭代中已上线 `Collections`、`Scenarios`、`Data Bank` 与 `Sync & History`。
   - 但目前 `Activity Rail` 的 `Load Runner` 视图仍为 `ModulePlaceholderPane.vue` 占位卡片，用户无法编排与预览 `fixed_vu` / `constant_rps` / `ramping` / `spike` 负载曲线、管理与预览 CSV 参数化数据集、配置 13 项 SLA 规则、观测实时每秒聚合指标流（`LoadStreamEvent::Tick`），或按 基线/候选 报告维度对比性能回归。
   - 同时，底部 `StatusBar.vue` 内的实时流量抽屉目前仅为 6 列只读列表，缺乏 `Live Stream` / `Persisted WAL Logs` 双源切换、暂停缓冲、多维过滤、请求/响应详情检视、复制 cURL、一键存为 Stub、一键 `Templatize` 与 `Schema Diff` 闭环能力。
 - **目标用户与使用场景**：
@@ -87,7 +87,7 @@ flowchart TD
 | `FR-05` | 底部可折叠完整流量抽屉 | 支持 `Live Stream`（支持 Pause/Resume 暂存队列）与 `Persisted Logs`（支持查询/清空 SQLite WAL）；支持协议/来源/状态段/文本四维过滤；支持详情 Headers/Body、复制 cURL、在线 `Schema Diff`、保存普通录制 Stub 或经 `matcher_templatize` 动态化保存 Stub 并打开对应接口 Tab。 |
 | `FR-06` | 全域模态/快捷键/工作区切换收口 | `LoadNonLoopbackConfirmModal` 打开期间拦截 `Cmd/Ctrl+W` 防误关页签；切换或关闭工作区时由 `App.vue` 统一复位 `load` 与 `traffic` 状态；移除 `ModulePlaceholderPane.vue`。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **入口位置**：
   - 左侧 `ActivityRail` 第 3 项（`Load Runner`）渲染 `LoadRunnerWorkbenchPane.vue`；
   - 全局命令面板（`Cmd/Ctrl+K`）增加直达压测工作台指令；
@@ -110,7 +110,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 只读消费既有 `LoadPlanSpec`、`LoadProfileSpec`、`SlaRuleSpec`、`DatasetBindingSpec`、`AssetManifestEntry`、`LoadReportEnvelope` 与 `contracts.ts`，零改动。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **宿主新增 IPC**：`workspace_preview_csv_asset`、`workspace_save_csv_asset`（使用既有 `sha2` crate 与 `workspace_store::resolve_safe_workspace_path`，`Cargo.toml` 与 `Cargo.lock` 零变动）。
 - **应用私有 SQLite / 钥匙串**：无 DDL 变更，复用 `request_logs` 与 `load_reports` 表，日志与报错已由宿主脱敏。
 

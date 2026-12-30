@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
   Cloud,
   CloudDownload,
   CloudUpload,
-  FolderInput,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -18,8 +17,8 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-vue-next'
-import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import type { MockProjectSummary } from '../../types/host.ts'
@@ -39,27 +38,39 @@ const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const notifications = useNotificationsStore()
 
-const toast = ref<{ tone: 'success' | 'danger'; text: string } | null>(null)
+watch(
+  () => mockProjects.cloudError,
+  (err) => {
+    if (!err) return
+    notifications.notify({
+      level: 'warning',
+      source: 'mock',
+      title: `${t('mockHub.cloudNoticeTitle')}: ${formatHostError(err, workbench.locale)}`,
+      actions: [
+        {
+          id: 'retry-cloud-refresh',
+          label: t('sync.projectRefreshBtn'),
+          variant: 'default',
+          onClick: () => mockProjects.refreshAll(),
+        },
+      ],
+    })
+  },
+)
+
 const standaloneOpenId = ref<string | null>(null)
 const standalonePortInput = ref<string | number>('')
 const standaloneKeepPrefixInput = ref(true)
 const standaloneError = ref('')
 
-const importModalOpen = ref(false)
-const importSourcePath = ref('')
-const importError = ref('')
-const importNotice = ref('')
-const importing = ref(false)
-
-let toastTimer: ReturnType<typeof setTimeout> | null = null
-
 function showToast(tone: 'success' | 'danger', text: string): void {
-  toast.value = { tone, text }
-  if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => {
-    toast.value = null
-  }, 3200)
+  notifications.notify({
+    level: tone === 'danger' ? 'error' : 'success',
+    source: 'mock',
+    title: text,
+  })
 }
 
 const totalLocalCount = computed(() => mockProjects.projects.length)
@@ -101,7 +112,7 @@ function standaloneHintText(code: string, keepPrefix: boolean): string {
 }
 
 async function handleRefresh(): Promise<void> {
-  await mockProjects.refreshAll()
+  await mockProjects.refreshAll({ forceCloud: true })
 }
 
 async function handleToggleGateway(project: MockProjectSummary, event: Event): Promise<void> {
@@ -199,75 +210,8 @@ async function handlePublishLocal(project: MockProjectSummary): Promise<void> {
   showToast('success', t('mockHub.actionPublishedToast', { code: published.record.project_code }))
 }
 
-function openImportModal(): void {
-  importSourcePath.value = ''
-  importError.value = ''
-  importNotice.value = ''
-  importModalOpen.value = true
-}
-
-function closeImportModal(): void {
-  if (importing.value) return
-  importModalOpen.value = false
-}
-
-async function handleBrowseImportFolder(): Promise<void> {
-  importNotice.value = ''
-  importError.value = ''
-  if (!isTauriRuntime()) {
-    importNotice.value = t('mockHub.importBrowserHint')
-    return
-  }
-  try {
-    const picked = await hostClient.pickFolder()
-    if (picked) {
-      importSourcePath.value = picked
-    }
-  } catch (err: unknown) {
-    importError.value = formatHostError(err, workbench.locale)
-  }
-}
-
-async function handleSubmitImport(): Promise<void> {
-  if (importing.value) return
-  importError.value = ''
-  const trimmed = importSourcePath.value.trim()
-  if (!trimmed) {
-    importError.value = t('mockHub.importPathRequired')
-    return
-  }
-  importing.value = true
-  try {
-    const imported = await mockProjects.importLegacyProject(trimmed)
-    if (!imported) {
-      importError.value = mockProjects.lastError
-        ? formatHostError(mockProjects.lastError, workbench.locale)
-        : t('mockHub.importPathRequired')
-      return
-    }
-    importModalOpen.value = false
-    showToast('success', t('mockHub.actionImportedToast', { code: imported.record.project_code }))
-  } finally {
-    importing.value = false
-  }
-}
-
-function handleKeyDown(event: KeyboardEvent): void {
-  if (importModalOpen.value && event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    closeImportModal()
-  }
-}
-
 onMounted(() => {
-  document.addEventListener('keydown', handleKeyDown, true)
   void mockProjects.refreshAll()
-})
-
-onBeforeUnmount(() => {
-  if (toastTimer) clearTimeout(toastTimer)
-  document.removeEventListener('keydown', handleKeyDown, true)
 })
 </script>
 
@@ -292,16 +236,6 @@ onBeforeUnmount(() => {
         >
           <RefreshCw :size="13" />
           <span>{{ t('mockHub.refresh') }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="sm-btn sm-btn--sm"
-          data-testid="mock-hub-import-btn"
-          @click="openImportModal"
-        >
-          <FolderInput :size="13" />
-          <span>{{ t('mockHub.importLegacy') }}</span>
         </button>
 
         <button
@@ -370,21 +304,6 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="toast" class="hub-toast" :class="`hub-toast--${toast.tone}`" role="status">
-      <span>{{ toast.text }}</span>
-      <button type="button" class="toast-close-btn" @click="toast = null">
-        <X :size="12" />
-      </button>
-    </div>
-
-    <div v-if="mockProjects.cloudError" class="sm-alert sm-alert--warning hub-banner" role="alert">
-      <AlertCircle :size="14" class="alert-icon" />
-      <span>
-        <strong>{{ t('mockHub.cloudNoticeTitle') }}:</strong>
-        {{ formatHostError(mockProjects.cloudError, workbench.locale) }}
-      </span>
-    </div>
-
     <div class="hub-body sm-scroll">
       <div v-if="!hasAnyEntries" class="hub-empty" data-testid="mock-hub-empty">
         <Server :size="28" class="empty-icon" />
@@ -403,20 +322,15 @@ onBeforeUnmount(() => {
           >
             {{ t('mockHub.clearSearch') }}
           </button>
-          <template v-else>
-            <button
-              type="button"
-              class="sm-btn sm-btn--primary"
-              @click="workbench.openCreateProjectModal()"
-            >
-              <FolderPlus :size="14" />
-              <span>{{ t('mockHub.createProject') }}</span>
-            </button>
-            <button type="button" class="sm-btn" @click="openImportModal">
-              <FolderInput :size="14" />
-              <span>{{ t('mockHub.importLegacy') }}</span>
-            </button>
-          </template>
+          <button
+            v-else
+            type="button"
+            class="sm-btn sm-btn--primary"
+            @click="workbench.openCreateProjectModal()"
+          >
+            <FolderPlus :size="14" />
+            <span>{{ t('mockHub.createProject') }}</span>
+          </button>
         </div>
       </div>
 
@@ -645,98 +559,6 @@ onBeforeUnmount(() => {
         </article>
       </div>
     </div>
-
-    <!-- Import Legacy Project Folder Modal -->
-    <Teleport to="body">
-      <Transition name="sm-modal">
-        <div
-          v-if="importModalOpen"
-          class="sm-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          :aria-label="t('mockHub.importTitle')"
-          data-testid="mock-hub-import-modal"
-          @mousedown.self="closeImportModal"
-        >
-          <div class="sm-modal-card import-card">
-            <div class="sm-modal-header">
-              <h2 class="sm-modal-title">
-                <FolderInput :size="16" class="hub-title-icon" />
-                <span>{{ t('mockHub.importTitle') }}</span>
-              </h2>
-              <button
-                type="button"
-                class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-                :disabled="importing"
-                :aria-label="t('modals.cancel')"
-                @click="closeImportModal"
-              >
-                <X :size="15" />
-              </button>
-            </div>
-
-            <form class="sm-modal-body" @submit.prevent="handleSubmitImport">
-              <p class="import-desc">{{ t('mockHub.importDesc') }}</p>
-
-              <div class="form-field">
-                <label class="field-label" for="sm-import-legacy-dir">
-                  {{ t('mockHub.importPathLabel') }}
-                </label>
-                <div class="import-path-row">
-                  <input
-                    id="sm-import-legacy-dir"
-                    v-model="importSourcePath"
-                    type="text"
-                    class="sm-input sm-mono import-path-input"
-                    data-testid="mock-hub-import-path-input"
-                    :placeholder="t('mockHub.importPathPlaceholder')"
-                    :disabled="importing"
-                  />
-                  <button
-                    type="button"
-                    class="sm-btn"
-                    :disabled="importing"
-                    @click="handleBrowseImportFolder"
-                  >
-                    <FolderOpen :size="14" />
-                    <span>{{ t('mockHub.importBrowse') }}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div v-if="importNotice" class="sm-alert sm-alert--info" role="status">
-                <Info :size="14" class="alert-icon" />
-                <span>{{ importNotice }}</span>
-              </div>
-
-              <div v-if="importError" class="sm-alert sm-alert--danger" role="alert">
-                <AlertCircle :size="14" class="alert-icon" />
-                <span>{{ importError }}</span>
-              </div>
-
-              <div class="sm-modal-footer import-footer">
-                <button
-                  type="button"
-                  class="sm-btn"
-                  :disabled="importing"
-                  @click="closeImportModal"
-                >
-                  {{ t('modals.cancel') }}
-                </button>
-                <button
-                  type="submit"
-                  class="sm-btn sm-btn--primary"
-                  data-testid="mock-hub-import-submit-btn"
-                  :disabled="importing"
-                >
-                  {{ importing ? t('mockHub.importSubmitting') : t('mockHub.importSubmit') }}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
   </section>
 </template>
 
@@ -882,41 +704,6 @@ onBeforeUnmount(() => {
   background: var(--sm-wb-bg);
   color: var(--sm-wb-text-muted);
   font-size: 11px;
-}
-
-.hub-toast {
-  margin: 10px 20px 0;
-  padding: 7px 12px;
-  border-radius: var(--sm-wb-radius-sm);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.hub-toast--success {
-  background: var(--sm-wb-success-soft);
-  color: var(--sm-wb-success);
-  border: 1px solid var(--sm-wb-success-border);
-}
-
-.hub-toast--danger {
-  background: var(--sm-wb-danger-soft);
-  color: var(--sm-wb-danger);
-  border: 1px solid var(--sm-wb-danger);
-}
-
-.toast-close-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border: none;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
 }
 
 .hub-banner {
@@ -1130,40 +917,6 @@ onBeforeUnmount(() => {
 
 .alert-icon {
   flex-shrink: 0;
-}
-
-.import-card {
-  max-width: 520px;
-}
-
-.import-desc {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--sm-wb-text-secondary);
-}
-
-.form-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.import-path-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.import-path-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.import-footer {
-  padding: 12px 0 0;
-  border-top: 1px solid var(--sm-wb-border);
-  background: transparent;
 }
 
 .truncate {

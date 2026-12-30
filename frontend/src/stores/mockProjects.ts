@@ -14,6 +14,7 @@ import {
   type MockHubEntry,
 } from '../utils/mockHub.ts'
 import { useStorageStore } from './storage.ts'
+import { useWorkspaceStore } from './workspace.ts'
 
 export const useMockProjectsStore = defineStore('mockProjects', () => {
   let client: HostClient = hostClient
@@ -81,31 +82,82 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     }
   }
 
-  async function refreshCloudProjects(): Promise<CloudProjectItem[]> {
+  let cloudProjectsInflight: Promise<CloudProjectItem[]> | null = null
+  let lastCloudProjectsFetchedAt = 0
+  let lastCloudProjectsFailureAt = 0
+  const CLOUD_PROJECTS_DEDUP_TTL_MS = 10_000
+  const CLOUD_PROJECTS_FAILURE_COOLDOWN_MS = 30_000
+
+  /**
+   * Refreshes the cloud project list.
+   * - `force = false` (page mount, tab switch, auto refresh):
+   *   - non-interactive (`interactive = false`): NEVER pops an OS keychain prompt;
+   *   - deduplicates concurrent calls;
+   *   - 10s success TTL + 30s failure cooldown so re-clicking "Mock 服务" never re-triggers keychain;
+   *   - keeps previously loaded items when skipped.
+   * - `force = true` (user clicks Refresh / after sign-in / publish): interactive (`interactive = true`)
+   *   and bypasses cooldown, so the user explicitly authorizes OS keychain once.
+   */
+  function refreshCloudProjects(force = false): Promise<CloudProjectItem[]> {
     if (!storage.isServerSignedIn) {
       cloudProjects.value = []
       cloudError.value = null
-      return []
+      lastCloudProjectsFetchedAt = 0
+      lastCloudProjectsFailureAt = 0
+      return Promise.resolve([])
+    }
+    if (!force) {
+      if (cloudProjectsInflight) return cloudProjectsInflight
+      const now = Date.now()
+      if (
+        lastCloudProjectsFetchedAt > 0 &&
+        now - lastCloudProjectsFetchedAt < CLOUD_PROJECTS_DEDUP_TTL_MS
+      ) {
+        return Promise.resolve(cloudProjects.value)
+      }
+      if (
+        lastCloudProjectsFailureAt > 0 &&
+        now - lastCloudProjectsFailureAt < CLOUD_PROJECTS_FAILURE_COOLDOWN_MS
+      ) {
+        return Promise.resolve(cloudProjects.value)
+      }
     }
     cloudLoading.value = true
     cloudError.value = null
-    try {
-      const res = await client.cloudProjectList()
-      cloudProjects.value = res.items
-      return res.items
-    } catch (err: unknown) {
-      cloudError.value = parseHostError(err)
-      return cloudProjects.value
-    } finally {
-      cloudLoading.value = false
-    }
+    const task = (async () => {
+      try {
+        const res = await client.cloudProjectList(force)
+        cloudProjects.value = res.items
+        lastCloudProjectsFetchedAt = Date.now()
+        lastCloudProjectsFailureAt = 0
+        return res.items
+      } catch (err: unknown) {
+        lastCloudProjectsFailureAt = Date.now()
+        const parsed = parseHostError(err)
+        // For non-interactive background fetches, surface a gentle non-blocking notice only if
+        // there are no previously loaded cloud items (never show scary "re-login" banners on tab click).
+        if (force || cloudProjects.value.length === 0) {
+          cloudError.value = parsed
+        }
+        return cloudProjects.value
+      } finally {
+        cloudLoading.value = false
+      }
+    })()
+    cloudProjectsInflight = task
+    void task.finally(() => {
+      if (cloudProjectsInflight === task) {
+        cloudProjectsInflight = null
+      }
+    })
+    return task
   }
 
-  async function refreshAll(): Promise<void> {
+  async function refreshAll(options?: { forceCloud?: boolean }): Promise<void> {
     await Promise.all([
       storage.refreshGatewayStatus(),
       refreshProjects(),
-      refreshCloudProjects(),
+      refreshCloudProjects(Boolean(options?.forceCloud)),
     ])
   }
 
@@ -173,6 +225,7 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     lastError.value = null
     try {
       const pulled = await client.cloudProjectPull(projectCode)
+      await refreshActiveWorkspaceAfterCloudPull(pulled)
       await Promise.all([refreshProjects(), storage.refreshGatewayStatus()])
       return pulled
     } catch (err: unknown) {
@@ -183,12 +236,45 @@ export const useMockProjectsStore = defineStore('mockProjects', () => {
     }
   }
 
+  async function refreshActiveWorkspaceAfterCloudPull(
+    pulled: MockProjectSummary,
+  ): Promise<void> {
+    const workspace = useWorkspaceStore()
+    const activeId = workspace.activeWorkspaceId
+    const rootPath =
+      workspace.snapshot?.record.root_path ?? workspace.activeWorkspace?.record.root_path
+    if (!activeId || !rootPath || workspace.isDirty || workspace.requestsDirty) {
+      return
+    }
+    const normalize = (value: string): string => value.replace(/\\/g, '/').replace(/\/+$/, '')
+    const relative = pulled.record.relative_path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!relative) {
+      return
+    }
+    const normalizedRoot = normalize(rootPath)
+    if (!(normalizedRoot === relative || normalizedRoot.endsWith(`/${relative}`))) {
+      return
+    }
+    try {
+      const fresh = await client.workspaceGetSnapshot(activeId)
+      if (
+        workspace.activeWorkspaceId === activeId &&
+        !workspace.isDirty &&
+        !workspace.requestsDirty
+      ) {
+        workspace.applyCommittedSnapshot(fresh)
+      }
+    } catch {
+      // Refreshing the open editor view is best-effort; the cloud pull itself succeeded.
+    }
+  }
+
   async function publishLocalProject(projectId: string): Promise<MockProjectSummary | null> {
     busyMap[projectId] = true
     lastError.value = null
     try {
       const published = await client.localProjectPublish(projectId)
-      await Promise.all([refreshProjects(), refreshCloudProjects()])
+      await Promise.all([refreshProjects(), refreshCloudProjects(true)])
       return published
     } catch (err: unknown) {
       lastError.value = parseHostError(err)

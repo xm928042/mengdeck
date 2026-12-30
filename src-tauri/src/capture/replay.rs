@@ -9,12 +9,21 @@ use base64::Engine;
 use chrono::Utc;
 use reqwest::{Client, Method, Proxy};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
 
+/// Maximum number of requests allowed in a single batch replay run (aligned with default SQLite cap).
+pub const MAX_REPLAY_ADVANCED_COUNT: usize = 10_000;
+/// Maximum concurrent in-flight requests allowed in batch replay (reserving headroom under proxy cap 1024).
+pub const MAX_REPLAY_ADVANCED_CONCURRENCY: usize = 256;
+/// Maximum inter-request launch delay allowed in batch replay (ms).
+pub const MAX_REPLAY_ADVANCED_INTERVAL_MS: u64 = 10_000;
+
 use crate::capture::capture_store::CaptureStore;
 use crate::capture::proxy_server::{
-    CAPTURE_HOP_HEADER, CAPTURE_REPLAY_NO_RECORD_HEADER, UPSTREAM_PROXY_SECRET_SCOPE,
+    CAPTURE_HOP_HEADER, CAPTURE_REPLAY_INTERNAL_MITM_HEADER, CAPTURE_REPLAY_NO_RECORD_HEADER,
+    UPSTREAM_PROXY_SECRET_SCOPE,
 };
 use crate::capture::types::{
     classify_resource_type_with_context, CaptureEntryDetail, CaptureEntryRecord,
@@ -45,7 +54,17 @@ fn build_replay_client(
 
     if via_capture_proxy {
         if let Some(proxy_url) = capture_proxy_url {
-            if let Ok(proxy) = Proxy::all(proxy_url) {
+            if let Ok(mut proxy) = Proxy::all(proxy_url) {
+                if root_ca_pem.is_some() {
+                    let mut proxy_headers = reqwest::header::HeaderMap::new();
+                    proxy_headers.insert(
+                        reqwest::header::HeaderName::from_static(
+                            CAPTURE_REPLAY_INTERNAL_MITM_HEADER,
+                        ),
+                        reqwest::header::HeaderValue::from_static("1"),
+                    );
+                    proxy = proxy.headers(proxy_headers);
+                }
                 client_builder = client_builder.proxy(proxy);
             }
         }
@@ -139,6 +158,7 @@ async fn execute_replay_request(
             || lower == "accept-encoding"
             || lower == CAPTURE_HOP_HEADER
             || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
+            || lower == CAPTURE_REPLAY_INTERNAL_MITM_HEADER
             || lower == "x-simmock-skip-breakpoints"
         {
             continue;
@@ -372,7 +392,8 @@ pub async fn replay_single_entry(
     .await)
 }
 
-/// Runs concurrent batch replay respecting `count (1..=100)`, `concurrency (1..=10)`, and `interval_ms`.
+/// Runs concurrent batch replay respecting `MAX_REPLAY_ADVANCED_COUNT`, `MAX_REPLAY_ADVANCED_CONCURRENCY`, and `interval_ms`.
+/// When `per_worker` is `true`, launches `concurrency` workers each executing `count` sequential rounds (Charles / JMeter semantics).
 #[allow(clippy::too_many_arguments)]
 pub async fn replay_advanced(
     store: CaptureStore,
@@ -385,24 +406,53 @@ pub async fn replay_advanced(
     next_seq: Arc<dyn Fn() -> i64 + Send + Sync>,
     on_record: Arc<dyn Fn(CaptureEntryRecord) + Send + Sync>,
 ) -> Result<ReplayAdvancedReport, DesktopHostError> {
-    if !(1..=100).contains(&req.count) {
+    if !(1..=MAX_REPLAY_ADVANCED_CONCURRENCY).contains(&req.concurrency) {
         return Err(DesktopHostError::invalid_input(
-            "高级重放次数必须在 1–100 之间",
-            "Advanced replay count must be between 1 and 100",
+            format!("高级重放并发数必须在 1–{MAX_REPLAY_ADVANCED_CONCURRENCY} 之间"),
+            format!(
+                "Advanced replay concurrency must be between 1 and {MAX_REPLAY_ADVANCED_CONCURRENCY}"
+            ),
         ));
     }
-    if !(1..=10).contains(&req.concurrency) {
+    if req.interval_ms > MAX_REPLAY_ADVANCED_INTERVAL_MS {
         return Err(DesktopHostError::invalid_input(
-            "高级重放并发数必须在 1–10 之间",
-            "Advanced replay concurrency must be between 1 and 10",
+            format!("高级重放间隔不能超过 {MAX_REPLAY_ADVANCED_INTERVAL_MS} ms"),
+            format!(
+                "Advanced replay interval must not exceed {MAX_REPLAY_ADVANCED_INTERVAL_MS} ms"
+            ),
         ));
     }
-    if req.interval_ms > 10_000 {
-        return Err(DesktopHostError::invalid_input(
-            "高级重放间隔不能超过 10000 ms",
-            "Advanced replay interval must not exceed 10000 ms",
-        ));
-    }
+    let total_requests = if req.per_worker {
+        if req.count == 0 {
+            return Err(DesktopHostError::invalid_input(
+                format!("每并发轮次必须在 1–{MAX_REPLAY_ADVANCED_COUNT} 之间"),
+                format!("Rounds per worker must be between 1 and {MAX_REPLAY_ADVANCED_COUNT}"),
+            ));
+        }
+        let total = req.count.checked_mul(req.concurrency).ok_or_else(|| {
+            DesktopHostError::invalid_input(
+                format!("总请求数不能超过 {MAX_REPLAY_ADVANCED_COUNT}"),
+                format!("Total requests must not exceed {MAX_REPLAY_ADVANCED_COUNT}"),
+            )
+        })?;
+        if total > MAX_REPLAY_ADVANCED_COUNT {
+            return Err(DesktopHostError::invalid_input(
+                format!("总请求数不能超过 {MAX_REPLAY_ADVANCED_COUNT}（当前 {total}）"),
+                format!(
+                    "Total requests must not exceed {MAX_REPLAY_ADVANCED_COUNT} (current: {total})"
+                ),
+            ));
+        }
+        total
+    } else {
+        if !(1..=MAX_REPLAY_ADVANCED_COUNT).contains(&req.count) {
+            return Err(DesktopHostError::invalid_input(
+                format!("高级重放次数必须在 1–{MAX_REPLAY_ADVANCED_COUNT} 之间"),
+                format!("Advanced replay count must be between 1 and {MAX_REPLAY_ADVANCED_COUNT}"),
+            ));
+        }
+        req.count
+    };
 
     let source = store
         .get_entry_record(&req.entry_id)
@@ -422,55 +472,79 @@ pub async fn replay_advanced(
     let settings = Arc::new(settings);
     let upstream_proxy = upstream_proxy_url.map(Arc::from);
 
-    let sem = Arc::new(Semaphore::new(req.concurrency));
-    let mut handles = Vec::with_capacity(req.count);
-    for idx in 0..req.count {
-        if idx > 0 && req.interval_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(req.interval_ms)).await;
-        }
-        let permit = sem.clone().acquire_owned().await.map_err(|_| {
-            DesktopHostError::internal("重放信号量已关闭", "Replay semaphore closed")
-        })?;
-        let client_c = Arc::clone(&client);
-        let source_c = Arc::clone(&source);
-        let settings_c = Arc::clone(&settings);
-        let method_c = method.clone();
-        let url_c = parsed_url.clone();
-        let up_proxy_c: Option<Arc<str>> = upstream_proxy.clone();
-        let next_seq_c = Arc::clone(&next_seq);
-        let on_record_c = Arc::clone(&on_record);
-
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let (detail, rec) = execute_replay_request(
-                &client_c,
-                &source_c,
-                method_c,
-                url_c,
-                &settings_c,
-                up_proxy_c.as_deref(),
-                via_capture_proxy,
-                next_seq_c(),
-            )
-            .await;
-            on_record_c(rec);
-            detail
-        }));
-    }
-
     let mut succeeded = 0usize;
     let mut failed = 0usize;
-    let mut latencies = Vec::with_capacity(req.count);
-    let mut entry_ids = Vec::with_capacity(req.count);
+    let mut latencies = Vec::with_capacity(total_requests);
+    let mut entry_ids = Vec::with_capacity(total_requests);
 
-    for handle in handles {
-        match handle.await {
-            Ok(detail) => {
-                latencies.push(detail.summary.duration_ms);
-                entry_ids.push(detail.summary.id);
-                if detail.summary.error_code.is_none()
-                    && matches!(detail.summary.status_code, Some(100..=399))
-                {
+    if req.per_worker {
+        let mut worker_set: JoinSet<Vec<(String, f64, bool)>> = JoinSet::new();
+        for _ in 0..req.concurrency {
+            let client_c = Arc::clone(&client);
+            let source_c = Arc::clone(&source);
+            let settings_c = Arc::clone(&settings);
+            let method_c = method.clone();
+            let url_c = parsed_url.clone();
+            let up_proxy_c: Option<Arc<str>> = upstream_proxy.clone();
+            let next_seq_c = Arc::clone(&next_seq);
+            let on_record_c = Arc::clone(&on_record);
+            let rounds = req.count;
+            let interval_ms = req.interval_ms;
+
+            worker_set.spawn(async move {
+                let mut outcomes = Vec::with_capacity(rounds);
+                for round in 0..rounds {
+                    if round > 0 && interval_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                    }
+                    let (detail, rec) = execute_replay_request(
+                        &client_c,
+                        &source_c,
+                        method_c.clone(),
+                        url_c.clone(),
+                        &settings_c,
+                        up_proxy_c.as_deref(),
+                        via_capture_proxy,
+                        next_seq_c(),
+                    )
+                    .await;
+                    on_record_c(rec);
+                    let ok = detail.summary.error_code.is_none()
+                        && matches!(detail.summary.status_code, Some(100..=399));
+                    outcomes.push((detail.summary.id, detail.summary.duration_ms, ok));
+                }
+                outcomes
+            });
+        }
+
+        while let Some(res) = worker_set.join_next().await {
+            match res {
+                Ok(outcomes) => {
+                    for (id, duration_ms, ok) in outcomes {
+                        latencies.push(duration_ms);
+                        entry_ids.push(id);
+                        if ok {
+                            succeeded += 1;
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                }
+                Err(_) => {
+                    failed += req.count;
+                }
+            }
+        }
+    } else {
+        let sem = Arc::new(Semaphore::new(req.concurrency));
+        let mut join_set: JoinSet<(String, f64, bool)> = JoinSet::new();
+
+        let mut record_outcome = |res: Result<(String, f64, bool), tokio::task::JoinError>| match res
+        {
+            Ok((id, duration_ms, ok)) => {
+                latencies.push(duration_ms);
+                entry_ids.push(id);
+                if ok {
                     succeeded += 1;
                 } else {
                     failed += 1;
@@ -479,6 +553,49 @@ pub async fn replay_advanced(
             Err(_) => {
                 failed += 1;
             }
+        };
+
+        for idx in 0..total_requests {
+            while let Some(res) = join_set.try_join_next() {
+                record_outcome(res);
+            }
+            if idx > 0 && req.interval_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(req.interval_ms)).await;
+            }
+            let permit = sem.clone().acquire_owned().await.map_err(|_| {
+                DesktopHostError::internal("重放信号量已关闭", "Replay semaphore closed")
+            })?;
+            let client_c = Arc::clone(&client);
+            let source_c = Arc::clone(&source);
+            let settings_c = Arc::clone(&settings);
+            let method_c = method.clone();
+            let url_c = parsed_url.clone();
+            let up_proxy_c: Option<Arc<str>> = upstream_proxy.clone();
+            let next_seq_c = Arc::clone(&next_seq);
+            let on_record_c = Arc::clone(&on_record);
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let (detail, rec) = execute_replay_request(
+                    &client_c,
+                    &source_c,
+                    method_c,
+                    url_c,
+                    &settings_c,
+                    up_proxy_c.as_deref(),
+                    via_capture_proxy,
+                    next_seq_c(),
+                )
+                .await;
+                on_record_c(rec);
+                let ok = detail.summary.error_code.is_none()
+                    && matches!(detail.summary.status_code, Some(100..=399));
+                (detail.summary.id, detail.summary.duration_ms, ok)
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            record_outcome(res);
         }
     }
 
@@ -500,7 +617,7 @@ pub async fn replay_advanced(
     };
 
     Ok(ReplayAdvancedReport {
-        total: req.count,
+        total: total_requests,
         succeeded,
         failed,
         min_ms,

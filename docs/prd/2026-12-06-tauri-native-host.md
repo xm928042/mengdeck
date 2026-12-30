@@ -3,7 +3,7 @@
 > **功能标识**：`tauri-native-host`  
 > **创建日期**：`2026-12-06`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（上游只读锁定 `simmock-core` `rev = 5c5f40e76239f9c724d425bcb2c7837937b89258`）  
+> **涉及仓库**：`mengdeck`（上游只读锁定 `simmock-core` `rev = 5c5f40e76239f9c724d425bcb2c7837937b89258`）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)（第 4 章、第 6 章、第 7 章 Phase 3）
 
 ---
@@ -12,7 +12,7 @@
 
 - **要解决的真实痛点**：
   1. 桌面端历史架构依赖外部解释器子进程与 HTTP 桥接通信，启动慢、体积大、存在跨语言行为漂移且无法承载单机万级 QPS 压测与五协议双向调试。
-  2. 上游共享内核 `simmock-core` 已完成全部 6 个纯 Rust crate（`simmock-faker`、`simmock-template`、`simmock-matcher`、`simmock-protocol`、`simmock-runner`、`simmock-cli`），亟需在 `simmock-desktop/src-tauri` 落成彻底的纯 Rust 原生进程内宿主。
+  2. 上游共享内核 `simmock-core` 已完成全部 6 个纯 Rust crate（`simmock-faker`、`simmock-template`、`simmock-matcher`、`simmock-protocol`、`simmock-runner`、`simmock-cli`），亟需在 `mengdeck/src-tauri` 落成彻底的纯 Rust 原生进程内宿主。
   3. 团队需要在本地拥有 Git 友好的纯文本项目资产目录作为唯一真源，同时具备毫秒级检索缓存、实时流量录制、历史快照回滚、零明文凭据保护与资源隔离的高并发压测执行能力。
 - **目标用户与使用场景**：
   - 本地后端/前端开发工程师：单端口同时启动 HTTP / GraphQL / SSE / WebSocket / gRPC 动态 Mock，实时查看命中与透传流量，编辑外部文件自动热重载。
@@ -29,7 +29,7 @@
 ## 2. 目标与非目标（Scope & Non-Goals）
 
 ### 2.1 本期目标（Goals）
-- 在 `simmock-desktop/src-tauri` 中通过远端 Git `rev` 锁定接入 `simmock-core` 全部运行时 crate（严禁写入本地相对路径依赖；本地开发通过根目录 `.cargo/config.toml` `[patch]` 联调）。
+- 在 `mengdeck/src-tauri` 中通过远端 Git `rev` 锁定接入 `simmock-core` 全部运行时 crate（严禁写入本地相对路径依赖；本地开发通过根目录 `.cargo/config.toml` `[patch]` 联调）。
 - 彻底清理历史 Python Sidecar 运行时代码（`src-tauri/src/sidecar.rs`、`src-tauri/binaries/simmock-sidecar*`、`packages/`、`sidecar/`、`tests/test_part4_tauri_contracts.py`），历史代码已归档于 `legacy-sidecar` 分支。
 - 实现双层凭据保护 `KeyringVault`（OS 原生钥匙串为主，无 Secret Service 时自动降级为应用私有目录 `0600` 权限 AES-256-GCM 机器密钥加密文件），并实现 `simmock_runner::SecretProvider` trait。
 - 实现纯文本 Git 友好目录读写引擎 `WorkspaceStore`（按第 4.3 节目录规范拆分读写，同时兼容读取单文件 `simmock.project.json`）及 `.gitignore` 自动守护与单文件故障隔离。
@@ -40,7 +40,7 @@
 - 完整暴露类型安全的 Tauri IPC 命令面（统一返回结构化双语错误），并配齐单元与端到端集成测试。
 
 ### 2.2 明确非目标（Non-Goals）
-- 不在本期重写 `simmock-desktop/frontend` 的 Vue 界面与 Pinia 状态树（归属 `PRD-03B` / `PRD-03C` / `PRD-03D`）；本期保持既有 `frontend/` 可继续通过 `vue-tsc --noEmit && npm run build`。
+- 不在本期重写 `mengdeck/frontend` 的 Vue 界面与 Pinia 状态树（归属 `PRD-03B` / `PRD-03C` / `PRD-03D`）；本期保持既有 `frontend/` 可继续通过 `vue-tsc --noEmit && npm run build`。
 - 不在本期引入跨平台安装包签名与 CI 制品打包脚本（归属 `PRD-05`）。
 - 不在本期引入任何 JS 沙箱或 `pm.*` 执行能力。
 - 不在本期向 `simmock-server` 新增后端接口（远端同步客户端严格按 `simmock-architecture.md` 第 3.3 节契约定义）。
@@ -90,7 +90,7 @@ flowchart TD
 | `FR-09` | 独立压测子进程隔离 (`LoadWorkerManager`) | 解析 `simmock-cli` 可执行文件（优先级：`SIMMOCK_CLI_PATH` → 同级目录 → `resource_dir/binaries` → 开发工作区 `simmock-core/target/{release,debug}` → `PATH`）。启动压测前若目标非环回地址且规划峰值 `> 1,000 RPS` 且未传 `confirm_non_loopback = true`，返回 `desktop.load_confirm_required` 拦截。通过 `simmock-cli worker --stdio-ipc` 派生子进程，凭据仅以受限子进程环境变量注入（禁止写入命令行参数或磁盘）；实时转发 `MetricsTick` 至前端 `Channel`，完成后组装 `LoadReportEnvelope`（`source: desktop`）持久化入 `runtime_db.load_reports`。停止命令先发 `StopSlice` 等待 `1.5s` 优雅收尾，超时立即强杀进程树；应用退出时同步清理全部子进程与 Mock 实例。 |
 | `FR-10` | Tauri IPC 命令面与清理旧 Sidecar | 在 `commands.rs` 与 `lib.rs` 注册全部新原生宿主 IPC 命令，保留并升级窗口主题、文件对话框、日志目录打开、系统托盘与关闭行为；彻底移除 `sidecar.rs`、`externalBin: ["binaries/simmock-sidecar"]` 与历史 Python 目录。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - 本期交付宿主 Rust 层与全部强类型 IPC 命令契约（供 `PRD-03B`/`03C`/`03D` 的全新 Vue 工作台直接调用）：
   - 工作区管理：`workspace_list`、`workspace_open`、`workspace_create`、`workspace_save`、`workspace_close`、`workspace_search`、`workspace_export_bundle`、`workspace_import_content`
   - Mock 服务与快照：`mock_start`、`mock_stop`、`mock_status_list`、`mock_logs_query`、`mock_logs_clear`、`example_versions_list`、`example_version_snapshot`、`example_version_rollback`
@@ -114,10 +114,10 @@ flowchart TD
 - 消费 crate：`simmock-faker`、`simmock-template`、`simmock-matcher`、`simmock-protocol`、`simmock-runner`（通过 `git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258"` 精确锁版，禁止本地路径依赖）。
 - 不修改任何既有契约结构、`simmock-project.schema.json` 或 Canonical Hash 规则。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯文本目录约定**：严格遵循架构第 4.3 节布局，所有 JSON 均以 2 空格确定性键序格式化（`serde_json::to_string_pretty` + 尾换行）保证 Git Diff 最小化。
 - **应用私有 SQLite（WAL）**：`<app_data_dir>/runtime.db`，包含 `workspaces`、`search_index`、`request_logs`、`example_versions`、`load_reports` 五表。
-- **OS 钥匙串槽位**：服务名 `dev.simmock.desktop:<scope>`，无 Secret Service 时回退 `<app_data_dir>/vault.enc`（AES-256-GCM）+ `<app_data_dir>/vault.key`（`0o600`）。
+- **OS 钥匙串槽位**：服务名 `dev.mengdeck.desktop:<scope>`，无 Secret Service 时回退 `<app_data_dir>/vault.enc`（AES-256-GCM）+ `<app_data_dir>/vault.key`（`0o600`）。
 
 ### 5.3 服务端存储与接口（`simmock-server`）
 - 本期无服务端改动。
@@ -143,7 +143,7 @@ flowchart TD
 
 - **Secret 零泄露**：纯文本工作区、SQLite `request_logs`（请求头自动脱敏 `authorization` / `cookie` / `x-api-key` / `x-simmock-token`）、`example_versions`、`load_reports`、CLI 命令行参数与所有前端读接口均严禁出现明文密钥/密码/Token。
 - **出站与防自循环安全**：所有桌面端出站调用统一注入 `DesktopLocalPolicy`（允许本机 `127.0.0.1` 与局域网调试/压测，同时对 Mock 透传代理严格拦截递归打回自身监听端口的回环请求）。
-- **TLS 纯 Rust 约束**：`simmock-desktop/src-tauri` 及其依赖图延续零 `aws-lc-rs` 约束（统一使用 `rustls` + `ring`，`sqlx` 启用 `sqlite` + `runtime-tokio` + `tls-rustls-ring-webpki`，禁用默认 `aws-lc-rs`）。
+- **TLS 纯 Rust 约束**：`mengdeck/src-tauri` 及其依赖图延续零 `aws-lc-rs` 约束（统一使用 `rustls` + `ring`，`sqlx` 启用 `sqlite` + `runtime-tokio` + `tls-rustls-ring-webpki`，禁用默认 `aws-lc-rs`）。
 - **性能与资源护栏**：
   - `request_logs` 有界通道 + 异步批写 + 10,000 行/14 天自动裁剪，绝不阻塞 Mock 热路径。
   - `example_versions` 单 Stub 自动裁剪保留最近 50 份快照。
@@ -169,7 +169,7 @@ flowchart TD
 
 - **拓扑交付顺序**：
   1. 上游 `simmock-core` 已在 `5c5f40e76239f9c724d425bcb2c7837937b89258` 完成全量验证并推送至远端 `main`；
-  2. 本期在 `simmock-desktop` 分支 `feat/iter3a-tauri-native-host` 落地 6 个渐进式任务，经每任务独立审查与全分支终审清零 `P0`/`P1`/`P2` 后，合入 `simmock-desktop` `main` 并推送。
+  2. 本期在 `mengdeck` 分支 `feat/iter3a-tauri-native-host` 落地 6 个渐进式任务，经每任务独立审查与全分支终审清零 `P0`/`P1`/`P2` 后，合入 `mengdeck` `main` 并推送。
 - **已知风险与缓解措施**：
   - **风险 1**：`tauri.conf.json` 若保留不存在的 `externalBin` 路径会导致 `tauri::generate_context!()` 编译期失败。**缓解**：本期移除旧 `externalBin: ["binaries/simmock-sidecar"]`，由 `LoadWorkerManager` 多路径解析 `simmock-cli`，待 Phase 5 跨平台打包流水线统一挂载多端 `simmock-cli` 制品。
   - **风险 2**：单元测试若调用真实 macOS Keychain 可能弹窗或污染开发机钥匙串。**缓解**：`KeyringVault` 注入可切换后端模式（生产默认 `OsWithEncryptedFallback`，测试显式使用临时目录 `EncryptedFileOnly`），确保 CI 与本地 `cargo test` 100% 确定性零副作用。

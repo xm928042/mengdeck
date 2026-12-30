@@ -380,7 +380,7 @@ test('Task 5 UI security & feature wiring invariants hold across components', ()
   assert.ok(syncSrc.includes('sync-projects-overview'))
 
   const topbarSrc = readSrc('components/workbench/TopWorkbenchBar.vue')
-  assert.ok(topbarSrc.includes("workbench.openSettingsModal('cloud')"))
+  assert.ok(syncSrc.includes("workbench.openSettingsModal('cloud')"))
   assert.ok(topbarSrc.includes("workbench.setActiveModule('sync')"))
 })
 
@@ -437,7 +437,7 @@ test('Round 1 Critical 1: useRequestsStore saves personal requests with pre_step
   const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
   assert.ok(apiSrc.includes('<StepPipelineEditor'))
   assert.ok(apiSrc.includes(':available-set-slugs="availableSetSlugs"'))
-  assert.ok(apiSrc.includes('requests.savePersonalRequest'))
+  assert.ok(apiSrc.includes('requests.saveRequests()'))
   assert.ok(apiSrc.includes("activeSubTab === 'steps'"))
 })
 
@@ -633,7 +633,7 @@ test('Round 3 Important: useTabsStore persists saved personal request id across 
   const apiSrc = readSrc('components/api/ApiWorkbenchPane.vue')
   assert.equal(apiSrc.includes('const personalRequestIdByTab'), false)
   assert.ok(apiSrc.includes('tabs.getPersonalRequestId(tab.id)'))
-  assert.ok(apiSrc.includes('tabs.setPersonalRequestId(tab.id, savedPersonal.id)'))
+  assert.ok(apiSrc.includes('tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, inserted)'))
   assert.ok(apiSrc.includes('tabs.clearPersonalRequestId(oldQuickId)'))
 })
 

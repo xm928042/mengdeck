@@ -3,7 +3,7 @@
 > **功能标识**：`request-code-snippet-panel`  
 > **创建日期**：`2026-12-24`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`  
+> **涉及仓库**：`mengdeck`  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -82,7 +82,7 @@ flowchart TD
 | `FR-07` | 生成选项与预览控制 | 工具栏右侧提供设置弹层：多行格式化（默认开）、缩进（`2 空格` 默认 / `4 空格` / `Tab`）、跟随重定向（默认跟随请求设置或开启）、包含超时（默认开）、包含自动请求头（默认开）、裁剪请求体首尾空白（默认开），并提供「恢复默认」。同时支持自动换行切换与只读 Monaco 高亮预览。 |
 | `FR-08` | 复制与降级处理 | 一键复制调用 `navigator.clipboard.writeText`，成功展示 `1.8s` 勾号反馈；若剪贴板写入抛错或不可用，展示可手动全选复制的只读输入框提示条。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **入口位置**：中央 API 工作台 → 响应检视面板（可折叠） → 子页签栏最右 `调用代码` 页签。
 - **工具栏布局**：左侧为当前目标语言分组下拉按钮；右侧依次为脱敏提示徽标（按需）、空地址提示徽标（按需）、生成设置按钮、自动换行开关、一键复制按钮。
 - **偏好持久化**：使用 `localStorage` 独立键 `simmock.codeSnippet.prefs` 持久化非敏感 UI 选项，不写入工作区纯文本目录。
@@ -100,7 +100,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 本期无变更（不改变项目契约、`contracts.ts`、`schemas/simmock-project.schema.json` 或 Canonical Hash）。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - 新增工具模块：
   - `frontend/src/utils/codeSnippetGen.ts`（纯函数、无 Tauri 依赖、可在 Node 单测环境直接运行）
   - `frontend/src/utils/codeSnippetPrefs.ts`（仅读写 `simmock.codeSnippet.prefs`）
@@ -160,7 +160,7 @@ flowchart TD
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **交付顺序（单仓 `simmock-desktop`）**：
+- **交付顺序（单仓 `mengdeck`）**：
   1. 编写锁版 PRD（本文档）；
   2. 实现 `codeSnippetGen.ts` 与 `codeSnippetPrefs.ts`；
   3. 清理 `TopWorkbenchBar.vue` 与 `ApiWorkbenchPane.vue`，扩展 `stores/debug.ts`，新增 `CodeSnippetPane.vue` 并接入 `ResponseInspectorPane.vue`；

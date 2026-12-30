@@ -59,8 +59,11 @@ use crate::gateway_manager::{
 };
 use crate::keyring::KeyringVault;
 use crate::personal_domain::{self, PersonalRequestsSnapshot, StorageStatus};
+use crate::postman_request_import::{
+    parse_postman_collection_to_requests, PersonalRequestImportReport,
+};
 use crate::server_auth::{
-    CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
+    self, CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
     PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
     PkceStartResult, ServerAuthManager, ServerProfileSummary, TokenLoginRequest,
 };
@@ -87,7 +90,7 @@ const MAX_CSV_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_CSV_ASSET_BYTES: usize = 5 * 1024 * 1024;
 const MAX_DEBUG_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_HISTORY_BODY_PREVIEW_BYTES: usize = 64 * 1024;
-const DEFAULT_DESKTOP_USER_AGENT: &str = "SimMock/1.0.0";
+const DEFAULT_DESKTOP_USER_AGENT: &str = "MengDeck/1.0.0";
 
 const EXACT_SENSITIVE_HEADERS: [&str; 8] = [
     "authorization",
@@ -705,6 +708,15 @@ pub struct SyncResolutionRequest {
     pub acknowledged_entity_keys: Vec<String>,
     /// Whether `local`-scoped environments were included in this sync comparison.
     pub include_local_envs: bool,
+    /// Optional SimMock Server base URL used to materialize missing remote asset blobs.
+    #[serde(default)]
+    pub server_url: Option<String>,
+    /// Optional SimMock Server project reference used to materialize missing remote asset blobs.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Optional keyring secret ref for the bearer token used to materialize missing asset blobs.
+    #[serde(default)]
+    pub token_secret_ref: Option<String>,
 }
 
 /// Bounded RFC 4180 CSV preview payload returned by [`DesktopHostRuntime::preview_csv_asset`].
@@ -1669,6 +1681,110 @@ impl DesktopHostRuntime {
             sha256,
             size_bytes: size_bytes as u64,
             mime_type: "text/csv".to_string(),
+        })
+    }
+
+    /// Validates and atomically saves a `.proto` schema under a safe workspace-relative path
+    /// with watcher self-write suppression and returns its [`AssetManifestEntry`].
+    pub async fn save_proto_asset(
+        &self,
+        workspace_id: &str,
+        asset_key: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<AssetManifestEntry, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+
+        let clean_asset_key = asset_key.trim();
+        let valid_key = !clean_asset_key.is_empty()
+            && clean_asset_key.len() <= 128
+            && !clean_asset_key.contains("..")
+            && clean_asset_key
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && clean_asset_key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+        if !valid_key {
+            return Err(DesktopHostError::invalid_input(
+                format!("非法的 Proto 资源键 `{asset_key}`：仅允许字母数字开头及 `[A-Za-z0-9._-]`"),
+                format!(
+                    "Invalid Proto asset key `{}`: must start with ASCII alphanumeric and contain only `[A-Za-z0-9._-]`",
+                    sanitize_ascii(asset_key)
+                ),
+            ));
+        }
+
+        let size_bytes = content.len();
+        if size_bytes > workspace_store::MAX_ASSET_BLOB_BYTES {
+            return Err(DesktopHostError::invalid_input(
+                format!("Proto 文件大小超出 32 MiB 上限（当前 {size_bytes} 字节）"),
+                format!("Proto content exceeds 32 MiB limit (got {size_bytes} bytes)"),
+            ));
+        }
+
+        let clean_path = workspace_store::validate_asset_target_relative_path(relative_path)?;
+        let is_proto = clean_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("proto"));
+        if !is_proto {
+            return Err(DesktopHostError::invalid_input(
+                format!("Proto 资源路径 `{relative_path}` 必须以 `.proto` 结尾"),
+                format!(
+                    "Proto asset path `{}` must end with `.proto`",
+                    sanitize_ascii(relative_path)
+                ),
+            ));
+        }
+        let normalized_relative_path = clean_path
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(segment) => {
+                    Some(segment.to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+
+        let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let root_path = state.root_path;
+        let rel_for_write = normalized_relative_path.clone();
+        let bytes = content.as_bytes().to_vec();
+        let tracker = self.inner.watcher.tracker();
+
+        tokio::task::spawn_blocking(move || {
+            let target_path =
+                workspace_store::resolve_safe_workspace_path(&root_path, &rel_for_write)?;
+            if target_path.is_dir() {
+                return Err(DesktopHostError::invalid_input(
+                    format!("目标路径 `{rel_for_write}` 是一个目录"),
+                    format!(
+                        "Target path `{}` is a directory",
+                        sanitize_ascii(&rel_for_write)
+                    ),
+                ));
+            }
+            workspace_store::atomic_write_bytes(&target_path, &bytes, Some(&tracker))
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存 Proto 文件后台任务异常中断：{err}"),
+                format!("Proto save task failed: {err}"),
+            )
+        })??;
+
+        Ok(AssetManifestEntry {
+            asset_key: clean_asset_key.to_string(),
+            kind: AssetKind::Proto,
+            relative_path: normalized_relative_path,
+            sha256,
+            size_bytes: size_bytes as u64,
+            mime_type: "text/plain; charset=utf-8".to_string(),
         })
     }
 
@@ -3478,6 +3594,14 @@ impl DesktopHostRuntime {
         res.map_err(DesktopHostError::from)
     }
 
+    /// Parses a Postman Collection JSON payload directly into Personal Domain [`SavedRequestSpec`]s.
+    pub fn import_postman_personal_requests(
+        &self,
+        content: &str,
+    ) -> Result<PersonalRequestImportReport, DesktopHostError> {
+        parse_postman_collection_to_requests(content)
+    }
+
     /// Exports the workspace project in the requested format (with secret validation enforced).
     pub async fn export_project(
         &self,
@@ -3822,6 +3946,25 @@ impl DesktopHostRuntime {
                 }
             }
 
+            let missing_asset_blobs = server_response
+                .as_ref()
+                .map(server_auth::extract_missing_asset_blobs)
+                .unwrap_or_default();
+            if !missing_asset_blobs.is_empty() {
+                let mut upload_secrets = secret_list.clone();
+                server_auth::upload_missing_project_asset_blobs(
+                    &client,
+                    base_url.as_str(),
+                    &clean_project_id,
+                    &token,
+                    &state.root_path,
+                    &push_project.assets_manifest,
+                    &missing_asset_blobs,
+                    &mut upload_secrets,
+                )
+                .await?;
+            }
+
             Ok(SyncPushOutcome {
                 plan,
                 pushed: true,
@@ -3842,7 +3985,7 @@ impl DesktopHostRuntime {
         req: SyncResolutionRequest,
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
         self.ensure_not_shutdown()?;
-        let _state = self.get_or_load_open_workspace(&req.workspace_id).await?;
+        let state = self.get_or_load_open_workspace(&req.workspace_id).await?;
 
         validate_project_secrets(&req.merged_project).map_err(DesktopHostError::from)?;
         validate_project_secrets(&req.remote_project).map_err(DesktopHostError::from)?;
@@ -3870,6 +4013,115 @@ impl DesktopHostRuntime {
             merged.bank.datasources.extend(remote_managed);
         }
         validate_project_secrets(&merged).map_err(DesktopHostError::from)?;
+
+        // Materialize remote asset blobs referenced by the merged manifest BEFORE saving the
+        // project JSON so a failed download cannot leave the local workspace referencing missing
+        // asset files. Offline callers without a token ref keep working untouched.
+        let token_secret_ref = req
+            .token_secret_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(token_secret_ref) = token_secret_ref {
+            let remote_asset_shas: std::collections::HashSet<String> = req
+                .remote_project
+                .assets_manifest
+                .iter()
+                .filter_map(|entry| server_auth::validate_sha256_hex_64(&entry.sha256).ok())
+                .collect();
+            let candidates: Vec<AssetManifestEntry> = merged
+                .assets_manifest
+                .iter()
+                .filter(|entry| {
+                    server_auth::validate_sha256_hex_64(&entry.sha256)
+                        .map(|sha| remote_asset_shas.contains(&sha))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if !candidates.is_empty() {
+                let check_root = state.root_path.clone();
+                let assets_needing_download = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<AssetManifestEntry>, DesktopHostError> {
+                        if !check_root.is_dir() {
+                            return Ok(candidates);
+                        }
+                        let mut pending = Vec::new();
+                        for entry in candidates {
+                            if !workspace_store::local_asset_matches_sha256(
+                                &check_root,
+                                &entry.relative_path,
+                                &entry.sha256,
+                            )? {
+                                pending.push(entry);
+                            }
+                        }
+                        Ok(pending)
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("检查远端资源文件任务异常中断：{err}"),
+                        format!("Remote asset check task panicked: {err}"),
+                    )
+                })??;
+
+                if !assets_needing_download.is_empty() {
+                    let server_url = req
+                        .server_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| state.record.remote_server_url.clone());
+                    let project_id = req
+                        .project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| state.record.remote_project_id.clone());
+                    if let (Some(server_url), Some(project_id)) = (server_url, project_id) {
+                        let token = self
+                            .inner
+                            .vault
+                            .require_secret(token_secret_ref)
+                            .await
+                            .map_err(DesktopHostError::from)?;
+                        let secret_list = vec![token.clone()];
+                        let download_result = async {
+                            let (base_url, clean_project_id) = self
+                                .validate_sync_endpoint(
+                                    &req.workspace_id,
+                                    &server_url,
+                                    &project_id,
+                                )
+                                .await?;
+                            let client = build_sync_http_client()?;
+                            let tracker = self.inner.watcher.tracker();
+                            let mut download_secrets = secret_list.clone();
+                            server_auth::download_and_materialize_project_assets(
+                                &client,
+                                base_url.as_str(),
+                                &clean_project_id,
+                                &token,
+                                &state.root_path,
+                                &assets_needing_download,
+                                Some(&tracker),
+                                &mut download_secrets,
+                            )
+                            .await?;
+                            Ok::<(), DesktopHostError>(())
+                        }
+                        .await;
+                        if let Err(err) = download_result {
+                            return Err(scrub_host_error_secrets(err, &secret_list));
+                        }
+                    }
+                }
+            }
+        }
 
         let mut snap = self
             .save_workspace_project(&req.workspace_id, merged)
@@ -5116,6 +5368,11 @@ impl DesktopHostRuntime {
             })?
     }
 
+    /// Resolves the active canonical `MengDeck` storage root directory path.
+    pub async fn resolve_storage_root_path(&self) -> Result<PathBuf, DesktopHostError> {
+        self.ensure_storage_root().await
+    }
+
     /// Validates and saves a Personal Domain saved request (including `pre_steps`/`post_steps`).
     pub async fn personal_request_save(
         &self,
@@ -5130,6 +5387,25 @@ impl DesktopHostRuntime {
             DesktopHostError::internal(
                 format!("保存个人请求任务异常中断：{err}"),
                 format!("Personal request save task panicked: {err}"),
+            )
+        })?
+    }
+
+    /// Validates and atomically saves the entire Personal Domain request tree and folders.
+    pub async fn personal_request_save_all(
+        &self,
+        requests: Vec<SavedRequestSpec>,
+        directories: Vec<String>,
+    ) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+        let storage_root = self.ensure_storage_root().await?;
+        tokio::task::spawn_blocking(move || {
+            personal_domain::save_personal_requests(&storage_root, &requests, &directories)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存个人请求集合任务异常中断：{err}"),
+                format!("Personal request collection save task panicked: {err}"),
             )
         })?
     }
@@ -5245,24 +5521,39 @@ impl DesktopHostRuntime {
 
     /// Lists cloud projects visible to the active Team Server profile (`GET /api/projects`).
     pub async fn cloud_project_list(&self) -> Result<CloudProjectListResponse, DesktopHostError> {
+        self.cloud_project_list_with_policy(true).await
+    }
+
+    pub async fn cloud_project_list_with_policy(
+        &self,
+        allow_interaction: bool,
+    ) -> Result<CloudProjectListResponse, DesktopHostError> {
         self.inner
             .server_auth
-            .cloud_project_list(&self.inner.db, &self.inner.vault)
+            .cloud_project_list_with_policy(&self.inner.db, &self.inner.vault, allow_interaction)
             .await
     }
 
-    /// Pulls a remote project into `<storage_root>/projects/` (handling cross-Server collisions)
-    /// and refreshes the unified gateway mount if enabled.
+    /// Pulls a remote project into `<storage_root>/projects/` (handling cross-Server collisions),
+    /// materializing asset blobs, and refreshes the unified gateway mount, standalone listener,
+    /// and any matching open workspace runtime state.
     pub async fn cloud_project_pull(
         &self,
         project_code: &str,
     ) -> Result<MockProjectSummary, DesktopHostError> {
         self.ensure_not_shutdown()?;
         let storage_root = self.ensure_storage_root().await?;
+        let tracker = self.inner.watcher.tracker();
         let pulled = self
             .inner
             .server_auth
-            .cloud_project_pull(&self.inner.db, &self.inner.vault, &storage_root, project_code)
+            .cloud_project_pull_with_tracker(
+                &self.inner.db,
+                &self.inner.vault,
+                &storage_root,
+                project_code,
+                Some(&tracker),
+            )
             .await?;
         if pulled.record.enabled {
             let mount_res = {
@@ -5280,7 +5571,135 @@ impl DesktopHostRuntime {
                 self.set_project_error(&pulled.record.id, None);
             }
         }
+
+        // Restart an active standalone listener for this project so it serves the refreshed files.
+        let old_listener = {
+            let mut guard = self.inner.standalone_listeners.lock().await;
+            guard.remove(&pulled.record.id)
+        };
+        if let Some(old_listener) = old_listener {
+            let listener_port = old_listener.port;
+            let listener_keep_prefix = old_listener.keep_prefix;
+            old_listener.shutdown().await;
+            if pulled.record.enabled {
+                let restart_res: Result<(), DesktopHostError> = async {
+                    let (project_root, loaded) = self
+                        .load_mock_project_dir(&storage_root, &pulled.record)
+                        .await?;
+                    let entry = gateway_manager::start_standalone_listener(
+                        pulled.record.project_code.clone(),
+                        project_root,
+                        &loaded,
+                        listener_port,
+                        listener_keep_prefix,
+                        Arc::clone(&self.inner.outbound_policy),
+                        Arc::new(self.inner.vault.clone()),
+                    )
+                    .await?;
+                    let mut guard = self.inner.standalone_listeners.lock().await;
+                    guard.insert(pulled.record.id.clone(), entry);
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = restart_res {
+                    self.set_project_error(&pulled.record.id, Some(err));
+                }
+            }
+        }
+
+        // Refresh any open workspace whose root matches the pulled project directory so the
+        // in-memory envelope/snapshot reflects the freshly materialized files.
+        self.refresh_open_workspace_for_pulled_project(&storage_root, &pulled.record)
+            .await;
+
         Ok(self.build_mock_project_summary(pulled.record).await)
+    }
+
+    /// Reloads an open workspace in-place when its canonical root matches the pulled project dir.
+    async fn refresh_open_workspace_for_pulled_project(
+        &self,
+        storage_root: &Path,
+        record: &MockProjectRecord,
+    ) {
+        let pulled_root = storage_root.join(&record.relative_path);
+        let Some(target_canonical) = std::fs::canonicalize(&pulled_root).ok() else {
+            return;
+        };
+        let matches: Vec<(String, PathBuf, WorkspaceRecord)> = {
+            let guard = self.inner.open_workspaces.read().await;
+            guard
+                .iter()
+                .filter_map(|(workspace_id, open)| {
+                    let open_canonical = std::fs::canonicalize(&open.root_path).ok()?;
+                    if open_canonical == target_canonical {
+                        Some((
+                            workspace_id.clone(),
+                            open.root_path.clone(),
+                            open.record.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if matches.is_empty() {
+            return;
+        }
+        for (workspace_id, root_path, mut fallback_record) in matches {
+            let load_path = root_path.clone();
+            let load_result = match tokio::task::spawn_blocking(move || {
+                workspace_store::load_workspace(&load_path)
+            })
+            .await
+            {
+                Ok(Ok(result)) => result,
+                _ => continue,
+            };
+            let persisted = match self
+                .inner
+                .db
+                .update_workspace_project_meta(
+                    &workspace_id,
+                    &load_result.project.project.code,
+                    &load_result.project.project.name,
+                )
+                .await
+            {
+                Ok(rec) => rec,
+                Err(_) => {
+                    fallback_record.project_code = load_result.project.project.code.clone();
+                    fallback_record.name = load_result.project.project.name.clone();
+                    fallback_record.updated_at = now_utc_rfc3339();
+                    fallback_record
+                }
+            };
+            let _ = self
+                .inner
+                .db
+                .rebuild_search_index_with_requests(
+                    &persisted.id,
+                    &load_result.project,
+                    &load_result.requests,
+                )
+                .await;
+            {
+                let mut guard = self.inner.open_workspaces.write().await;
+                if let Some(open) = guard.get_mut(&workspace_id) {
+                    open.record = persisted;
+                    open.load_result = load_result.clone();
+                } else {
+                    continue;
+                }
+            }
+            let _ = self
+                .hot_reload_running_mock(
+                    &workspace_id,
+                    &load_result.project,
+                    &load_result.proto_sources,
+                )
+                .await;
+        }
     }
 
     /// Publishes an unbound local project or pushes updates for a bound project to the active Server.
@@ -5878,6 +6297,117 @@ impl DesktopHostRuntime {
                         env_map.insert(env_var.key.clone(), jv.clone());
                         if !set_slugs.contains(&env_var.key) {
                             vars.insert(env_var.key.clone(), jv);
+                        }
+                    }
+                }
+            }
+        } else {
+            let storage_root = self.ensure_storage_root().await?;
+
+            // 1. Personal Domain Data Bank variable sets (`vars.<set_slug>.<name>`).
+            let bank_sets =
+                personal_domain::list_personal_bank_sets(&storage_root, &self.inner.db).await?;
+            for set in &bank_sets {
+                set_slugs.insert(set.slug.clone());
+            }
+            for set in &bank_sets {
+                let mut set_map = serde_json::Map::new();
+                for bank_var in &set.variables {
+                    let key = bank_var.key.trim();
+                    let symbol = if bank_var.name.trim().is_empty() {
+                        key
+                    } else {
+                        bank_var.name.trim()
+                    };
+                    if symbol.is_empty() {
+                        continue;
+                    }
+                    if bank_var.is_secret {
+                        let mut candidates = Vec::with_capacity(5);
+                        if !key.is_empty() {
+                            candidates.push(format!("bank-set/{}/{key}", set.slug));
+                        }
+                        if symbol != key {
+                            candidates.push(format!("bank-set/{}/{symbol}", set.slug));
+                        }
+                        if !key.is_empty() {
+                            candidates.push(format!("bank/{}/{key}", set.slug));
+                            candidates.push(format!("bank/{key}"));
+                        }
+                        if symbol != key {
+                            candidates.push(format!("bank/{symbol}"));
+                        }
+                        for candidate in candidates {
+                            if let Some(val) = self
+                                .inner
+                                .vault
+                                .get_secret(&candidate)
+                                .await
+                                .map_err(DesktopHostError::from)?
+                            {
+                                if val.is_empty() {
+                                    continue;
+                                }
+                                secrets.push(val.clone());
+                                let jv = Value::String(val);
+                                set_map.insert(symbol.to_string(), jv.clone());
+                                if set.slug == "global" && !set_slugs.contains(symbol) {
+                                    vars.insert(symbol.to_string(), jv);
+                                }
+                                break;
+                            }
+                        }
+                    } else if let Some(val) = &bank_var.value {
+                        let jv = Value::String(val.clone());
+                        set_map.insert(symbol.to_string(), jv.clone());
+                        if set.slug == "global" && !set_slugs.contains(symbol) {
+                            vars.insert(symbol.to_string(), jv);
+                        }
+                    }
+                }
+                vars.insert(set.slug.clone(), Value::Object(set_map));
+            }
+
+            // 2. Selected Personal Domain environment (when explicitly provided; `None` means no env).
+            if let Some(target_slug) = env_slug_override.map(str::trim).filter(|s| !s.is_empty()) {
+                let root_for_envs = storage_root.clone();
+                let personal_envs = tokio::task::spawn_blocking(move || {
+                    personal_domain::list_personal_envs(&root_for_envs)
+                })
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("加载个人环境任务异常中断：{err}"),
+                        format!("Personal environment load task panicked: {err}"),
+                    )
+                })??;
+
+                if let Some(env) = personal_envs.into_iter().find(|e| e.slug == target_slug) {
+                    for env_var in &env.variables {
+                        if env_var.is_secret {
+                            let candidate = format!("env/{}/{}", env.slug, env_var.key);
+                            if let Some(val) = self
+                                .inner
+                                .vault
+                                .get_secret(&candidate)
+                                .await
+                                .map_err(DesktopHostError::from)?
+                            {
+                                if !val.is_empty() {
+                                    secrets.push(val.clone());
+                                }
+                                let jv = Value::String(val);
+                                env_map.insert(env_var.key.clone(), jv.clone());
+                                if !set_slugs.contains(&env_var.key) {
+                                    vars.insert(env_var.key.clone(), jv);
+                                }
+                            }
+                        } else if let Some(val) = &env_var.default_value {
+                            let jv = Value::String(val.clone());
+                            env_map.insert(env_var.key.clone(), jv.clone());
+                            if !set_slugs.contains(&env_var.key) {
+                                vars.insert(env_var.key.clone(), jv);
+                            }
                         }
                     }
                 }
@@ -9440,6 +9970,9 @@ service Greeter {
                 remote_project: remote_project.clone(),
                 acknowledged_entity_keys: vec!["api:http:GET:/orders".to_string()],
                 include_local_envs: false,
+                server_url: None,
+                project_id: None,
+                token_secret_ref: None,
             })
             .await
             .expect("commit pull resolution");
@@ -9540,6 +10073,9 @@ service Greeter {
                 remote_project: remote_h2.clone(),
                 acknowledged_entity_keys: vec!["api:http:GET:/items".to_string()],
                 include_local_envs: false,
+                server_url: None,
+                project_id: None,
+                token_secret_ref: None,
             })
             .await
             .expect("commit keep_local resolution");
@@ -9645,6 +10181,9 @@ service Greeter {
                 remote_project,
                 acknowledged_entity_keys: vec!["bank_ds:server_preset_pg".to_string()],
                 include_local_envs: false,
+                server_url: None,
+                project_id: None,
+                token_secret_ref: None,
             })
             .await
             .expect("commit resolution preserves managed ds");
@@ -9683,6 +10222,9 @@ service Greeter {
                 remote_project: snap.project.clone(),
                 acknowledged_entity_keys: vec!["bank_ds:forged_managed".to_string()],
                 include_local_envs: false,
+                server_url: None,
+                project_id: None,
+                token_secret_ref: None,
             })
             .await
             .expect("commit resolution strips forged/removed managed ds");
@@ -9732,6 +10274,9 @@ service Greeter {
                 remote_project: snap.project.clone(),
                 acknowledged_entity_keys: vec!["env:local-mock".to_string()],
                 include_local_envs: false,
+                server_url: None,
+                project_id: None,
+                token_secret_ref: None,
             })
             .await
             .expect_err("plaintext secret must be rejected");
@@ -10276,7 +10821,7 @@ service Greeter {
         assert!(!headers.contains_key("Content-Type"));
         assert!(!headers.contains_key("Cache-Control"));
         assert!(!headers.contains_key("SimMock-Request-Id"));
-        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("SimMock/1.0.0"));
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("MengDeck/1.0.0"));
         assert_eq!(headers.get("Accept-Encoding").map(String::as_str), Some("gzip, deflate, br"));
         assert_eq!(headers.get("Accept").map(String::as_str), Some("*/*"));
     }
@@ -10290,7 +10835,7 @@ service Greeter {
         let db = RuntimeDb::open(&temp.path().join("runtime.db"))
             .await
             .expect("open db");
-        let vault = KeyringVault::with_data_dir(temp.path().to_path_buf());
+        let vault = KeyringVault::encrypted_only(temp.path().to_path_buf());
         let runtime = DesktopHostRuntime::new(db, vault).expect("create runtime");
 
         let upload_file = temp.path().join("sample.txt");
@@ -10352,7 +10897,7 @@ service Greeter {
                         "echo_has_multipart": raw.to_ascii_lowercase().contains("multipart/form-data"),
                         "echo_has_file": raw.contains("hello-upload"),
                         "echo_has_auth": raw.to_ascii_lowercase().contains("authorization: bearer"),
-                        "echo_has_ua": raw.to_ascii_lowercase().contains("user-agent: simmock/1.0.0"),
+                        "echo_has_ua": raw.to_ascii_lowercase().contains("user-agent: mengdeck/1.0.0"),
                     })
                     .to_string();
                     let resp = format!(
@@ -10520,7 +11065,7 @@ service Greeter {
         let db = RuntimeDb::open(&temp.path().join("runtime.db"))
             .await
             .expect("open db");
-        let vault = KeyringVault::with_data_dir(temp.path().to_path_buf());
+        let vault = KeyringVault::encrypted_only(temp.path().to_path_buf());
         let runtime = DesktopHostRuntime::new(db, vault).expect("create runtime");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -11316,7 +11861,16 @@ service Greeter {
             .await
             .expect("save personal env");
         assert!(storage_root.join("environments/dev.env.json").is_file());
-        assert_eq!(runtime.personal_env_list().await.unwrap().len(), 1);
+        let env_slugs: Vec<String> = runtime
+            .personal_env_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.slug)
+            .collect();
+        assert_eq!(env_slugs.len(), 2);
+        assert!(env_slugs.contains(&"local-default".to_string()));
+        assert!(env_slugs.contains(&"dev".to_string()));
 
         // Personal request CRUD preserves pre_steps / post_steps under <storage_root>/requests/.
         let req = SavedRequestSpec {
@@ -12481,6 +13035,53 @@ service Greeter {
     }
 
     #[tokio::test]
+    async fn resolve_debug_vars_resolves_personal_env_and_global_bank_vars() {
+        let (_dir, runtime, _storage_root) = setup_runtime_with_storage().await;
+        runtime
+            .personal_bank_set_save(simmock_protocol::BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: vec![simmock_protocol::BankVariableSpec {
+                    key: "app_name".to_string(),
+                    name: "app_name".to_string(),
+                    value: Some("mengdeck-personal".to_string()),
+                    is_secret: false,
+                    source: "manual".to_string(),
+                }],
+                operations: Vec::new(),
+            })
+            .await
+            .expect("save personal global set");
+
+        let with_env = runtime
+            .resolve_debug_vars(None, Some("local-default"), &BTreeMap::new())
+            .await
+            .expect("resolve personal debug vars with env");
+        assert_eq!(
+            with_env.env.get("BASE_URL"),
+            Some(&json!("http://127.0.0.1:9000"))
+        );
+        assert_eq!(
+            with_env.vars.get("app_name"),
+            Some(&json!("mengdeck-personal"))
+        );
+
+        let without_env = runtime
+            .resolve_debug_vars(None, None, &BTreeMap::new())
+            .await
+            .expect("resolve personal debug vars without env");
+        assert!(without_env.env.is_empty());
+        assert_eq!(
+            without_env.vars.get("app_name"),
+            Some(&json!("mengdeck-personal"))
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn gateway_set_port_returns_updated_port_immediately_while_running() {
         let (_dir, runtime, _storage_root) = setup_runtime_with_storage().await;
         let port_a = pick_free_local_port();
@@ -12501,6 +13102,383 @@ service Greeter {
         assert_eq!(updated.port, port_b);
         assert_eq!(updated.bound_port, Some(port_b));
 
+        runtime.shutdown_all().await;
+    }
+
+    async fn spawn_asset_sync_server<F, Fut>(handler: F) -> (String, JoinHandle<()>)
+    where
+        F: Fn(http::Method, String, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (http::StatusCode, &'static str, Vec<u8>)>
+            + Send
+            + 'static,
+    {
+        use http_body_util::{BodyExt as _, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                                let handler = Arc::clone(&handler);
+                                async move {
+                                    let method = req.method().clone();
+                                    let uri = req.uri().to_string();
+                                    let body = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|c| c.to_bytes().to_vec())
+                                        .unwrap_or_default();
+                                    let (status, ct, bytes) = handler(method, uri, body).await;
+                                    Ok::<_, std::convert::Infallible>(
+                                        http::Response::builder()
+                                            .status(status)
+                                            .header("content-type", ct)
+                                            .body(Full::new(bytes::Bytes::from(bytes)))
+                                            .expect("resp"),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), task)
+    }
+
+    #[tokio::test]
+    async fn save_proto_asset_persists_valid_proto_and_rejects_bad_paths() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("save-proto-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "proto-ws", "Proto WS", 0)
+            .await
+            .expect("create");
+
+        let saved = runtime
+            .save_proto_asset(
+                &snap.record.id,
+                "greeter-proto",
+                "demo/greeter.proto",
+                GREETER_PROTO,
+            )
+            .await
+            .expect("save proto");
+        assert_eq!(saved.kind, AssetKind::Proto);
+        assert_eq!(saved.relative_path, "demo/greeter.proto");
+        assert_eq!(
+            fs::read_to_string(PathBuf::from(&snap.record.root_path).join("demo/greeter.proto"))
+                .expect("read"),
+            GREETER_PROTO
+        );
+
+        let err_ext = runtime
+            .save_proto_asset(&snap.record.id, "bad-ext", "demo/greeter.txt", GREETER_PROTO)
+            .await
+            .expect_err("non-.proto must fail");
+        assert_eq!(err_ext.code, "desktop.invalid_input");
+
+        let err_managed = runtime
+            .save_proto_asset(
+                &snap.record.id,
+                "bad-managed",
+                "apis/greeter.proto",
+                GREETER_PROTO,
+            )
+            .await
+            .expect_err("managed dir must fail");
+        assert_eq!(err_managed.code, "desktop.invalid_workspace_path");
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_commit_resolution_downloads_remote_assets_and_clears_parse_errors() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-commit-assets-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "sync-assets", "Sync Assets", 0)
+            .await
+            .expect("create");
+
+        let proto_sha = format!("{:x}", Sha256::digest(GREETER_PROTO.as_bytes()));
+        let mut remote = snap.project.clone();
+        remote.assets_manifest.push(AssetManifestEntry {
+            asset_key: "greeter-proto".to_string(),
+            kind: AssetKind::Proto,
+            relative_path: "demo/greeter.proto".to_string(),
+            sha256: proto_sha.clone(),
+            size_bytes: GREETER_PROTO.len() as u64,
+            mime_type: "text/plain; charset=utf-8".to_string(),
+        });
+
+        let sha_clone = proto_sha.clone();
+        let (server_url, task) = spawn_asset_sync_server(move |method, uri, _body| {
+            let sha = sha_clone.clone();
+            async move {
+                if method == http::Method::GET
+                    && uri == format!("/api/projects/proj-sync/assets/blobs/{sha}")
+                {
+                    return (
+                        http::StatusCode::OK,
+                        "application/octet-stream",
+                        GREETER_PROTO.as_bytes().to_vec(),
+                    );
+                }
+                (http::StatusCode::NOT_FOUND, "application/json", b"{}".to_vec())
+            }
+        })
+        .await;
+
+        runtime
+            .vault()
+            .set_secret("server-sync", "tok", "smu_commit_tok")
+            .expect("set secret");
+
+        let committed = runtime
+            .sync_commit_resolution(SyncResolutionRequest {
+                workspace_id: snap.record.id.clone(),
+                merged_project: remote.clone(),
+                remote_project: remote,
+                acknowledged_entity_keys: vec!["asset:greeter-proto".to_string()],
+                include_local_envs: true,
+                server_url: Some(server_url),
+                project_id: Some("proj-sync".to_string()),
+                token_secret_ref: Some("server-sync/tok".to_string()),
+            })
+            .await
+            .expect("commit resolution with remote asset download");
+
+        assert!(
+            committed.parse_errors.is_empty(),
+            "unexpected parse errors: {:?}",
+            committed.parse_errors
+        );
+        assert_eq!(
+            committed
+                .proto_sources
+                .get("demo/greeter.proto")
+                .map(String::as_str),
+            Some(GREETER_PROTO)
+        );
+
+        task.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_push_to_server_uploads_missing_asset_blobs() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-push-assets-ws");
+        let mut snap = runtime
+            .create_workspace(&ws_dir, "push-assets", "Push Assets", 0)
+            .await
+            .expect("create");
+        let saved_proto = runtime
+            .save_proto_asset(
+                &snap.record.id,
+                "greeter-proto",
+                "demo/greeter.proto",
+                GREETER_PROTO,
+            )
+            .await
+            .expect("save proto");
+        let remote_baseline = snap.project.clone();
+        snap.project.assets_manifest.push(saved_proto.clone());
+        runtime
+            .save_workspace_project(&snap.record.id, snap.project.clone())
+            .await
+            .expect("save project");
+
+        let uploaded = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let uploaded_clone = Arc::clone(&uploaded);
+        let remote_json = serde_json::to_value(&remote_baseline).expect("json");
+        let sha = saved_proto.sha256.clone();
+
+        let (server_url, task) = spawn_asset_sync_server(move |method, uri, body| {
+            let uploaded = Arc::clone(&uploaded_clone);
+            let remote_json = remote_json.clone();
+            let sha = sha.clone();
+            async move {
+                if method == http::Method::GET && uri == "/api/projects/proj-push/sync/pull" {
+                    return (
+                        http::StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&json!({ "project": remote_json })).unwrap(),
+                    );
+                }
+                if method == http::Method::POST && uri == "/api/projects/proj-push/sync/push" {
+                    return (
+                        http::StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "ok": true,
+                            "missing_asset_blobs": [sha]
+                        }))
+                        .unwrap(),
+                    );
+                }
+                if method == http::Method::PUT
+                    && uri.starts_with(&format!("/api/projects/proj-push/assets/blobs/{sha}"))
+                {
+                    *uploaded.lock().unwrap() = body;
+                    return (
+                        http::StatusCode::OK,
+                        "application/json",
+                        b"{\"ok\":true}".to_vec(),
+                    );
+                }
+                (http::StatusCode::NOT_FOUND, "application/json", b"{}".to_vec())
+            }
+        })
+        .await;
+
+        runtime
+            .vault()
+            .set_secret("server-sync", "push-tok", "smu_push_tok")
+            .expect("set secret");
+
+        let outcome = runtime
+            .sync_push_to_server(
+                &snap.record.id,
+                &server_url,
+                "proj-push",
+                "server-sync/push-tok",
+                true,
+            )
+            .await
+            .expect("push with missing blob upload");
+        assert!(outcome.pushed);
+        assert_eq!(*uploaded.lock().unwrap(), GREETER_PROTO.as_bytes());
+
+        task.abort();
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn cloud_project_pull_refreshes_open_workspace_and_clears_parse_errors() {
+        let (_dir, runtime, storage_root) = setup_runtime_with_storage().await;
+        let proto_sha = format!("{:x}", Sha256::digest(GREETER_PROTO.as_bytes()));
+        let mut proj = workspace_store::create_default_project("refresh-ws", "Refresh WS", 9000);
+        proj.assets_manifest.push(AssetManifestEntry {
+            asset_key: "greeter-proto".to_string(),
+            kind: AssetKind::Proto,
+            relative_path: "demo/greeter.proto".to_string(),
+            sha256: proto_sha.clone(),
+            size_bytes: GREETER_PROTO.len() as u64,
+            mime_type: "text/plain; charset=utf-8".to_string(),
+        });
+
+        let proj_rel = "projects/refresh-ws";
+        let proj_root = storage_root.join(proj_rel);
+        // Save manifest WITHOUT the proto file so opening produces `desktop.not_found`.
+        workspace_store::save_workspace(&proj_root, &proj, None).expect("save manifest");
+        let opened = runtime.open_workspace(&proj_root).await.expect("open ws");
+        assert_eq!(opened.parse_errors.len(), 1);
+        assert_eq!(opened.parse_errors[0].error.code, "desktop.not_found");
+
+        let proj_val = serde_json::to_value(&proj).expect("json");
+        let sha_clone = proto_sha.clone();
+        let (server_url, task) = spawn_asset_sync_server(move |method, uri, _body| {
+            let proj_val = proj_val.clone();
+            let sha = sha_clone.clone();
+            async move {
+                if method == http::Method::GET && uri == "/api/auth/me" {
+                    return (
+                        http::StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&json!({ "user": { "id": "u1", "username": "dev" } }))
+                            .unwrap(),
+                    );
+                }
+                if method == http::Method::GET && uri == "/api/projects/refresh-ws/sync/pull" {
+                    return (
+                        http::StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&json!({ "project": proj_val })).unwrap(),
+                    );
+                }
+                if method == http::Method::GET
+                    && uri == format!("/api/projects/refresh-ws/assets/blobs/{sha}")
+                {
+                    return (
+                        http::StatusCode::OK,
+                        "application/octet-stream",
+                        GREETER_PROTO.as_bytes().to_vec(),
+                    );
+                }
+                (http::StatusCode::NOT_FOUND, "application/json", b"{}".to_vec())
+            }
+        })
+        .await;
+
+        runtime
+            .server_auth_login_token(TokenLoginRequest {
+                server_url: server_url.clone(),
+                token: "smu_refresh_tok".to_string(),
+                profile_name: Some("Refresh Profile".to_string()),
+                project_code: None,
+                allow_insecure_http: true,
+            })
+            .await
+            .expect("login");
+
+        runtime
+            .db()
+            .upsert_mock_project(&MockProjectRecord {
+                id: "mp-refresh-1".to_string(),
+                project_code: "refresh-ws".to_string(),
+                name: "Refresh WS".to_string(),
+                relative_path: proj_rel.to_string(),
+                enabled: false,
+                standalone_port: None,
+                standalone_keep_prefix: true,
+                remote_server_url: Some(server_url),
+                remote_project_id: None,
+                last_sync_hashes_json: "{}".to_string(),
+                updated_at: now_utc_rfc3339(),
+            })
+            .await
+            .expect("seed mock project");
+
+        runtime
+            .cloud_project_pull("refresh-ws")
+            .await
+            .expect("cloud pull");
+
+        let refreshed = runtime
+            .get_workspace_snapshot(&opened.record.id)
+            .await
+            .expect("snapshot");
+        assert!(
+            refreshed.parse_errors.is_empty(),
+            "open workspace parse_errors must be cleared after cloud pull: {:?}",
+            refreshed.parse_errors
+        );
+        assert_eq!(
+            refreshed
+                .proto_sources
+                .get("demo/greeter.proto")
+                .map(String::as_str),
+            Some(GREETER_PROTO)
+        );
+
+        task.abort();
         runtime.shutdown_all().await;
     }
 }

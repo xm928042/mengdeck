@@ -523,6 +523,30 @@ fn ensure_global_set_tracked(
     Ok(())
 }
 
+fn ensure_default_personal_env_tracked(
+    root: &Path,
+    tracker: Option<&mut MigrationRollback>,
+) -> Result<(), DesktopHostError> {
+    if crate::personal_domain::has_any_personal_env_file(root) {
+        return Ok(());
+    }
+    let env_dir = root.join("environments");
+    let default_env_path = env_dir.join(format!(
+        "{}.env.json",
+        crate::personal_domain::DEFAULT_PERSONAL_ENV_SLUG
+    ));
+    if let Some(t) = tracker {
+        if fs::symlink_metadata(&env_dir).is_err() {
+            t.created_dirs.push(env_dir);
+        }
+        if fs::symlink_metadata(&default_env_path).is_err() {
+            t.created_files.push(default_env_path);
+        }
+    }
+    crate::personal_domain::ensure_default_personal_env(root)?;
+    Ok(())
+}
+
 fn init_dual_domain_root_tracked(
     root: &Path,
     mut tracker: Option<&mut MigrationRollback>,
@@ -583,6 +607,7 @@ fn init_dual_domain_root_tracked(
     }
 
     ensure_global_set_tracked(&canonical_root, tracker.as_deref_mut())?;
+    ensure_default_personal_env_tracked(&canonical_root, tracker.as_deref_mut())?;
 
     let root_manifest_path = canonical_root.join(WORKSPACE_ROOT_MANIFEST_FILE);
     if fs::symlink_metadata(&root_manifest_path).is_err() {
@@ -1569,6 +1594,15 @@ mod tests {
         assert_eq!(global_json["slug"], "global");
         assert_eq!(global_json["is_builtin"], true);
 
+        let default_env_path = res.root.join("environments/local-default.env.json");
+        assert!(default_env_path.is_file());
+        let env_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&default_env_path).expect("read default env"))
+                .expect("parse default env");
+        assert_eq!(env_json["slug"], "local-default");
+        assert_eq!(env_json["scope"], "local");
+        assert_eq!(env_json["is_default"], true);
+
         let manifest_path = res.root.join(WORKSPACE_ROOT_MANIFEST_FILE);
         assert!(manifest_path.is_file());
         assert!(!res.root.join("runtime.db").exists());
@@ -1579,6 +1613,32 @@ mod tests {
             .expect("read storage_root setting")
             .expect("storage_root should be persisted");
         assert_eq!(PathBuf::from(persisted), expected);
+    }
+
+    #[tokio::test]
+    async fn reinit_does_not_recreate_default_env_when_custom_env_exists() {
+        let tmp = TempDir::new().expect("tempdir");
+        let docs = tmp.path().join("Documents");
+        fs::create_dir_all(&docs).expect("create docs");
+        let db = open_temp_db(&tmp).await;
+        let first = StorageManager::ensure_initialized_with_dirs(Some(docs.clone()), None, &db)
+            .await
+            .expect("first init");
+        let default_path = first.root.join("environments/local-default.env.json");
+        assert!(default_path.is_file());
+        fs::remove_file(&default_path).expect("remove default env");
+        let custom_path = first.root.join("environments/custom.env.json");
+        fs::write(
+            &custom_path,
+            r#"{"slug":"custom","name":"Custom","scope":"local","is_default":true,"variables":[]}"#,
+        )
+        .expect("write custom env");
+
+        StorageManager::ensure_initialized_with_dirs(Some(docs), None, &db)
+            .await
+            .expect("second init");
+        assert!(!default_path.exists());
+        assert!(custom_path.is_file());
     }
 
     #[tokio::test]

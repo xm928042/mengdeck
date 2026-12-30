@@ -111,7 +111,7 @@ export function resolveAppIconCategory(
   if (/terminal|iterm|wezterm|alacritty|kitty|powershell|pwsh|bash|zsh|curl|wget|node|python|go |rust|cargo|httpie/.test(haystack)) {
     return 'terminal'
   }
-  if (/postman|insomnia|apifox|hoppscotch|bruno|charles|proxyman|reqable|simmock/.test(haystack)) {
+  if (/postman|insomnia|apifox|hoppscotch|bruno|charles|proxyman|reqable|simmock|mengdeck/.test(haystack)) {
     return 'api_tool'
   }
   return 'desktop'

@@ -387,6 +387,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="openMenuId === group.id"
+            v-popover-fit="{ align: 'left', gap: 0 }"
             class="menubar-dropdown"
             role="menu"
             :aria-label="group.label"

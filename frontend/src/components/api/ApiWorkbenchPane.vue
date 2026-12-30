@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Info,
@@ -32,13 +32,20 @@ import {
   useDebugStore,
   type TabDebugState,
 } from '../../stores/debug.ts'
-import { useRequestsStore } from '../../stores/requests.ts'
+import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import {
   useUndoHistoryStore,
   type TabEditSnapshot,
 } from '../../stores/undoHistory.ts'
-import { useWorkbenchStore } from '../../stores/workbench.ts'
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SPLIT_DEFAULT_RATIO,
+  useWorkbenchStore,
+} from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
   AssertionSpec,
@@ -72,6 +79,7 @@ import {
   buildSavedRequestFromDebugState,
 } from '../../utils/requestDraft.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
+import { notifyUndoableTabAction } from '../../utils/undoNotifications.ts'
 import { httpMethodTone, protocolTone, type SmSelectOption } from '../../utils/selectMenu.ts'
 
 type RequestSubTab =
@@ -87,7 +95,11 @@ type RequestSubTab =
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
 const bank = useBankStore()
+const effectiveEnvSlug = computed(() =>
+  workspace.activeWorkspaceId ? workspace.activeEnvSlug : storage.activePersonalEnvSlug,
+)
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
@@ -111,29 +123,45 @@ function buildCurrentTabSnapshot(tabId: string): TabEditSnapshot | null {
   }
 }
 
+const DISCRETE_UNDO_TOAST_KEYS = new Set([
+  'undo.clearPathParams',
+  'undo.clearParams',
+  'undo.clearHeaders',
+  'undo.clearBody',
+  'undo.clearMultipart',
+  'undo.clearUrlencoded',
+])
+
 function recordCurrentTabEdit(
   labelKey: string,
   options?: { coalesceKey?: string; discrete?: boolean },
-): void {
+): number | null {
   const tab = activeTab.value
-  if (!tab) return
+  if (!tab) return null
   const snap = buildCurrentTabSnapshot(tab.id)
-  if (!snap) return
-  undoHistory.recordTabEdit(tab.id, snap, {
+  if (!snap) return null
+  const entryId = undoHistory.recordTabEdit(tab.id, snap, {
     labelKey,
     coalesceKey: options?.coalesceKey,
     discrete: options?.discrete,
   })
+  if (entryId !== null && DISCRETE_UNDO_TOAST_KEYS.has(labelKey)) {
+    notifyUndoableTabAction(t, {
+      title: t('notifications.tabClearedUndoable', {
+        action: t(labelKey),
+        shortcut: formatShortcut('Z'),
+      }),
+      tabId: tab.id,
+      entryId,
+    })
+  }
+  return entryId
 }
 
 const activeSubTab = ref<RequestSubTab>('params')
 const splitContainerRef = ref<HTMLElement | null>(null)
 const isDraggingSplit = ref(false)
-const actionToast = ref<{
-  tone: 'success' | 'danger'
-  text: string
-  mockTarget?: { apiKey: string; stubName: string }
-} | null>(null)
+const notifications = useNotificationsStore()
 
 const extractVarNames = computed<string[]>(() => {
   const rules = debugState.value?.extractRules ?? []
@@ -173,21 +201,27 @@ const methodOptions = computed<SmSelectOption[]>(() => {
   }))
 })
 
-let toastTimer: ReturnType<typeof setTimeout> | null = null
-
 function showToast(
   tone: 'success' | 'danger',
   text: string,
   mockTarget?: { apiKey: string; stubName: string },
 ): void {
-  actionToast.value = { tone, text, mockTarget }
-  if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(
-    () => {
-      actionToast.value = null
-    },
-    mockTarget ? 6000 : 3000,
-  )
+  notifications.notify({
+    level: tone === 'danger' ? 'error' : 'success',
+    source: 'api',
+    title: text,
+    durationMs: mockTarget ? 6000 : 3600,
+    actions: mockTarget
+      ? [
+          {
+            id: 'jump-to-mock',
+            label: t('saveToMock.goToMockBtn'),
+            variant: 'primary',
+            onClick: () => handleJumpToMockRoute(mockTarget),
+          },
+        ]
+      : undefined,
+  })
 }
 
 function handleOpenSaveToMock(): void {
@@ -206,7 +240,6 @@ function handleSavedToMock(payload: {
 }
 
 function handleJumpToMockRoute(target: { apiKey: string; stubName: string }): void {
-  actionToast.value = null
   workbench.selectMockRoute(target.apiKey, target.stubName)
   workbench.setActiveModule('mock_service')
 }
@@ -216,12 +249,12 @@ const activeTab = computed(() => tabs.activeTab)
 const boundRequest = computed<SavedRequestSpec | null>(() => {
   const tab = activeTab.value
   if (!tab || tab.kind !== 'saved_request' || !tab.requestId) return null
-  if (tab.workspaceId !== workspace.activeWorkspaceId) return null
+  if (tab.workspaceId !== PERSONAL_REQUEST_SCOPE) return null
   return requests.activeRequests.find((req) => req.id === tab.requestId) ?? null
 })
 
 watch(
-  () => [activeTab.value?.id, activeTab.value?.requestId, workspace.activeWorkspaceId],
+  () => [activeTab.value?.id, activeTab.value?.requestId, requests.requestsRevision],
   () => {
     const tab = activeTab.value
     if (!tab) return
@@ -353,7 +386,7 @@ function syncDebugToBoundRequest(
   const tab = activeTab.value
   const state = debugState.value
   const current = boundRequest.value
-  if (!tab || !state || tab.kind !== 'saved_request' || !current || !workspace.activeWorkspaceId) {
+  if (!tab || !state || tab.kind !== 'saved_request' || !current) {
     return
   }
 
@@ -366,7 +399,7 @@ function syncDebugToBoundRequest(
   next.post_steps = cloneValue(overridePostSteps ?? current.post_steps ?? [])
   const saved = requests.upsertRequest(next)
   if (saved) {
-    tabs.syncTabFromRequest(saved.id, saved, workspace.activeWorkspaceId)
+    tabs.syncTabFromRequest(saved.id, saved, PERSONAL_REQUEST_SCOPE)
     tabs.markTabDirty(tab.id, true)
   }
 }
@@ -593,7 +626,7 @@ async function handleConnectWs(): Promise<void> {
   const tab = activeTab.value
   const state = debugState.value
   if (!tab || !state || state.wsStatus === 'connecting' || state.wsStatus === 'connected') return
-  await debug.connectWebSocket(tab.id, workspace.activeWorkspaceId, workspace.activeEnvSlug)
+  await debug.connectWebSocket(tab.id, workspace.activeWorkspaceId, effectiveEnvSlug.value)
 }
 
 async function handleDisconnectWs(): Promise<void> {
@@ -676,7 +709,7 @@ async function handleSend(): Promise<void> {
   if (!tab || !state) return
   if (state.protocol === 'websocket') {
     if (state.wsStatus === 'connected') {
-      await debug.sendWebSocketFrame(tab.id, workspace.activeWorkspaceId, workspace.activeEnvSlug)
+      await debug.sendWebSocketFrame(tab.id, workspace.activeWorkspaceId, effectiveEnvSlug.value)
     } else if (state.wsStatus !== 'connecting') {
       await handleConnectWs()
     }
@@ -686,13 +719,13 @@ async function handleSend(): Promise<void> {
   await debug.executeActiveProtocol(
     tab.id,
     workspace.activeWorkspaceId,
-    workspace.activeEnvSlug,
+    effectiveEnvSlug.value,
     activeAssertions.value,
   )
   const applied = state.httpResult?.extracted_vars?.filter((v) => v.applied) ?? []
   if (applied.length > 0 && workspace.activeWorkspaceId) {
-    if (applied.some((v) => v.save_as_secret) && workspace.activeEnvSlug) {
-      void workspace.refreshSecretKeys(`env/${workspace.activeEnvSlug}`)
+    if (applied.some((v) => v.save_as_secret) && effectiveEnvSlug.value) {
+      void workspace.refreshSecretKeys(`env/${effectiveEnvSlug.value}`)
     }
     if (applied.some((v) => !v.save_as_secret) && !workspace.isDirty) {
       void workspace.selectWorkspace(workspace.activeWorkspaceId)
@@ -703,12 +736,15 @@ async function handleSend(): Promise<void> {
 function convertQuickToSavedRequest(): boolean {
   const tab = activeTab.value
   const state = debugState.value
-  if (!tab || !state || !workspace.activeWorkspaceId) {
-    showToast('danger', t('api.noWorkspaceToSave'))
+  if (!tab || !state) {
     return false
   }
 
   const base = requests.createDefaultSavedRequest(state.protocol, '')
+  const existingPersonalId = tabs.getPersonalRequestId(tab.id) ?? tab.requestId ?? null
+  if (existingPersonalId) {
+    base.id = existingPersonalId
+  }
   const savedSpec = buildSavedRequestFromDebugState(
     base,
     state,
@@ -726,7 +762,7 @@ function convertQuickToSavedRequest(): boolean {
   if (!inserted) return false
 
   const oldQuickId = tab.id
-  const newTab = tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+  const newTab = tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, inserted)
   debug.cloneTabState(oldQuickId, newTab.id)
   tabs.markTabDirty(newTab.id, true)
   tabs.closeTab(oldQuickId)
@@ -742,32 +778,6 @@ async function handleSave(): Promise<void> {
   const state = debugState.value
   if (!tab || !state) return
 
-  if (!workspace.activeWorkspaceId) {
-    const base = requests.createDefaultSavedRequest(state.protocol, '')
-    base.id = tabs.getPersonalRequestId(tab.id) ?? tab.requestId ?? base.id
-    const personalSpec = buildSavedRequestFromDebugState(
-      base,
-      state,
-      cloneValue(tabs.getQuickAssertions(tab.id)),
-    )
-    personalSpec.pre_steps = cloneValue(tabs.getQuickPreSteps(tab.id))
-    personalSpec.post_steps = cloneValue(tabs.getQuickPostSteps(tab.id))
-    if (tab.customTitle && tab.title.trim()) {
-      personalSpec.name = tab.title.trim()
-    } else if (!personalSpec.name.trim() || personalSpec.name.startsWith('New ')) {
-      personalSpec.name = personalSpec.url.trim() || personalSpec.name
-    }
-    const savedPersonal = await requests.savePersonalRequest(personalSpec)
-    if (savedPersonal) {
-      tabs.setPersonalRequestId(tab.id, savedPersonal.id)
-      tabs.markTabDirty(tab.id, false)
-      showToast('success', t('api.savedRequests'))
-    } else if (requests.lastError) {
-      showToast('danger', formatHostError(requests.lastError, workbench.locale))
-    }
-    return
-  }
-
   if (tab.kind === 'quick_request') {
     const converted = convertQuickToSavedRequest()
     if (!converted) return
@@ -778,7 +788,7 @@ async function handleSave(): Promise<void> {
   const saved = await requests.saveRequests()
   if (saved) {
     for (const item of tabs.tabs) {
-      if (item.kind === 'saved_request' && item.workspaceId === workspace.activeWorkspaceId) {
+      if (item.kind === 'saved_request' && item.workspaceId === PERSONAL_REQUEST_SCOPE) {
         tabs.markTabDirty(item.id, false)
         const snap = buildCurrentTabSnapshot(item.id)
         if (snap) {
@@ -797,6 +807,7 @@ function onSplitMouseDown(event: MouseEvent): void {
   if (!splitContainerRef.value) return
   event.preventDefault()
   clearSplitAnimTimer()
+  cancelDockAnimation()
   splitAnimating.value = false
   isDraggingSplit.value = true
   document.addEventListener('mousemove', onSplitMouseMove)
@@ -852,8 +863,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (toastTimer) clearTimeout(toastTimer)
   clearSplitAnimTimer()
+  cancelDockAnimation()
   undoHistory.setQuickAssertionsHooks(null)
   workbench.setSaveToMockModalOpen(false)
   window.removeEventListener('keydown', handleKeyDown)
@@ -880,6 +891,217 @@ function handleRequestPaneTransitionEnd(event: TransitionEvent): void {
 }
 
 const isResponseExpanded = computed<boolean>(() => Boolean(debugState.value?.responseExpanded))
+
+const hasCustomApiLayoutSizes = computed<boolean>(
+  () =>
+    Math.abs(workbench.splitRatio - SPLIT_DEFAULT_RATIO) > 0.005 ||
+    workbench.sidebarWidth !== SIDEBAR_DEFAULT_WIDTH,
+)
+
+const inspectorPaneRef = ref<HTMLElement | null>(null)
+const dockStage = ref<'floating' | null>(null)
+const dockOverlaySize = ref<{ width: number; height: number } | null>(null)
+const dockAnimating = computed<boolean>(() => dockStage.value !== null)
+const dockInspectorStyle = computed<Record<string, string> | undefined>(() => {
+  if (dockStage.value !== 'floating' || !dockOverlaySize.value) return undefined
+  return {
+    width: `${dockOverlaySize.value.width}px`,
+    height: `${dockOverlaySize.value.height}px`,
+  }
+})
+let dockAnimSeq = 0
+let dockRetractAnim: Animation | null = null
+let splitInspectorAnim: Animation | null = null
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function cancelDockAnimation(): void {
+  dockAnimSeq += 1
+  dockRetractAnim?.cancel()
+  dockRetractAnim = null
+  splitInspectorAnim?.cancel()
+  splitInspectorAnim = null
+  dockStage.value = null
+  dockOverlaySize.value = null
+}
+
+function computeTargetApiInspectorSize(direction: 'horizontal' | 'vertical'): {
+  width: number
+  height: number
+} {
+  const container = splitContainerRef.value
+  const w = container?.clientWidth ?? 960
+  const h = container?.clientHeight ?? 560
+  const ratio = workbench.splitRatio
+  if (direction === 'horizontal') {
+    return { width: Math.max(240, Math.round(w * (1 - ratio))), height: h }
+  }
+  return { width: w, height: Math.max(160, Math.round(h * (1 - ratio))) }
+}
+
+function handleToggleSplitDirection(): void {
+  workbench.toggleSplitDirection()
+}
+
+function handleResetSplitRatio(): void {
+  clearSplitAnimTimer()
+  cancelDockAnimation()
+  workbench.setSplitRatio(SPLIT_DEFAULT_RATIO)
+}
+
+function handleResetApiLayoutSizes(): void {
+  clearSplitAnimTimer()
+  cancelDockAnimation()
+  workbench.setSplitRatio(SPLIT_DEFAULT_RATIO)
+  workbench.setSidebarWidth(SIDEBAR_DEFAULT_WIDTH)
+  notifications.notify({
+    level: 'info',
+    source: 'api',
+    title: t('workbench.resetSplitSizeDone'),
+  })
+}
+
+watch(
+  () => workbench.splitDirection,
+  async (nextDir) => {
+    const seq = ++dockAnimSeq
+    const inspEl = inspectorPaneRef.value
+    const containerW = splitContainerRef.value?.clientWidth ?? 0
+
+    if (
+      !isResponseExpanded.value ||
+      !inspEl ||
+      typeof inspEl.animate !== 'function' ||
+      containerW <= 720
+    ) {
+      cancelDockAnimation()
+      return
+    }
+
+    if (prefersReducedMotion()) {
+      dockRetractAnim?.cancel()
+      dockRetractAnim = null
+      splitInspectorAnim?.cancel()
+      splitInspectorAnim = null
+      dockStage.value = null
+      dockOverlaySize.value = null
+      await nextTick()
+      if (seq !== dockAnimSeq) return
+      splitInspectorAnim = inspEl.animate(
+        [{ opacity: 0.75 }, { opacity: 1 }],
+        { duration: 120, easing: 'ease' },
+      )
+      try {
+        await splitInspectorAnim.finished
+      } catch {
+        return
+      }
+      if (seq === dockAnimSeq) splitInspectorAnim = null
+      return
+    }
+
+    const wasFloating = dockStage.value === 'floating'
+    let startTransform = 'translate3d(0, 0, 0) scale(1, 1)'
+    let startOpacity = 1
+    let startRadius = '0px'
+
+    if (wasFloating) {
+      const currentStyle = getComputedStyle(inspEl)
+      if (currentStyle.transform && currentStyle.transform !== 'none') {
+        startTransform = currentStyle.transform
+      }
+      const parsedOpacity = Number(currentStyle.opacity)
+      if (Number.isFinite(parsedOpacity)) {
+        startOpacity = parsedOpacity
+      }
+      startRadius = currentStyle.borderRadius || '0px'
+      dockRetractAnim?.cancel()
+      dockRetractAnim = null
+      splitInspectorAnim?.cancel()
+      splitInspectorAnim = null
+    } else {
+      const firstRect = inspEl.getBoundingClientRect()
+      dockRetractAnim?.cancel()
+      dockRetractAnim = null
+      splitInspectorAnim?.cancel()
+      splitInspectorAnim = null
+      dockOverlaySize.value = { width: firstRect.width, height: firstRect.height }
+      dockStage.value = 'floating'
+      await nextTick()
+      if (seq !== dockAnimSeq) return
+    }
+
+    // Phase 1: Retract deliberately into the shared bottom-right corner pivot.
+    dockRetractAnim = inspEl.animate(
+      [
+        { transform: startTransform, opacity: startOpacity, borderRadius: startRadius },
+        {
+          offset: 0.72,
+          transform: 'translate3d(-10px, -10px, 0) scale(0.32, 0.28)',
+          opacity: 0.92,
+          borderRadius: '14px',
+        },
+        {
+          transform: 'translate3d(-12px, -12px, 0) scale(0.12, 0.12)',
+          opacity: 0,
+          borderRadius: '20px',
+        },
+      ],
+      { duration: 240, easing: 'cubic-bezier(0.4, 0, 0.85, 0.55)', fill: 'forwards' },
+    )
+    try {
+      await dockRetractAnim.finished
+    } catch {
+      return
+    }
+    if (seq !== dockAnimSeq) return
+
+    dockOverlaySize.value = computeTargetApiInspectorSize(nextDir)
+    await nextTick()
+    if (seq !== dockAnimSeq) return
+
+    // Phase 2: Expand smoothly from the bottom-right corner into the target docked slot.
+    splitInspectorAnim = inspEl.animate(
+      [
+        {
+          transform: 'translate3d(-12px, -12px, 0) scale(0.12, 0.12)',
+          opacity: 0,
+          borderRadius: '20px',
+        },
+        {
+          offset: 0.24,
+          transform: 'translate3d(-6px, -6px, 0) scale(0.44, 0.40)',
+          opacity: 0.96,
+          borderRadius: '12px',
+        },
+        {
+          transform: 'translate3d(0, 0, 0) scale(1, 1)',
+          opacity: 1,
+          borderRadius: '0px',
+        },
+      ],
+      { duration: 340, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+    )
+    dockRetractAnim?.cancel()
+    dockRetractAnim = null
+
+    try {
+      await splitInspectorAnim.finished
+    } catch {
+      return
+    }
+    if (seq !== dockAnimSeq) return
+    splitInspectorAnim = null
+    dockStage.value = null
+    dockOverlaySize.value = null
+  },
+)
 
 watch(
   () => [activeTab.value?.id ?? null, isResponseExpanded.value] as const,
@@ -1089,21 +1311,6 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
         </button>
       </div>
 
-      <!-- Transient Save / Mock / Error Toast Bar -->
-      <div v-if="actionToast" class="quick-toast-bar">
-        <span class="meta-toast" :class="`meta-toast--${actionToast.tone}`">
-          <span>{{ actionToast.text }}</span>
-          <button
-            v-if="actionToast.mockTarget"
-            type="button"
-            class="sm-btn sm-btn--ghost sm-btn--sm toast-jump-btn"
-            @click="handleJumpToMockRoute(actionToast.mockTarget)"
-          >
-            {{ t('saveToMock.goToMockBtn') }}
-          </button>
-        </span>
-      </div>
-
       <!-- Main Resizable Split Area: Left/Top Request Editor | Right/Bottom Response Inspector -->
       <div
         ref="splitContainerRef"
@@ -1114,6 +1321,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             : 'workbench-split--vertical',
           { 'is-split-animating': splitAnimating },
         ]"
+        :data-dock-stage="dockStage ?? undefined"
       >
         <!-- Pure Request Editor Pane (Params / Headers / Body / Assertions) -->
         <section
@@ -1267,7 +1475,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             <AuthEditor
               v-else-if="activeSubTab === 'auth'"
               :model-value="debugState.auth"
-              :env-slug="workspace.activeEnvSlug"
+              :env-slug="effectiveEnvSlug"
               :interface-vars="extractVarNames"
               @update:model-value="handleAuthUpdate"
             />
@@ -1277,7 +1485,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               :tab-id="activeTab.id"
               :state="debugState"
               :workspace-id="workspace.activeWorkspaceId"
-              :env-slug="workspace.activeEnvSlug"
+              :env-slug="effectiveEnvSlug"
               :theme="workbench.theme"
               :interface-vars="extractVarNames"
               @dirty="handleBodyDirty"
@@ -1304,7 +1512,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               v-else-if="activeSubTab === 'extract'"
               :model-value="debugState.extractRules"
               :outcomes="debugState.httpResult?.extracted_vars"
-              :env-slug="workspace.activeEnvSlug"
+              :env-slug="effectiveEnvSlug"
               :locale="workbench.locale"
               @update:model-value="handleExtractRulesUpdate"
             />
@@ -1343,7 +1551,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
 
         <!-- Draggable Split Divider -->
         <div
-          v-if="isResponseExpanded"
+          v-if="isResponseExpanded && !dockAnimating"
           class="sm-split-handle"
           :class="[
             workbench.splitDirection === 'horizontal'
@@ -1351,14 +1559,21 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               : 'sm-split-handle--horizontal',
             { 'is-dragging': isDraggingSplit },
           ]"
+          :title="t('workbench.resizeSplitDividerTip')"
           @mousedown="onSplitMouseDown"
+          @dblclick.stop="handleResetSplitRatio"
         />
 
         <!-- Response & Live Stream Inspector Pane -->
         <section
+          ref="inspectorPaneRef"
           class="inspector-pane"
-          :class="{ 'inspector-pane--collapsed': !isResponseExpanded }"
-          :data-sm-motion-preserve="splitAnimating ? '' : undefined"
+          :class="{
+            'inspector-pane--collapsed': !isResponseExpanded,
+            'is-dock-animating': dockAnimating,
+          }"
+          :style="dockInspectorStyle"
+          :data-sm-motion-preserve="splitAnimating || dockAnimating ? '' : undefined"
         >
           <ResponseInspectorPane
             :tab-id="activeTab.id"
@@ -1367,7 +1582,11 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             :theme="workbench.theme"
             :collapsed="!isResponseExpanded"
             :split-direction="workbench.splitDirection"
+            :show-split-controls="true"
+            :has-custom-split-size="hasCustomApiLayoutSizes"
             @toggle-collapse="debug.toggleResponseExpanded(activeTab.id)"
+            @toggle-split="handleToggleSplitDirection"
+            @reset-split="handleResetApiLayoutSizes"
             @save-to-mock="handleOpenSaveToMock"
             @retry-request="handleSend"
           />
@@ -1525,42 +1744,21 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
   }
 }
 
-.quick-toast-bar {
-  padding: 4px 10px;
-  border-bottom: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-panel-alt);
-}
-
-.meta-toast {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.toast-jump-btn {
-  height: 22px;
-  padding: 0 7px;
-  color: var(--sm-wb-accent);
-  text-decoration: underline;
-}
-
-.meta-toast--success {
-  color: var(--sm-wb-success);
-}
-
-.meta-toast--danger {
-  color: var(--sm-wb-danger);
-}
-
 .workbench-split {
+  position: relative;
   display: flex;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.workbench-split[data-dock-stage='floating'] .request-pane {
+  flex: 1 1 100% !important;
+  min-width: 0;
+  min-height: 0;
+  border-right: none;
+  border-bottom: none;
 }
 
 .workbench-split--horizontal {
@@ -1605,6 +1803,17 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
   min-width: 240px;
   min-height: 160px;
   overflow: hidden;
+  transform-origin: 100% 100%;
+}
+
+.inspector-pane.is-dock-animating {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  border-left: 1px solid var(--sm-wb-border-strong);
+  border-top: 1px solid var(--sm-wb-border-strong);
+  box-shadow: var(--sm-wb-shadow-modal);
 }
 
 .workbench-split.is-split-animating .inspector-pane {

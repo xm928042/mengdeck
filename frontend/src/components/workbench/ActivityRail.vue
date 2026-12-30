@@ -19,7 +19,10 @@ import {
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
+import { useRequestsStore } from '../../stores/requests.ts'
+import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore, type ActivityModule } from '../../stores/workbench.ts'
+import { useWorkspaceStore } from '../../stores/workspace.ts'
 
 interface RailModuleItem {
   id: ActivityModule
@@ -44,6 +47,9 @@ const props = withDefaults(
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const capture = useCaptureStore()
+const requests = useRequestsStore()
+const tabs = useTabsStore()
+const workspace = useWorkspaceStore()
 
 const modules: RailModuleItem[] = [
   { id: 'api_caller', labelKey: 'workbench.moduleApiCaller', icon: Send },
@@ -61,6 +67,38 @@ const captureDotClass = computed(() => {
   if (capture.status.running) return 'rail-dot--running'
   return ''
 })
+
+const hasApiCallerUnsaved = computed<boolean>(
+  () =>
+    requests.isDirty ||
+    requests.dirtyRequestIds.length > 0 ||
+    tabs.tabs.some(
+      (tab) => tab.dirty && (tab.kind === 'saved_request' || tab.kind === 'quick_request'),
+    ),
+)
+
+const hasMockServiceUnsaved = computed<boolean>(
+  () => workspace.isDirty || tabs.tabs.some((tab) => tab.dirty && tab.kind === 'api'),
+)
+
+function isModuleUnsaved(id: ActivityModule): boolean {
+  if (id === 'api_caller') return hasApiCallerUnsaved.value
+  if (id === 'mock_service') return hasMockServiceUnsaved.value
+  return false
+}
+
+function moduleStatusDotClass(id: ActivityModule): string {
+  if (id === 'traffic_capture') return captureDotClass.value
+  if (isModuleUnsaved(id)) return 'rail-dot--warning'
+  return ''
+}
+
+function moduleAccessibleLabel(item: RailModuleItem): string {
+  const base = t(item.labelKey)
+  return isModuleUnsaved(item.id)
+    ? t('workbench.moduleTooltipUnsaved', { module: base })
+    : base
+}
 
 const localeBadge = computed(() => (workbench.locale === 'zh-CN' ? '中' : 'EN'))
 
@@ -101,7 +139,7 @@ const visibleTooltipText = computed(() => {
   if (key === 'locale') return t('workbench.commandToggleLocale')
   if (key === 'settings') return t('nav.settings')
   const mod = modules.find((item) => item.id === key)
-  return mod ? t(mod.labelKey) : ''
+  return mod ? moduleAccessibleLabel(mod) : ''
 })
 
 function clearShowTimer(): void {
@@ -167,6 +205,7 @@ function handleRailLeave(): void {
 }
 
 function selectModule(mod: ActivityModule): void {
+  clearAllTooltips()
   workbench.setActiveModule(mod)
 }
 
@@ -241,7 +280,7 @@ onBeforeUnmount(() => {
           type="button"
           class="rail-btn"
           :class="{ 'is-active': !workbench.homePageOpen && workbench.activeModule === item.id }"
-          :aria-label="t(item.labelKey)"
+          :aria-label="moduleAccessibleLabel(item)"
           :aria-pressed="!workbench.homePageOpen && workbench.activeModule === item.id"
           @mouseenter="showTooltip(item.id, $event)"
           @mouseleave="hideTooltip(item.id)"
@@ -252,9 +291,10 @@ onBeforeUnmount(() => {
           <span class="rail-indicator" aria-hidden="true" />
           <component :is="item.icon" :size="18" :stroke-width="1.8" />
           <span
-            v-if="item.id === 'traffic_capture' && captureDotClass"
-            class="rail-capture-dot"
-            :class="captureDotClass"
+            v-if="moduleStatusDotClass(item.id)"
+            class="rail-status-dot"
+            :class="moduleStatusDotClass(item.id)"
+            data-testid="rail-status-dot"
             aria-hidden="true"
           />
         </button>
@@ -516,7 +556,7 @@ onBeforeUnmount(() => {
   }
 }
 
-.rail-capture-dot {
+.rail-status-dot {
   position: absolute;
   top: 7px;
   right: 7px;
@@ -547,10 +587,10 @@ onBeforeUnmount(() => {
 .rail-tooltip {
   position: fixed;
   transform: translateY(-50%);
-  z-index: var(--sm-wb-z-popover);
+  z-index: var(--sm-wb-z-tooltip);
   pointer-events: none;
-  padding: 5px 9px;
-  border-radius: var(--sm-wb-radius-sm);
+  padding: 7px 10px;
+  border-radius: var(--sm-wb-radius-md);
   border: 1px solid var(--sm-wb-border-strong);
   background: var(--sm-wb-elevated);
   color: var(--sm-wb-text);
@@ -562,24 +602,9 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.rail-tooltip::before {
-  content: '';
-  position: absolute;
-  left: -4px;
-  top: 50%;
-  width: 6px;
-  height: 6px;
-  background: var(--sm-wb-elevated);
-  border-left: 1px solid var(--sm-wb-border-strong);
-  border-bottom: 1px solid var(--sm-wb-border-strong);
-  transform: translateY(-50%) rotate(45deg);
-}
-
 .rail-tooltip-enter-active,
 .rail-tooltip-leave-active {
-  transition:
-    opacity 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  transition: opacity var(--sm-wb-ease), transform var(--sm-wb-ease);
 }
 
 .rail-tooltip[data-instant='true'] {
@@ -590,5 +615,17 @@ onBeforeUnmount(() => {
 .rail-tooltip-leave-to {
   opacity: 0;
   transform: translate(-4px, -50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-tooltip-enter-active,
+  .rail-tooltip-leave-active {
+    transition: opacity 90ms ease;
+  }
+
+  .rail-tooltip-enter-from,
+  .rail-tooltip-leave-to {
+    transform: translateY(-50%);
+  }
 }
 </style>

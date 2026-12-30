@@ -1,5 +1,5 @@
 // Native Tauri IPC request/response DTOs, error envelopes, and event payloads
-// matched 1:1 with `simmock-desktop/src-tauri/src/` and `simmock-core`.
+// matched 1:1 with `mengdeck/src-tauri/src/` and `simmock-core`.
 
 import type {
   AssertionSpec,
@@ -15,6 +15,7 @@ import type {
   EnvironmentSpec,
   ExampleStub,
   GrpcCallType,
+  ImportDiagnostic,
   ImportFormat,
   ImportReport,
   JsonValue,
@@ -24,6 +25,7 @@ import type {
   ScenarioStepKind,
   ScenarioStepSpec,
   SimMockProjectEnvelope,
+  SkippedScriptReport,
   SyncPlan,
   WsFrameType,
 } from './contracts.ts'
@@ -1002,6 +1004,9 @@ export interface SyncResolutionRequest {
   remote_project: SimMockProjectEnvelope
   acknowledged_entity_keys: string[]
   include_local_envs: boolean
+  server_url?: string
+  project_id?: string
+  token_secret_ref?: string
 }
 
 // =============================================================================
@@ -1338,6 +1343,7 @@ export interface ReplayAdvancedRequest {
   concurrency: number
   interval_ms: number
   skip_breakpoints: boolean
+  per_worker?: boolean
 }
 
 export interface ReplayAdvancedReport {
@@ -1410,6 +1416,7 @@ export interface MockProjectCreateParams {
 export interface PersonalRequestsSnapshot {
   requests: SavedRequestSpec[]
   directories: string[]
+  parse_errors?: WorkspaceParseError[]
 }
 
 export interface PersonalSpaceEnvelope {
@@ -1483,6 +1490,7 @@ export interface PkceStartRequest {
   token_name?: string | null
   expires_in_days?: number | null
   allow_insecure_http?: boolean
+  locale?: 'zh-CN' | 'en-US' | string | null
 }
 
 export interface PasswordLoginRequest {
@@ -1549,4 +1557,13 @@ export interface PersonalSyncPushOutcome {
   base_hashes: Record<string, string>
   revision?: string | null
   error?: DesktopHostError | null
+}
+
+export interface PersonalRequestImportReport {
+  collection_name: string
+  requests: SavedRequestSpec[]
+  directories: string[]
+  diagnostics: ImportDiagnostic[]
+  skipped_scripts: SkippedScriptReport[]
+  skipped_items: number
 }

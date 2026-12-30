@@ -15,6 +15,7 @@ import {
 } from 'lucide-vue-next'
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import type { TabDebugState } from '../../stores/debug.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import {
@@ -42,6 +43,7 @@ const props = defineProps<{
 
 const { t } = useI18n()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
 const tabs = useTabsStore()
 
 const initialPrefs = loadCodeSnippetPrefs()
@@ -71,8 +73,9 @@ const activeTargetId = computed<string>(() => {
 const varContext = computed(() =>
   buildSnippetVariableContext(
     workspace.draftProject,
-    workspace.activeEnvSlug,
+    workspace.activeWorkspaceId ? workspace.activeEnvSlug : storage.activePersonalEnvSlug,
     workspace.secretKeyCache,
+    storage.personalEnvs,
   ),
 )
 

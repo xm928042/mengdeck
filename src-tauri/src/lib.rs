@@ -9,6 +9,7 @@ pub mod keyring;
 pub mod load_worker;
 pub mod menu;
 pub mod personal_domain;
+pub mod postman_request_import;
 pub mod process_util;
 pub mod runtime_db;
 pub mod server_auth;
@@ -544,8 +545,10 @@ pub fn run() {
                         Some(handle_for_capture),
                     )
                     .await?;
-                    let runtime = DesktopHostRuntime::new(db, vault.clone())?;
+                    let runtime = DesktopHostRuntime::new(db.clone(), vault.clone())?;
                     let worker = LoadWorkerManager::new(runtime.clone(), resource_dir);
+
+
                     Ok::<_, DesktopHostError>((vault, runtime, worker, capture_mgr))
                 })
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
@@ -578,6 +581,7 @@ pub fn run() {
             commands::workspace_import_content,
             commands::workspace_preview_csv_asset,
             commands::workspace_save_csv_asset,
+            commands::workspace_save_proto_asset,
             // Mock Server & Example Snapshots
             commands::mock_start,
             commands::mock_stop,
@@ -691,6 +695,7 @@ pub fn run() {
             // Storage Root, Unified Multi-Project Gateway & Personal Domain
             commands::storage_get_status,
             commands::storage_change_root,
+            commands::storage_open_root,
             commands::gateway_start,
             commands::gateway_stop,
             commands::gateway_status,
@@ -709,7 +714,9 @@ pub fn run() {
             commands::personal_bank_op_run,
             commands::personal_request_list,
             commands::personal_request_save,
+            commands::personal_request_save_all,
             commands::personal_request_delete,
+            commands::personal_request_import_postman,
             // Team Server Auth, Multi-Server Profiles, Cloud Projects & Personal Sync
             commands::server_profile_list,
             commands::server_profile_activate,

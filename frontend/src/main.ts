@@ -17,8 +17,12 @@ import { createPinia } from 'pinia'
 import { createApp } from 'vue'
 import App from './App.vue'
 import { i18n } from './i18n/index.ts'
+import { popoverFitDirective } from './utils/popoverFit.ts'
+import { richTooltipDirective } from './utils/globalTooltip.ts'
 
 const app = createApp(App)
 app.use(createPinia())
 app.use(i18n)
+app.directive('popover-fit', popoverFitDirective)
+app.directive('rich-tooltip', richTooltipDirective)
 app.mount('#app')

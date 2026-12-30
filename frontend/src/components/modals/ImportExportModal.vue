@@ -16,13 +16,17 @@ import {
   X,
 } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
   ExportFormatInput,
+  ImportDiagnostic,
   ImportFormat,
   ImportReport,
+  PersonalRequestImportReport,
+  SkippedScriptReport,
 } from '../../types/host.ts'
 import {
   computeApiKey,
@@ -30,6 +34,15 @@ import {
   type ImportReportSummary,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import { looksLikePostmanCollection } from '../../utils/postmanRequestImport.ts'
+import {
+  exportRequestsCollection,
+  looksLikeMengdeckRequestsBundle,
+  parseMengdeckRequestsBundle,
+  selectRequestsForExportScope,
+  type RequestExportFormat,
+  type RequestExportScope,
+} from '../../utils/requestCollectionExport.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import SmSelect from '../common/SmSelect.vue'
 
@@ -44,25 +57,40 @@ const { t } = useI18n()
 const requests = useRequestsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const notifications = useNotificationsStore()
 
 const activeTab = ref<ModalTab>('import')
 const errorMessage = ref('')
 const statusMessage = ref('')
 
+watch(errorMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'workspace', title: msg })
+})
+watch(statusMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'workspace', title: msg })
+})
+
 // Import Tab State
 const importFormat = ref<ImportFormatSelection>('auto')
 const importTargetMode = ref<ImportTargetMode>('mock_only')
+const importTargetDir = ref('')
 const importPayload = ref('')
 const loadedFileName = ref('')
 const parsing = ref(false)
 const importReport = shallowRef<ImportReport | null>(null)
+const personalImportReport = shallowRef<PersonalRequestImportReport | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
 // Export Tab State
+const exportScope = ref<RequestExportScope>({ kind: 'mock_project' })
 const exportFormat = ref<ExportFormatInput>('native')
+const requestExportFormat = ref<RequestExportFormat>('postman')
 const exportApiKey = ref('')
 const exporting = ref(false)
 const exportOutput = ref('')
+const exportScrubbedCount = ref(0)
+const exportFilenameBase = ref('')
+const exportFileExt = ref('')
 const copiedExport = ref(false)
 let copiedExportTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -90,6 +118,42 @@ const reportSummary = computed<ImportReportSummary | null>(() =>
   importReport.value ? summarizeImportReport(importReport.value) : null,
 )
 
+const hasAnyImportReport = computed<boolean>(() =>
+  Boolean(importReport.value || personalImportReport.value),
+)
+
+const canParseImport = computed<boolean>(
+  () =>
+    !parsing.value &&
+    Boolean(importPayload.value.trim()) &&
+    (importTargetMode.value === 'requests_only' || Boolean(workspace.activeWorkspaceId)),
+)
+
+const activeSkippedScripts = computed<SkippedScriptReport[]>(() => {
+  if (importTargetMode.value === 'requests_only' && personalImportReport.value) {
+    return personalImportReport.value.skipped_scripts
+  }
+  return reportSummary.value?.skippedScripts ?? personalImportReport.value?.skipped_scripts ?? []
+})
+
+const activeDiagnostics = computed<ImportDiagnostic[]>(() => {
+  const list: ImportDiagnostic[] = []
+  if (importReport.value) {
+    list.push(...importReport.value.diagnostics)
+  }
+  if (personalImportReport.value) {
+    const seen = new Set(list.map((d) => `${d.code}|${d.location ?? ''}|${d.message_en}`))
+    for (const d of personalImportReport.value.diagnostics) {
+      const k = `${d.code}|${d.location ?? ''}|${d.message_en}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        list.push(d)
+      }
+    }
+  }
+  return list
+})
+
 const importFormatOptions = computed<SmSelectOption[]>(() =>
   IMPORT_FORMATS.map((opt) => ({
     value: opt.value,
@@ -98,10 +162,89 @@ const importFormatOptions = computed<SmSelectOption[]>(() =>
 )
 
 const importTargetModeOptions = computed<SmSelectOption[]>(() => [
-  { value: 'mock_only', label: t('importExport.targetMockOnly') },
-  { value: 'both', label: t('importExport.targetBoth') },
+  {
+    value: 'mock_only',
+    label: t('importExport.targetMockOnly'),
+    disabled: !workspace.activeWorkspaceId,
+  },
+  {
+    value: 'both',
+    label: t('importExport.targetBoth'),
+    disabled: !workspace.activeWorkspaceId,
+  },
   { value: 'requests_only', label: t('importExport.targetRequestsOnly') },
 ])
+
+const isRequestExportMode = computed<boolean>(() => exportScope.value.kind !== 'mock_project')
+
+function serializeExportScope(scope: RequestExportScope): string {
+  if (scope.kind === 'directory') return `dir:${scope.dirPath}`
+  if (scope.kind === 'single_request') return `req:${scope.requestId}`
+  return scope.kind
+}
+
+function parseExportScopeKey(key: string): RequestExportScope {
+  if (key.startsWith('dir:')) return { kind: 'directory', dirPath: key.slice(4) }
+  if (key.startsWith('req:')) return { kind: 'single_request', requestId: key.slice(4) }
+  if (key === 'root_requests') return { kind: 'root_requests' }
+  if (key === 'all_requests') return { kind: 'all_requests' }
+  return { kind: 'mock_project' }
+}
+
+const exportScopeKey = computed<string>(() => serializeExportScope(exportScope.value))
+
+const requestExportFormatOptions = computed<SmSelectOption[]>(() => [
+  { value: 'postman', label: t('importExport.formatPostman') },
+  { value: 'mengdeck_requests', label: t('importExport.formatMengdeckRequests') },
+  { value: 'curl', label: t('importExport.formatCurl') },
+])
+
+const exportScopeOptions = computed<SmSelectOption[]>(() => {
+  const opts: SmSelectOption[] = []
+  const allCount = requests.activeRequests.length
+  const rootCount = selectRequestsForExportScope(
+    requests.activeRequests,
+    requests.activeDirectories,
+    { kind: 'root_requests' },
+  ).requests.length
+
+  if (exportScope.value.kind === 'directory') {
+    const dirPath = exportScope.value.dirPath
+    const dirCount = selectRequestsForExportScope(
+      requests.activeRequests,
+      requests.activeDirectories,
+      exportScope.value,
+    ).requests.length
+    opts.push({
+      value: `dir:${dirPath}`,
+      label: t('importExport.exportSourceDirectory', { dir: dirPath, count: dirCount }),
+    })
+  } else if (exportScope.value.kind === 'single_request') {
+    const targetReqId = exportScope.value.requestId
+    const req = requests.activeRequests.find((r) => r.id === targetReqId)
+    opts.push({
+      value: `req:${targetReqId}`,
+      label: t('importExport.exportSourceSingleRequest', {
+        name: req?.name || targetReqId,
+      }),
+    })
+  }
+
+  opts.push({
+    value: 'all_requests',
+    label: t('importExport.exportSourceAllRequests', { count: allCount }),
+  })
+  opts.push({
+    value: 'root_requests',
+    label: t('importExport.exportSourceRootRequests', { count: rootCount }),
+  })
+  opts.push({
+    value: 'mock_project',
+    label: t('importExport.exportSourceMock'),
+    disabled: !workspace.activeWorkspaceId,
+  })
+  return opts
+})
 
 const exportFormatOptions = computed<SmSelectOption[]>(() =>
   EXPORT_FORMATS.map((opt) => ({
@@ -126,7 +269,6 @@ const apiOptions = computed<Array<{ key: string; label: string }>>(() =>
 )
 
 function closeModal(): void {
-  importTargetMode.value = 'mock_only'
   workbench.setImportExportModalOpen(false)
 }
 
@@ -135,29 +277,132 @@ function resetNotices(): void {
   statusMessage.value = ''
 }
 
+function runRequestExportPreview(): void {
+  resetNotices()
+  exporting.value = true
+  try {
+    const result = exportRequestsCollection(
+      requests.activeRequests,
+      requests.activeDirectories,
+      exportScope.value,
+      requestExportFormat.value,
+      {
+        allName: 'mengdeck-requests',
+        rootName: t('workbench.ungroupedRequests'),
+      },
+    )
+    exportScrubbedCount.value = result.scrubbedSecretCount
+    exportFilenameBase.value = result.filenameBase
+    exportFileExt.value = result.ext
+    if (result.requestCount === 0 && result.directoryCount === 0) {
+      exportOutput.value = ''
+      errorMessage.value = t('importExport.exportEmptyRequestsWarning')
+      return
+    }
+    exportOutput.value = result.content
+  } catch (err: unknown) {
+    exportOutput.value = ''
+    exportScrubbedCount.value = 0
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    exporting.value = false
+  }
+}
+
+function handleSwitchModalTab(nextTab: ModalTab): void {
+  activeTab.value = nextTab
+  if (nextTab === 'export' && isRequestExportMode.value && !exportOutput.value) {
+    runRequestExportPreview()
+  }
+}
+
+function handleExportScopeChange(key: string): void {
+  if (!workspace.activeWorkspaceId && key === 'mock_project') {
+    return
+  }
+  exportScope.value = parseExportScopeKey(key)
+  copiedExport.value = false
+  if (isRequestExportMode.value) {
+    runRequestExportPreview()
+  } else {
+    exportOutput.value = ''
+    exportScrubbedCount.value = 0
+    exportFilenameBase.value = ''
+    exportFileExt.value = ''
+  }
+}
+
+function handleRequestExportFormatChange(next: RequestExportFormat): void {
+  requestExportFormat.value = next
+  copiedExport.value = false
+  runRequestExportPreview()
+}
+
 watch(
   () => workbench.importExportModalOpen,
   (open) => {
     if (open) {
       resetNotices()
       copiedExport.value = false
-      importTargetMode.value = 'mock_only'
+      activeTab.value = workbench.importExportDefaultTab
+      importTargetDir.value = workbench.importExportTargetDir
+      importTargetMode.value = !workspace.activeWorkspaceId
+        ? 'requests_only'
+        : workbench.importExportDefaultTarget
+      const requestedScope = workbench.importExportScope
+      exportScope.value =
+        requestedScope.kind === 'mock_project' && !workspace.activeWorkspaceId
+          ? { kind: 'all_requests' }
+          : requestedScope
+      requestExportFormat.value = 'postman'
       importReport.value = null
+      personalImportReport.value = null
       exportOutput.value = ''
+      exportScrubbedCount.value = 0
+      exportFilenameBase.value = ''
+      exportFileExt.value = ''
       exportApiKey.value = ''
+      if (activeTab.value === 'export' && isRequestExportMode.value) {
+        runRequestExportPreview()
+      }
     }
   },
 )
 
 watch(
   () => workspace.activeWorkspaceId,
-  () => {
+  (nextId) => {
     importReport.value = null
+    personalImportReport.value = null
     exportOutput.value = ''
+    exportScrubbedCount.value = 0
+    exportFilenameBase.value = ''
+    exportFileExt.value = ''
     exportApiKey.value = ''
     copiedExport.value = false
+    if (!nextId && importTargetMode.value !== 'requests_only') {
+      importTargetMode.value = 'requests_only'
+    }
+    if (!nextId && exportScope.value.kind === 'mock_project') {
+      exportScope.value = { kind: 'all_requests' }
+    }
   },
 )
+
+function handleImportFormatChange(next: ImportFormatSelection): void {
+  importFormat.value = next
+  importReport.value = null
+  personalImportReport.value = null
+}
+
+function handleImportTargetModeChange(next: ImportTargetMode): void {
+  if (!workspace.activeWorkspaceId && next !== 'requests_only') {
+    return
+  }
+  importTargetMode.value = next
+  importReport.value = null
+  personalImportReport.value = null
+}
 
 function triggerFileInput(): void {
   fileInputRef.value?.click()
@@ -178,6 +423,7 @@ async function handleFileChange(event: Event): Promise<void> {
     importPayload.value = text
     loadedFileName.value = file.name
     importReport.value = null
+    personalImportReport.value = null
 
     if (importFormat.value === 'auto') {
       const lower = file.name.toLowerCase()
@@ -196,44 +442,157 @@ async function handleFileChange(event: Event): Promise<void> {
 async function handleParseImport(): Promise<void> {
   resetNotices()
   const wsId = workspace.activeWorkspaceId
-  if (!wsId) {
-    errorMessage.value = t('importExport.noWorkspaceWarning')
-    return
-  }
   const content = importPayload.value.trim()
   if (!content) {
     errorMessage.value = t('importExport.emptyPayloadError')
     return
   }
+  if (importTargetMode.value !== 'requests_only' && !wsId) {
+    errorMessage.value = t('importExport.noWorkspaceWarning')
+    return
+  }
+
+  const isPostman =
+    importFormat.value === 'postman_collection' ||
+    (importFormat.value === 'auto' && looksLikePostmanCollection(content))
+  const isMengdeckBundle =
+    (importFormat.value === 'auto' || importFormat.value === 'native') &&
+    looksLikeMengdeckRequestsBundle(content)
 
   parsing.value = true
+  importReport.value = null
+  personalImportReport.value = null
   try {
+    if (importTargetMode.value === 'requests_only' && isMengdeckBundle) {
+      personalImportReport.value = parseMengdeckRequestsBundle(content)
+      statusMessage.value = t('importExport.parseSuccess')
+      return
+    }
+    if (importTargetMode.value === 'requests_only' && isPostman) {
+      personalImportReport.value = await hostClient.personalRequestImportPostman(content)
+      statusMessage.value = t('importExport.parseSuccess')
+      return
+    }
+    if (importTargetMode.value === 'both' && isPostman && wsId) {
+      const [mockReport, reqReport] = await Promise.all([
+        hostClient.workspaceImportContent(wsId, content, 'postman_collection'),
+        hostClient.personalRequestImportPostman(content),
+      ])
+      importReport.value = mockReport
+      personalImportReport.value = reqReport
+      statusMessage.value = t('importExport.parseSuccess')
+      return
+    }
     const fmtArg: ImportFormat | null =
       importFormat.value === 'auto' ? null : importFormat.value
-    const report = await hostClient.workspaceImportContent(wsId, content, fmtArg)
+    const report = await hostClient.workspaceImportContent(wsId ?? '', content, fmtArg)
     importReport.value = report
     statusMessage.value = t('importExport.parseSuccess')
   } catch (err: unknown) {
     importReport.value = null
+    personalImportReport.value = null
     errorMessage.value = formatHostError(err, workbench.locale)
   } finally {
     parsing.value = false
   }
 }
 
-function handleMergeImported(): void {
+async function handleMergeImported(): Promise<void> {
   const report = importReport.value
-  if (!report) return
+  const personalReport = personalImportReport.value
+  if (!report && !personalReport) return
   resetNotices()
+
   if (importTargetMode.value === 'requests_only') {
-    const added = requests.copyFromMockApis(report.project.apis, workspace.activeBaseUrl)
-    statusMessage.value = t('importExport.mergeRequestsOnlySuccess', {
-      count: added.length,
-    })
-  } else {
-    const outcome = workspace.mergeImportedProject(report)
+    if (personalReport) {
+      const { added, skippedDuplicates } = requests.importSavedRequests(
+        personalReport.requests,
+        personalReport.directories,
+        { targetDir: importTargetDir.value },
+      )
+      const saved = await requests.saveRequests()
+      if (!saved && requests.lastError) {
+        errorMessage.value = formatHostError(requests.lastError, workbench.locale)
+        return
+      }
+      statusMessage.value =
+        skippedDuplicates > 0
+          ? t('importExport.mergeRequestsNativeWithSkipped', {
+              count: added.length,
+              skipped: skippedDuplicates,
+            })
+          : t('importExport.mergeRequestsNativeSuccess', {
+              count: added.length,
+            })
+    } else if (report) {
+      const added = requests.copyFromMockApis(report.project.apis, workspace.activeBaseUrl, {
+        targetDir: importTargetDir.value,
+      })
+      const saved = await requests.saveRequests()
+      if (!saved && requests.lastError) {
+        errorMessage.value = formatHostError(requests.lastError, workbench.locale)
+        return
+      }
+      statusMessage.value = t('importExport.mergeRequestsOnlySuccess', {
+        count: added.length,
+      })
+    }
+  } else if (report) {
+    let mergedReport = report
+    if (report.format === 'proto') {
+      const wsId = workspace.activeWorkspaceId
+      if (!wsId) {
+        errorMessage.value = t('importExport.noWorkspaceWarning')
+        return
+      }
+      const protoContent = importPayload.value.trim()
+      const protoEntries = report.project.assets_manifest.filter(
+        (entry) => entry.kind === 'proto',
+      )
+      if (protoEntries.length > 0) {
+        try {
+          const savedEntries = await Promise.all(
+            protoEntries.map((entry) =>
+              hostClient.workspaceSaveProtoAsset(
+                wsId,
+                entry.asset_key,
+                entry.relative_path,
+                protoContent,
+              ),
+            ),
+          )
+          const savedByKey = new Map(savedEntries.map((entry) => [entry.asset_key, entry]))
+          mergedReport = {
+            ...report,
+            project: {
+              ...report.project,
+              assets_manifest: report.project.assets_manifest.map(
+                (entry) => savedByKey.get(entry.asset_key) ?? entry,
+              ),
+            },
+          }
+        } catch (err: unknown) {
+          errorMessage.value = formatHostError(err, workbench.locale)
+          return
+        }
+      }
+    }
+    const outcome = workspace.mergeImportedProject(mergedReport)
     if (importTargetMode.value === 'both') {
-      requests.copyFromMockApis(report.project.apis, workspace.activeBaseUrl)
+      if (personalReport) {
+        requests.importSavedRequests(personalReport.requests, personalReport.directories, {
+          targetDir: importTargetDir.value,
+        })
+      } else {
+        requests.copyFromMockApis(mergedReport.project.apis, workspace.activeBaseUrl, {
+          targetDir: importTargetDir.value,
+        })
+      }
+      const saved = await requests.saveRequests()
+      if (!saved && requests.lastError) {
+        errorMessage.value = formatHostError(requests.lastError, workbench.locale)
+        return
+      }
     }
     statusMessage.value = t('importExport.mergeSuccess', {
       added: outcome.addedApis,
@@ -242,12 +601,17 @@ function handleMergeImported(): void {
     })
   }
   importReport.value = null
+  personalImportReport.value = null
   importPayload.value = ''
   loadedFileName.value = ''
   closeModal()
 }
 
 async function handleGenerateExport(): Promise<void> {
+  if (isRequestExportMode.value) {
+    runRequestExportPreview()
+    return
+  }
   resetNotices()
   const wsId = workspace.activeWorkspaceId
   if (!wsId) {
@@ -256,6 +620,7 @@ async function handleGenerateExport(): Promise<void> {
   }
 
   exporting.value = true
+  exportScrubbedCount.value = 0
   try {
     const apiKeyArg =
       exportFormat.value === 'curl' && exportApiKey.value ? exportApiKey.value : null
@@ -289,9 +654,14 @@ async function handleCopyExport(): Promise<void> {
 
 function handleDownloadExport(): void {
   if (!exportOutput.value) return
-  const meta = EXPORT_FORMATS.find((item) => item.value === exportFormat.value)
-  const code = workspace.draftProject?.project.code || 'simmock-workspace'
-  const filename = `${code}.${meta?.ext ?? 'txt'}`
+  let filename: string
+  if (isRequestExportMode.value && exportFilenameBase.value && exportFileExt.value) {
+    filename = `${exportFilenameBase.value}.${exportFileExt.value}`
+  } else {
+    const meta = EXPORT_FORMATS.find((item) => item.value === exportFormat.value)
+    const code = workspace.draftProject?.project.code || 'mengdeck-workspace'
+    filename = `${code}.${meta?.ext ?? 'txt'}`
+  }
 
   const blob = new Blob([exportOutput.value], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -354,7 +724,7 @@ onBeforeUnmount(() => {
             type="button"
             class="sm-subtab"
             :class="{ 'is-active': activeTab === 'import' }"
-            @click="activeTab = 'import'"
+            @click="handleSwitchModalTab('import')"
           >
             <ArrowDownToLine :size="13" />
             <span>{{ t('importExport.tabImport') }}</span>
@@ -363,7 +733,7 @@ onBeforeUnmount(() => {
             type="button"
             class="sm-subtab"
             :class="{ 'is-active': activeTab === 'export' }"
-            @click="activeTab = 'export'"
+            @click="handleSwitchModalTab('export')"
           >
             <ArrowUpFromLine :size="13" />
             <span>{{ t('importExport.tabExport') }}</span>
@@ -371,17 +741,32 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="sm-modal-body ie-body sm-scroll">
-          <div v-if="!workspace.activeWorkspaceId" class="sm-alert sm-alert--warning">
+          <div
+            v-if="
+              !workspace.activeWorkspaceId &&
+              ((activeTab === 'export' && !isRequestExportMode) ||
+                (activeTab === 'import' && importTargetMode !== 'requests_only'))
+            "
+            class="sm-alert sm-alert--warning"
+          >
             <AlertTriangle :size="15" class="alert-icon" />
             <span>{{ t('importExport.noWorkspaceWarning') }}</span>
           </div>
-
-          <div v-if="errorMessage" class="sm-alert sm-alert--danger" role="alert">
-            <span>{{ errorMessage }}</span>
+          <div
+            v-else-if="!workspace.activeWorkspaceId && activeTab === 'import'"
+            class="sm-alert sm-alert--info"
+            data-testid="import-no-workspace-info"
+          >
+            <Info :size="15" class="alert-icon" />
+            <span>{{ t('importExport.noWorkspaceMockHint') }}</span>
           </div>
-          <div v-else-if="statusMessage" class="sm-alert sm-alert--success">
-            <CheckCircle2 :size="14" class="alert-icon" />
-            <span>{{ statusMessage }}</span>
+          <div
+            v-else-if="!workspace.activeWorkspaceId && activeTab === 'export' && isRequestExportMode"
+            class="sm-alert sm-alert--info"
+            data-testid="export-no-workspace-info"
+          >
+            <Info :size="15" class="alert-icon" />
+            <span>{{ t('importExport.noWorkspaceExportHint') }}</span>
           </div>
 
           <!-- IMPORT TAB -->
@@ -392,7 +777,16 @@ onBeforeUnmount(() => {
                 <SmSelect
                   :model-value="importFormat"
                   :options="importFormatOptions"
-                  @change="importFormat = $event as ImportFormatSelection"
+                  @change="handleImportFormatChange($event as ImportFormatSelection)"
+                />
+              </label>
+
+              <label class="sm-field target-field" data-testid="import-target-selector">
+                <span class="sm-field-label">{{ t('importExport.targetLabel') }}</span>
+                <SmSelect
+                  :model-value="importTargetMode"
+                  :options="importTargetModeOptions"
+                  @change="handleImportTargetModeChange($event as ImportTargetMode)"
                 />
               </label>
 
@@ -411,7 +805,26 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <label class="sm-field">
+            <div
+              v-if="importTargetDir && importTargetMode !== 'mock_only'"
+              class="sm-alert sm-alert--info target-dir-banner"
+              data-testid="import-target-dir-banner"
+            >
+              <Info :size="14" class="alert-icon" />
+              <span class="target-dir-text">
+                {{ t('importExport.targetDirBadge', { dir: importTargetDir }) }}
+              </span>
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--sm"
+                data-testid="import-clear-target-dir-btn"
+                @click="importTargetDir = ''"
+              >
+                {{ t('importExport.clearTargetDir') }}
+              </button>
+            </div>
+
+            <label class="sm-field" :class="{ 'ie-payload-field': !hasAnyImportReport }">
               <span class="sm-field-label">
                 {{ t('modals.contentLabel') }}
                 <span v-if="loadedFileName" class="sm-mono loaded-name">({{ loadedFileName }})</span>
@@ -419,7 +832,7 @@ onBeforeUnmount(() => {
               <textarea
                 v-model="importPayload"
                 rows="7"
-                class="sm-textarea sm-mono"
+                class="sm-textarea sm-mono ie-payload-textarea"
                 :placeholder="t('importExport.payloadPlaceholder')"
               />
             </label>
@@ -428,7 +841,8 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="sm-btn sm-btn--primary"
-                :disabled="parsing || !workspace.activeWorkspaceId || !importPayload.trim()"
+                :disabled="!canParseImport"
+                data-testid="import-parse-btn"
                 @click="handleParseImport"
               >
                 <span>{{ t('importExport.parsePreview') }}</span>
@@ -436,11 +850,32 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Structured ImportReport Preview -->
-            <div v-if="reportSummary" class="report-panel">
-              <div class="stats-grid">
+            <div v-if="hasAnyImportReport" class="report-panel">
+              <div v-if="importTargetMode === 'requests_only' && personalImportReport" class="stats-grid">
+                <div class="stat-card">
+                  <span class="stat-val sm-mono">{{ personalImportReport.requests.length }}</span>
+                  <span class="stat-lbl">{{ t('importExport.statRequests') }}</span>
+                </div>
+                <div class="stat-card">
+                  <span class="stat-val sm-mono">{{ personalImportReport.directories.length }}</span>
+                  <span class="stat-lbl">{{ t('importExport.statDirs') }}</span>
+                </div>
+                <div
+                  class="stat-card"
+                  :class="{ 'stat-card--warn': activeSkippedScripts.length > 0 }"
+                >
+                  <span class="stat-val sm-mono">{{ activeSkippedScripts.length }}</span>
+                  <span class="stat-lbl">{{ t('importExport.statSkippedScripts') }}</span>
+                </div>
+              </div>
+              <div v-else-if="reportSummary" class="stats-grid">
                 <div class="stat-card">
                   <span class="stat-val sm-mono">{{ reportSummary.totalApis }}</span>
                   <span class="stat-lbl">{{ t('importExport.statApis') }}</span>
+                </div>
+                <div v-if="personalImportReport" class="stat-card">
+                  <span class="stat-val sm-mono">{{ personalImportReport.requests.length }}</span>
+                  <span class="stat-lbl">{{ t('importExport.statRequests') }}</span>
                 </div>
                 <div class="stat-card">
                   <span class="stat-val sm-mono">{{ reportSummary.totalExamples }}</span>
@@ -456,41 +891,35 @@ onBeforeUnmount(() => {
                 </div>
                 <div
                   class="stat-card"
-                  :class="{ 'stat-card--warn': reportSummary.hasSkippedScripts }"
+                  :class="{ 'stat-card--warn': activeSkippedScripts.length > 0 }"
                 >
-                  <span class="stat-val sm-mono">{{ reportSummary.skippedScriptsCount }}</span>
+                  <span class="stat-val sm-mono">{{ activeSkippedScripts.length }}</span>
                   <span class="stat-lbl">{{ t('importExport.statSkippedScripts') }}</span>
                 </div>
               </div>
 
-              <!-- Import Destination Target Selector -->
-              <div class="target-mode-panel" data-testid="import-target-selector">
-                <label class="sm-field">
-                  <span class="sm-field-label">{{ t('importExport.targetLabel') }}</span>
-                  <SmSelect
-                    :model-value="importTargetMode"
-                    :options="importTargetModeOptions"
-                    @change="importTargetMode = $event as ImportTargetMode"
-                  />
-                </label>
-
-                <div
-                  v-if="importTargetMode !== 'mock_only'"
-                  class="sm-alert sm-alert--info target-mapping-hint"
-                >
-                  <Info :size="14" class="alert-icon" />
-                  <span>{{ t('importExport.targetRequestsMappingHint') }}</span>
-                </div>
+              <div
+                v-if="importTargetMode !== 'mock_only'"
+                class="sm-alert sm-alert--info target-mapping-hint"
+              >
+                <Info :size="14" class="alert-icon" />
+                <span>
+                  {{
+                    personalImportReport
+                      ? t('importExport.targetRequestsNativeHint')
+                      : t('importExport.targetRequestsMappingHint')
+                  }}
+                </span>
               </div>
 
               <!-- Prominent Postman pm.* Skipped Scripts Report -->
-              <section v-if="reportSummary.hasSkippedScripts" class="skipped-scripts-box">
+              <section v-if="activeSkippedScripts.length > 0" class="skipped-scripts-box">
                 <div class="skipped-header">
                   <ShieldAlert :size="15" class="warn-icon" />
                   <h4 class="skipped-title">
                     {{
                       t('importExport.skippedScriptsTitle', {
-                        n: reportSummary.skippedScriptsCount,
+                        n: activeSkippedScripts.length,
                       })
                     }}
                   </h4>
@@ -499,7 +928,7 @@ onBeforeUnmount(() => {
 
                 <div class="skipped-list">
                   <div
-                    v-for="(script, idx) in reportSummary.skippedScripts"
+                    v-for="(script, idx) in activeSkippedScripts"
                     :key="idx"
                     class="skipped-card"
                   >
@@ -525,14 +954,14 @@ onBeforeUnmount(() => {
               <!-- Diagnostics List -->
               <section class="diagnostics-box">
                 <h4 class="diag-title">
-                  {{ t('importExport.diagnosticsTitle', { n: reportSummary.diagnostics.length }) }}
+                  {{ t('importExport.diagnosticsTitle', { n: activeDiagnostics.length }) }}
                 </h4>
-                <div v-if="reportSummary.diagnostics.length === 0" class="empty-muted">
+                <div v-if="activeDiagnostics.length === 0" class="empty-muted">
                   {{ t('importExport.noDiagnostics') }}
                 </div>
                 <div v-else class="diag-list">
                   <div
-                    v-for="(diag, idx) in reportSummary.diagnostics"
+                    v-for="(diag, idx) in activeDiagnostics"
                     :key="idx"
                     class="diag-row"
                   >
@@ -558,7 +987,25 @@ onBeforeUnmount(() => {
           <!-- EXPORT TAB -->
           <template v-else>
             <div class="ie-controls-row">
-              <label class="sm-field format-field">
+              <label class="sm-field target-field" data-testid="export-scope-selector">
+                <span class="sm-field-label">{{ t('importExport.exportSourceLabel') }}</span>
+                <SmSelect
+                  :model-value="exportScopeKey"
+                  :options="exportScopeOptions"
+                  @change="handleExportScopeChange($event as string)"
+                />
+              </label>
+
+              <label v-if="isRequestExportMode" class="sm-field format-field">
+                <span class="sm-field-label">{{ t('importExport.formatLabel') }}</span>
+                <SmSelect
+                  :model-value="requestExportFormat"
+                  :options="requestExportFormatOptions"
+                  @change="handleRequestExportFormatChange($event as RequestExportFormat)"
+                />
+              </label>
+
+              <label v-else class="sm-field format-field">
                 <span class="sm-field-label">{{ t('importExport.formatLabel') }}</span>
                 <SmSelect
                   :model-value="exportFormat"
@@ -567,7 +1014,10 @@ onBeforeUnmount(() => {
                 />
               </label>
 
-              <label v-if="exportFormat === 'curl'" class="sm-field api-select-field">
+              <label
+                v-if="!isRequestExportMode && exportFormat === 'curl'"
+                class="sm-field api-select-field"
+              >
                 <span class="sm-field-label">{{ t('importExport.exportApiSelect') }}</span>
                 <SmSelect
                   v-model="exportApiKey"
@@ -581,7 +1031,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="sm-btn sm-btn--primary"
-                :disabled="exporting || !workspace.activeWorkspaceId"
+                :disabled="exporting || (!isRequestExportMode && !workspace.activeWorkspaceId)"
                 @click="handleGenerateExport"
               >
                 <span>{{ t('importExport.exportGenerate') }}</span>
@@ -609,7 +1059,16 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div v-if="exportOutput" class="sm-field">
+            <div
+              v-if="isRequestExportMode && exportScrubbedCount > 0"
+              class="sm-alert sm-alert--info target-mapping-hint"
+              data-testid="export-secret-scrubbed-hint"
+            >
+              <Info :size="14" class="alert-icon" />
+              <span>{{ t('importExport.exportSecretScrubbedHint') }}</span>
+            </div>
+
+            <div v-if="exportOutput" class="sm-field export-preview-field">
               <span class="sm-field-label">{{ t('importExport.exportPreviewLabel') }}</span>
               <pre class="sm-code-pre sm-scroll export-pre">{{ exportOutput }}</pre>
             </div>
@@ -621,9 +1080,10 @@ onBeforeUnmount(() => {
             {{ t('modals.cancel') }}
           </button>
           <button
-            v-if="activeTab === 'import' && importReport"
+            v-if="activeTab === 'import' && hasAnyImportReport"
             type="button"
             class="sm-btn sm-btn--primary"
+            data-testid="import-merge-btn"
             @click="handleMergeImported"
           >
             <Check :size="13" />
@@ -638,7 +1098,10 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ie-modal-card {
+  width: min(740px, calc(100vw - 48px));
   max-width: 740px;
+  height: min(640px, calc(100vh - 64px));
+  max-height: calc(100vh - 64px);
 }
 
 .title-icon {
@@ -650,6 +1113,8 @@ onBeforeUnmount(() => {
 }
 
 .ie-body {
+  flex: 1 1 auto;
+  min-height: 0;
   gap: 12px;
 }
 
@@ -666,7 +1131,11 @@ onBeforeUnmount(() => {
 }
 
 .format-field {
-  flex: 1 1 220px;
+  flex: 1 1 180px;
+}
+
+.target-field {
+  flex: 1.3 1 240px;
 }
 
 .api-select-field {
@@ -734,6 +1203,21 @@ onBeforeUnmount(() => {
 
 .target-mapping-hint {
   font-size: 11.5px;
+}
+
+.target-dir-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.target-dir-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stat-val {
@@ -877,8 +1361,36 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-muted);
 }
 
+.ie-payload-field {
+  flex: 1 1 auto;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ie-payload-field .ie-payload-textarea {
+  flex: 1 1 auto;
+  min-height: 150px;
+  resize: none;
+}
+
+.ie-payload-textarea {
+  min-height: 132px;
+  resize: vertical;
+}
+
+.export-preview-field {
+  flex: 1 1 auto;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+
 .export-pre {
-  max-height: 300px;
+  flex: 1 1 auto;
+  min-height: 160px;
+  max-height: none;
+  overflow: auto;
 }
 
 .empty-muted {

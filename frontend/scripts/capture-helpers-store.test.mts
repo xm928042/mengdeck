@@ -1979,10 +1979,10 @@ test('useCaptureStore supports upstream proxy probing, one-click direct recovery
   assert.equal(store.settings.upstream_proxy_mode, 'direct')
   assert.equal(store.upstreamErrorBannerDismissed, false)
 
-  const paneSrc = readFileSync(
-    new URL('../src/components/capture/TrafficCaptureWorkbenchPane.vue', import.meta.url),
+  const drawerSrc = readFileSync(
+    new URL('../src/components/notifications/NotificationCenterDrawer.vue', import.meta.url),
     'utf8',
   )
-  assert.match(paneSrc, /data-testid="capture-upstream-error-banner"/)
-  assert.match(paneSrc, /data-testid="capture-upstream-direct-btn"/)
+  assert.match(drawerSrc, /data-testid="notif-live-upstream-error"/)
+  assert.match(drawerSrc, /executeSwitchUpstreamToDirect/)
 })

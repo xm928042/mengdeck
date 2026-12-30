@@ -2039,7 +2039,7 @@ test('workspace store removeWorkspace removes inactive and active workspaces and
   assert.ok(store.workspaces.some((w) => w.record.id === demoId))
 })
 
-test('TopWorkbenchBar removes workspace switcher dropdown and exposes streamlined 3-zone gateway/search/env/account controls', () => {
+test('TopWorkbenchBar removes workspace switcher dropdown and server pill, exposing streamlined 3-zone gateway/search/env controls', () => {
   const thisDir = dirname(fileURLToPath(import.meta.url))
   const topbarSource = readFileSync(
     resolve(thisDir, '../src/components/workbench/TopWorkbenchBar.vue'),
@@ -2054,7 +2054,7 @@ test('TopWorkbenchBar removes workspace switcher dropdown and exposes streamline
   assert.ok(topbarSource.includes('data-testid="gateway-popover"'))
   assert.ok(topbarSource.includes('data-testid="topbar-command-trigger"'))
   assert.ok(topbarSource.includes('data-testid="topbar-env-trigger"'))
-  assert.ok(topbarSource.includes('data-testid="topbar-server-account-pill"'))
+  assert.equal(topbarSource.includes('data-testid="topbar-server-account-pill"'), false)
   assert.ok(topbarSource.includes('sm-env-pill--local'))
   assert.ok(topbarSource.includes('sm-env-pill--server'))
 })
@@ -2112,7 +2112,9 @@ test('workbench requestConfirm resolves accept/cancel, supersedes stale prompts,
     'utf8',
   )
   assert.ok(appSource.includes('<ConfirmDialogModal />'))
-  assert.ok(reqSidebarSource.includes('workbench.requestConfirm('))
+  assert.equal(reqSidebarSource.includes('workbench.requestConfirm('), false)
+  assert.ok(reqSidebarSource.includes('notifyUndoableTreeAction('))
+  assert.ok(reqSidebarSource.includes('notifyUndoableDebugHistoryAction('))
   assert.ok(reqSidebarSource.includes("formatShortcut('Z')"))
   assert.ok(mockSidebarSource.includes('workbench.requestConfirm('))
   assert.equal(reqSidebarSource.includes('window.confirm('), false)

@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Check,
   ChevronDown,
   ChevronRight,
@@ -24,7 +25,9 @@ import {
 } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore } from '../../stores/debug.ts'
-import { useRequestsStore } from '../../stores/requests.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
+import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -42,6 +45,15 @@ import {
 } from '../../utils/contextMenu.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
+import {
+  collectUnsavedTargets,
+  formatUnsavedTargetSummary,
+  pickNextUnsavedTarget,
+} from '../../utils/unsavedTargets.ts'
+import {
+  notifyUndoableDebugHistoryAction,
+  notifyUndoableTreeAction,
+} from '../../utils/undoNotifications.ts'
 import {
   buildHistoryTabTitle,
   buildHistoryTooltip,
@@ -150,18 +162,19 @@ const REQ_MENU_EST_HEIGHT_PX = 120
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const storage = useStorageStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const notifications = useNotificationsStore()
 const undoHistory = useUndoHistoryStore()
 
 function recordTreeChange(
   before: ReturnType<typeof requests.captureTreeSnapshot>,
   labelKey: string,
-): void {
-  if (!workspace.activeWorkspaceId) return
-  undoHistory.recordTreeMutation(
-    workspace.activeWorkspaceId,
+): number | null {
+  return undoHistory.recordTreeMutation(
+    PERSONAL_REQUEST_SCOPE,
     before,
     requests.captureTreeSnapshot(),
     labelKey,
@@ -205,7 +218,6 @@ const sidebarError = ref('')
 const createMenuRef = ref<HTMLElement | null>(null)
 const dirActionMenuRef = ref<HTMLElement | null>(null)
 const dirSubmenuRef = ref<HTMLElement | null>(null)
-const dirSubmenuStyle = ref<Record<string, string>>({})
 const requestActionMenuRef = ref<HTMLElement | null>(null)
 const sidebarRootRef = ref<HTMLElement | null>(null)
 const sidebarTreeRef = ref<HTMLElement | null>(null)
@@ -389,26 +401,17 @@ const protocolCreateOptions: Array<{ protocol: ProtocolKind; labelKey: string; b
   { protocol: 'grpc', labelKey: 'api.protocolGrpc', badge: 'gRPC' },
 ]
 
-function showSidebarError(message: string, autoDismissMs = 3500): void {
-  sidebarError.value = message
-  if (errorTimer) {
-    clearTimeout(errorTimer)
-    errorTimer = null
-  }
-  if (autoDismissMs > 0) {
-    errorTimer = setTimeout(() => {
-      sidebarError.value = ''
-      errorTimer = null
-    }, autoDismissMs)
-  }
+function showSidebarError(message: string, autoDismissMs = 4000): void {
+  notifications.notify({
+    level: 'error',
+    source: 'api',
+    title: message,
+    durationMs: autoDismissMs,
+  })
 }
 
 function clearSidebarError(): void {
-  sidebarError.value = ''
-  if (errorTimer) {
-    clearTimeout(errorTimer)
-    errorTimer = null
-  }
+  // Errors are managed by the unified notification center.
 }
 
 async function autoSaveTree(): Promise<void> {
@@ -419,7 +422,7 @@ async function autoSaveTree(): Promise<void> {
 }
 
 watch(
-  () => workspace.activeWorkspaceId,
+  () => storage.root,
   () => {
     searchSeq += 1
     remoteMatchedRequestIds.value = null
@@ -433,7 +436,7 @@ watch(
   },
 )
 
-watch([searchQuery, protocolFilter, () => workspace.activeWorkspaceId], () => {
+watch([searchQuery, protocolFilter], () => {
   if (debounceTimer) clearTimeout(debounceTimer)
   const trimmed = searchQuery.value.trim()
   if (!trimmed) {
@@ -448,30 +451,8 @@ watch([searchQuery, protocolFilter, () => workspace.activeWorkspaceId], () => {
 })
 
 async function runSearch(): Promise<void> {
-  const q = searchQuery.value.trim()
-  debouncedQuery.value = q
-  const wsId = workspace.activeWorkspaceId
-  if (!q || !wsId) {
-    remoteMatchedRequestIds.value = null
-    return
-  }
-  const seq = ++searchSeq
-  try {
-    const protoArg = protocolFilter.value === 'all' ? null : protocolFilter.value
-    const entries = await hostClient.workspaceSearch(wsId, q, protoArg, 200)
-    if (seq !== searchSeq) return
-    const idSet = new Set<string>()
-    for (const entry of entries) {
-      if (entry.entity_kind === 'request') {
-        idSet.add(entry.entity_key)
-      }
-    }
-    remoteMatchedRequestIds.value = idSet
-  } catch {
-    if (seq === searchSeq) {
-      remoteMatchedRequestIds.value = null
-    }
-  }
+  debouncedQuery.value = searchQuery.value.trim()
+  remoteMatchedRequestIds.value = null
 }
 
 const isFiltering = computed<boolean>(
@@ -582,15 +563,14 @@ function migrateCollapsedDirKeys(oldPrefix: string, newPrefix: string): void {
 function isRequestActive(req: SavedRequestSpec): boolean {
   const active = tabs.activeTab
   if (!active || active.kind !== 'saved_request') return false
-  return active.workspaceId === workspace.activeWorkspaceId && active.requestId === req.id
+  return active.workspaceId === PERSONAL_REQUEST_SCOPE && active.requestId === req.id
 }
 
 function handleSelectRequest(req: SavedRequestSpec): void {
   hideHoverCard()
   if (suppressNextClick) return
-  if (!workspace.activeWorkspaceId) return
   workbench.setActiveModule('api_caller')
-  tabs.openRequestTab(workspace.activeWorkspaceId, req)
+  tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, req)
 }
 
 function toggleCreateMenu(): void {
@@ -607,10 +587,58 @@ function closeCreateMenu(): void {
   protocolSubmenuOpen.value = false
 }
 
+function handleOpenImportCollection(): void {
+  closeCreateMenu()
+  workbench.setImportExportModalOpen(true, {
+    tab: 'import',
+    targetMode: 'requests_only',
+    importTargetDir: '',
+    exportScope: { kind: 'all_requests' },
+  })
+}
+
+function handleOpenExportCollection(): void {
+  closeCreateMenu()
+  workbench.setImportExportModalOpen(true, {
+    tab: 'export',
+    targetMode: 'requests_only',
+    importTargetDir: '',
+    exportScope: { kind: 'all_requests' },
+  })
+}
+
+function handleImportIntoDir(dirPath: string, isRoot: boolean): void {
+  closeDirActionMenu()
+  workbench.setImportExportModalOpen(true, {
+    tab: 'import',
+    targetMode: 'requests_only',
+    importTargetDir: isRoot ? '' : dirPath,
+    exportScope: isRoot ? { kind: 'root_requests' } : { kind: 'directory', dirPath },
+  })
+}
+
+function handleExportDir(dirPath: string, isRoot: boolean): void {
+  closeDirActionMenu()
+  workbench.setImportExportModalOpen(true, {
+    tab: 'export',
+    targetMode: 'requests_only',
+    importTargetDir: isRoot ? '' : dirPath,
+    exportScope: isRoot ? { kind: 'root_requests' } : { kind: 'directory', dirPath },
+  })
+}
+
+function handleExportRequest(request: SavedRequestSpec): void {
+  closeRequestActionMenu()
+  workbench.setImportExportModalOpen(true, {
+    tab: 'export',
+    targetMode: 'requests_only',
+    exportScope: { kind: 'single_request', requestId: request.id },
+  })
+}
+
 function closeDirActionMenu(): void {
   dirActionMenu.value = null
   dirActionSubmenuOpen.value = false
-  dirSubmenuStyle.value = {}
 }
 
 function repositionDirActionMenu(): void {
@@ -644,9 +672,6 @@ function repositionDirActionMenu(): void {
     )
     menu.left = pos.left
     menu.top = pos.top
-  }
-  if (dirActionSubmenuOpen.value) {
-    void repositionDirSubmenu()
   }
 }
 
@@ -688,39 +713,6 @@ function repositionOpenMenus(): void {
   repositionDirActionMenu()
   repositionRequestActionMenu()
 }
-
-async function repositionDirSubmenu(): Promise<void> {
-  dirSubmenuStyle.value = {}
-  await nextTick()
-  const el = dirSubmenuRef.value
-  if (!el || !dirActionSubmenuOpen.value) return
-  const rect = el.getBoundingClientRect()
-  const style: Record<string, string> = {}
-  const padding = 8
-  if (rect.right > window.innerWidth - padding) {
-    style.left = 'auto'
-    style.right = '100%'
-    style.paddingLeft = '0'
-    style.paddingRight = '6px'
-  }
-  if (rect.bottom > window.innerHeight - padding) {
-    const rawShift = rect.bottom - (window.innerHeight - padding)
-    const maxShift = Math.max(0, rect.top - padding)
-    const shiftY = Math.min(rawShift, maxShift)
-    if (shiftY > 0) {
-      style.top = `${-4 - shiftY}px`
-    }
-  }
-  dirSubmenuStyle.value = style
-}
-
-watch(dirActionSubmenuOpen, (open) => {
-  if (open) {
-    void repositionDirSubmenu()
-  } else {
-    dirSubmenuStyle.value = {}
-  }
-})
 
 function closeRequestActionMenu(): void {
   requestActionMenu.value = null
@@ -867,7 +859,6 @@ function openRequestContextMenu(req: SavedRequestSpec, event: MouseEvent): void 
 function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
   closeCreateMenu()
   closeAllRowMenus()
-  if (!workspace.activeWorkspaceId) return
   let normalizedDir = normalizeDirectoryPath(directoryPath)
   if (!normalizedDir) {
     const defaultRootName = normalizeDirectoryPath(t('workbench.ungroupedRequests'))
@@ -882,7 +873,7 @@ function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
     }
   }
   const draft = requests.createDefaultSavedRequest(protocol, normalizedDir)
-  const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
+  const port = workspace.activeMockStatus?.port ?? storage.gatewayPort
   if (draft.url.includes('127.0.0.1:9000')) {
     draft.url = draft.url.replace('127.0.0.1:9000', `127.0.0.1:${port}`)
   }
@@ -905,7 +896,7 @@ function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
       remoteMatchedRequestIds.value = null
     }
     workbench.setActiveModule('api_caller')
-    tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+    tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, inserted)
     void autoSaveTree()
     void nextTick(() => {
       sidebarTreeRef.value?.querySelector('.api-row.is-active')?.scrollIntoView({ block: 'nearest' })
@@ -919,7 +910,6 @@ function handleCreateDirectory(
 ): void {
   closeCreateMenu()
   closeAllRowMenus()
-  if (!workspace.activeWorkspaceId) return
   const nextPath = generateUniqueDirectoryPath(
     requests.activeDirectories,
     requests.activeRequests,
@@ -949,41 +939,47 @@ function handleCreateDirectory(
 
 function handleDuplicateRequest(req: SavedRequestSpec): void {
   closeRequestActionMenu()
-  if (!workspace.activeWorkspaceId) return
   const beforeTree = requests.captureTreeSnapshot()
   const copy = requests.duplicateRequest(req.id)
   if (copy) {
     recordTreeChange(beforeTree, 'undo.duplicateRequest')
     workbench.setActiveModule('api_caller')
-    tabs.openRequestTab(workspace.activeWorkspaceId, copy)
+    tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, copy)
     void autoSaveTree()
   }
 }
 
 async function handleDeleteRequest(req: SavedRequestSpec): Promise<void> {
   closeRequestActionMenu()
-  const accepted = await workbench.requestConfirm({
-    title: t('confirm.deleteRequestTitle'),
-    message: t('confirm.deleteRequestMessage', { shortcut: formatShortcut('Z') }),
-    detail: req.url ? `${req.method} ${req.url}` : req.name || req.id,
-    confirmText: t('confirm.deleteAction'),
-    tone: 'danger',
-  })
-  if (!accepted) return
   const beforeTree = requests.captureTreeSnapshot()
   const deleted = requests.deleteRequest(req.id)
   if (deleted) {
-    recordTreeChange(beforeTree, 'undo.deleteRequest')
+    const entryId = recordTreeChange(beforeTree, 'undo.deleteRequest')
     const matching = tabs.tabs.filter(
       (tab) =>
         tab.kind === 'saved_request' &&
-        tab.workspaceId === workspace.activeWorkspaceId &&
+        tab.workspaceId === PERSONAL_REQUEST_SCOPE &&
         tab.requestId === req.id,
     )
     for (const tab of matching) {
       tabs.closeTab(tab.id)
     }
     void autoSaveTree()
+    const trimmedName = req.name?.trim() || ''
+    const trimmedUrl = req.url?.trim() || ''
+    const hasDistinctName = Boolean(trimmedName && trimmedName !== trimmedUrl)
+    const detail = hasDistinctName
+      ? trimmedUrl
+        ? `${trimmedName} · ${req.method} ${trimmedUrl}`
+        : trimmedName
+      : trimmedUrl
+        ? `${req.method} ${trimmedUrl}`
+        : req.id
+    notifyUndoableTreeAction(t, {
+      title: t('notifications.deletedRequestUndoable'),
+      detail,
+      entryId,
+    })
   }
 }
 
@@ -1006,9 +1002,9 @@ function cancelRenameRequest(): void {
 function commitRenameRequest(reqId: string): void {
   const beforeTree = requests.captureTreeSnapshot()
   const updated = requests.renameRequest(reqId, renameRequestInput.value)
-  if (updated && workspace.activeWorkspaceId) {
+  if (updated) {
     recordTreeChange(beforeTree, 'undo.renameRequest')
-    tabs.syncTabFromRequest(updated.id, updated, workspace.activeWorkspaceId)
+    tabs.syncTabFromRequest(updated.id, updated, PERSONAL_REQUEST_SCOPE)
     void autoSaveTree()
   }
   cancelRenameRequest()
@@ -1034,7 +1030,6 @@ function handleDuplicateDirRow(dirPath: string, isRoot: boolean): void {
 function handleCreateSubdirInRoot(): void {
   closeCreateMenu()
   closeAllRowMenus()
-  if (!workspace.activeWorkspaceId) return
   const beforeTree = requests.captureTreeSnapshot()
   const mat = requests.materializeRootDirectory(t('workbench.ungroupedRequests'), {
     autoDeduplicate: true,
@@ -1054,7 +1049,7 @@ function closeTabsForRequestIds(removedIds: string[]): void {
   const matching = tabs.tabs.filter(
     (tab) =>
       tab.kind === 'saved_request' &&
-      tab.workspaceId === workspace.activeWorkspaceId &&
+      tab.workspaceId === PERSONAL_REQUEST_SCOPE &&
       Boolean(tab.requestId && idSet.has(tab.requestId)),
   )
   for (const tab of matching) {
@@ -1149,21 +1144,14 @@ async function handleDeleteDirRow(dirPath: string, isRoot: boolean): Promise<voi
   )
   const count = row && (row.kind === 'dir' || row.kind === 'root_group') ? row.totalRequestCount : 0
   const displayName = isRoot ? t('workbench.ungroupedRequests') : leafDirectoryName(dirPath)
-  const accepted = await workbench.requestConfirm({
-    title: t('confirm.deleteFolderTitle'),
-    message:
-      count > 0
-        ? t('workbench.confirmDeleteFolderWithRequests', { name: displayName, n: count })
-        : t('confirm.deleteEmptyFolderMessage', { name: displayName }),
-    confirmText: t('confirm.deleteAction'),
-    tone: 'danger',
-  })
-  if (!accepted) return
   const beforeTree = requests.captureTreeSnapshot()
   const removedIds = isRoot
     ? requests.deleteRootRequests()
     : requests.deleteDirectoryWithRequests(dirPath)
-  recordTreeChange(beforeTree, isRoot ? 'undo.deleteRootRequests' : 'undo.deleteDirectory')
+  const entryId = recordTreeChange(
+    beforeTree,
+    isRoot ? 'undo.deleteRootRequests' : 'undo.deleteDirectory',
+  )
   closeTabsForRequestIds(removedIds)
   if (isRoot) {
     delete collapsedDirs['__root__']
@@ -1175,16 +1163,22 @@ async function handleDeleteDirRow(dirPath: string, isRoot: boolean): Promise<voi
     }
   }
   void autoSaveTree()
+  const shortcut = formatShortcut('Z')
+  const title = isRoot
+    ? t('notifications.deletedRootRequestsUndoable', { n: removedIds.length, shortcut })
+    : count > 0
+      ? t('notifications.deletedFolderWithCountUndoable', { name: displayName, n: count, shortcut })
+      : t('notifications.deletedFolderUndoable', { name: displayName, shortcut })
+  notifyUndoableTreeAction(t, { title, entryId })
 }
 
 function handleCopyFromMockApis(): void {
-  const wsId = workspace.activeWorkspaceId
-  if (!wsId || workspace.activeApis.length === 0) return
+  if (workspace.activeApis.length === 0) return
   const beforeTree = requests.captureTreeSnapshot()
   const copied = requests.copyFromMockApis(workspace.activeApis, workspace.activeBaseUrl)
   if (copied.length > 0) {
     recordTreeChange(beforeTree, 'undo.copyFromMockRoutes')
-    const firstTab = tabs.openRequestTab(wsId, copied[0])
+    const firstTab = tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, copied[0])
     tabs.markTabDirty(firstTab.id, true)
   }
 }
@@ -1728,7 +1722,7 @@ async function loadHistory(): Promise<void> {
   historyLoading.value = true
   try {
     const rows = await hostClient.debugHistoryList({
-      workspace_id: workspace.activeWorkspaceId,
+      workspace_id: null,
       search: historySearch.value.trim() || null,
       method: historyMethodFilter.value === 'ALL' ? null : historyMethodFilter.value,
       limit: 200,
@@ -1752,7 +1746,7 @@ watch(sidebarView, (view) => {
 })
 
 watch(
-  () => [workspace.activeWorkspaceId, debug.outboundConsole.length],
+  () => debug.outboundConsole.length,
   () => {
     if (sidebarView.value === 'history') {
       void loadHistory()
@@ -1860,7 +1854,7 @@ function handleReplayHistory(rec: DebugHistoryRecord, pin = false): void {
     method: rec.method || 'GET',
     title: buildHistoryTabTitle(rec),
     tooltip,
-    workspaceId: workspace.activeWorkspaceId,
+    workspaceId: null,
   })
   if (hydratedNeeded || !debug.getTabState(tab.id)) {
     debug.hydrateFromHistory(tab.id, rec)
@@ -1872,7 +1866,6 @@ function handleReplayHistory(rec: DebugHistoryRecord, pin = false): void {
 }
 
 function handleSaveHistoryToCollection(rec: DebugHistoryRecord): void {
-  if (!workspace.activeWorkspaceId) return
   const snap = parseHistorySnapshot(rec)
   const draft = requests.createDefaultSavedRequest('http', '')
   draft.name = rec.url.replace(/^https?:\/\//i, '').slice(0, 48) || `${rec.method} Request`
@@ -1899,34 +1892,28 @@ function handleSaveHistoryToCollection(rec: DebugHistoryRecord): void {
   if (inserted) {
     recordTreeChange(beforeTree, 'undo.createRequest')
     workbench.setActiveModule('api_caller')
-    tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+    tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, inserted)
     void autoSaveTree()
   }
 }
 
 async function handleDeleteHistory(rec: DebugHistoryRecord): Promise<void> {
   if (undoHistory.historyUndoBusy) return
-  const targetWorkspaceId = workspace.activeWorkspaceId
   hideHoverCard()
-  const accepted = await workbench.requestConfirm({
-    title: t('confirm.deleteHistoryTitle'),
-    message: t('confirm.deleteHistoryMessage', { shortcut: formatShortcut('Z') }),
-    detail: `${rec.method} ${rec.url || t('workbench.hoverCardEmptyUrl')}`,
-    confirmText: t('confirm.deleteAction'),
-    tone: 'danger',
-  })
-  if (!accepted) return
   try {
     const ok = await hostClient.debugHistoryDelete(rec.id)
     if (ok) {
-      if (workspace.activeWorkspaceId === targetWorkspaceId) {
-        historyRecords.value = historyRecords.value.filter((r) => r.id !== rec.id)
-        undoHistory.recordDebugHistoryDeletion(
-          targetWorkspaceId,
-          [rec],
-          'undo.deleteHistory',
-        )
-      }
+      historyRecords.value = historyRecords.value.filter((r) => r.id !== rec.id)
+      const entryId = undoHistory.recordDebugHistoryDeletion(
+        null,
+        [rec],
+        'undo.deleteHistory',
+      )
+      notifyUndoableDebugHistoryAction(t, {
+        title: t('notifications.deletedHistoryUndoable', { shortcut: formatShortcut('Z') }),
+        detail: `${rec.method} ${rec.url || t('workbench.hoverCardEmptyUrl')}`,
+        entryId,
+      })
     }
   } catch {
     // Keep UI state intact if delete fails.
@@ -1935,34 +1922,113 @@ async function handleDeleteHistory(rec: DebugHistoryRecord): Promise<void> {
 
 async function handleClearHistory(): Promise<void> {
   if (historyRecords.value.length === 0 || undoHistory.historyUndoBusy) return
-  const targetWorkspaceId = workspace.activeWorkspaceId
   hideHoverCard()
-  const count = historyRecords.value.length
-  const shortcut = formatShortcut('Z')
-  const accepted = await workbench.requestConfirm({
-    title: t('confirm.clearHistoryTitle'),
-    message: targetWorkspaceId
-      ? t('confirm.clearHistoryWorkspaceMessage', { n: count, shortcut })
-      : t('confirm.clearHistoryAllMessage', { n: count, shortcut }),
-    confirmText: t('confirm.clearAction'),
-    tone: 'danger',
-  })
-  if (!accepted) return
   try {
-    const deleted = await hostClient.debugHistoryClearReturning(targetWorkspaceId)
-    if (workspace.activeWorkspaceId === targetWorkspaceId) {
-      historyRecords.value = []
-      if (deleted.length > 0) {
-        undoHistory.recordDebugHistoryDeletion(
-          targetWorkspaceId,
-          deleted,
-          'undo.clearHistory',
-          { count: deleted.length },
-        )
-      }
+    const deleted = await hostClient.debugHistoryClearReturning(null)
+    historyRecords.value = []
+    if (deleted.length > 0) {
+      const entryId = undoHistory.recordDebugHistoryDeletion(
+        null,
+        deleted,
+        'undo.clearHistory',
+        { count: deleted.length },
+      )
+      notifyUndoableDebugHistoryAction(t, {
+        title: t('notifications.clearedHistoryUndoable', {
+          n: deleted.length,
+          shortcut: formatShortcut('Z'),
+        }),
+        entryId,
+      })
     }
   } catch {
     // Keep UI state intact if clear fails.
+  }
+}
+
+watch(
+  () => tabs.activeTabId,
+  () => {
+    const active = tabs.activeTab
+    if (!active || active.kind !== 'saved_request' || active.workspaceId !== PERSONAL_REQUEST_SCOPE) {
+      return
+    }
+    const req = requests.activeRequests.find((item) => item.id === active.requestId)
+    if (req) {
+      if (req.directory_path) {
+        expandDirAndAncestors(req.directory_path)
+      } else {
+        collapsedDirs['__root__'] = false
+      }
+    }
+    if (sidebarView.value !== 'collections') return
+    void nextTick(() => {
+      sidebarTreeRef.value?.querySelector('.api-row.is-active')?.scrollIntoView({ block: 'nearest' })
+    })
+  },
+)
+
+const dirtyRequestIdSet = computed<Set<string>>(() => {
+  const ids = new Set<string>(requests.dirtyRequestIds)
+  for (const tab of tabs.tabs) {
+    if (tab.dirty && tab.kind === 'saved_request' && tab.requestId) {
+      ids.add(tab.requestId)
+    }
+  }
+  return ids
+})
+
+function isRequestDirty(requestId: string): boolean {
+  return dirtyRequestIdSet.value.has(requestId)
+}
+
+const sidebarUnsavedTargets = computed(() =>
+  collectUnsavedTargets({
+    tabs: tabs.tabs,
+    savedRequests: requests.activeRequests,
+    dirtyRequestIds: requests.dirtyRequestIds,
+    requestsIsDirty: requests.isDirty,
+    workspaceIsDirty: false,
+    workspaceRequestsDirty: false,
+    labels: {
+      apiCollection: t('statusBar.unsavedApiCollection'),
+      mockWorkspace: t('statusBar.unsavedMockWorkspace'),
+    },
+  }).filter((item) => item.module === 'api_caller'),
+)
+
+const sidebarUnsavedTooltip = computed(() => {
+  const targets = sidebarUnsavedTargets.value
+  if (targets.length === 0) return t('editor.dirty')
+  const first = formatUnsavedTargetSummary(targets[0])
+  if (targets.length === 1) {
+    return t('statusBar.unsavedJumpSidebarTooltip', { name: first })
+  }
+  const sep = workbench.locale === 'en-US' ? ', ' : '、'
+  return t('statusBar.unsavedMultiTooltip', {
+    n: targets.length,
+    items: targets.map(formatUnsavedTargetSummary).join(sep),
+  })
+})
+
+function handleJumpToNextUnsavedApi(): void {
+  const target = pickNextUnsavedTarget(
+    sidebarUnsavedTargets.value,
+    tabs.activeTabId,
+    workbench.activeModule,
+  )
+  if (!target) return
+  workbench.setActiveModule('api_caller')
+  if (target.tabId && tabs.tabs.some((tab) => tab.id === target.tabId)) {
+    tabs.setActiveTab(target.tabId)
+    return
+  }
+  if (target.requestId) {
+    const req = requests.activeRequests.find((item) => item.id === target.requestId)
+    if (req) {
+      const opened = tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, req)
+      tabs.markTabDirty(opened.id, true)
+    }
   }
 }
 
@@ -1992,27 +2058,24 @@ onBeforeUnmount(() => {
     :data-sidebar-view="sidebarView"
     data-testid="request-collection-sidebar"
   >
-    <!-- Parse Error Diagnostic Banner -->
-    <button
-      v-if="workspace.parseErrors.length > 0"
-      type="button"
-      class="parse-error-banner"
-      @click="workbench.setParseErrorDrawerOpen(true)"
-    >
-      <AlertTriangle :size="14" class="parse-error-icon" />
-      <span class="truncate">
-        {{ t('workbench.statusParseErrors', { n: workspace.parseErrors.length }) }}
-      </span>
-      <ChevronRight :size="13" />
-    </button>
-
     <!-- Top Search & Create Actions -->
     <div class="sidebar-header">
       <div class="sidebar-title-row">
         <span class="sidebar-title truncate">{{ t('workbench.moduleApiCaller') }}</span>
-        <span v-if="requests.isDirty && sidebarView === 'collections'" class="sidebar-dirty-pill">
-          {{ t('editor.dirty') }}
-        </span>
+        <button
+          v-if="sidebarUnsavedTargets.length > 0 && sidebarView === 'collections'"
+          type="button"
+          class="sidebar-dirty-pill"
+          :title="sidebarUnsavedTooltip"
+          data-testid="sidebar-unsaved-btn"
+          @click="handleJumpToNextUnsavedApi"
+        >
+          {{
+            sidebarUnsavedTargets.length > 1
+              ? t('statusBar.unsavedCount', { n: sidebarUnsavedTargets.length })
+              : t('editor.dirty')
+          }}
+        </button>
       </div>
 
       <div class="sidebar-view-switch" role="tablist">
@@ -2042,16 +2105,12 @@ onBeforeUnmount(() => {
 
       <template v-if="sidebarView === 'collections'">
         <div class="search-action-row">
-          <div
-            class="search-box search-box--with-filter"
-            :class="{ 'is-disabled': !workspace.activeWorkspaceId }"
-          >
+          <div class="search-box search-box--with-filter">
             <SmSelect
               class="search-proto-select"
               :class="{ 'is-filtered': protocolFilter !== 'all' }"
               :model-value="protocolFilter"
               :options="protocolFilterOptions"
-              :disabled="!workspace.activeWorkspaceId"
               :menu-min-width="104"
               :aria-label="t('workbench.filterByProtocol')"
               data-testid="sidebar-protocol-filter"
@@ -2065,7 +2124,6 @@ onBeforeUnmount(() => {
                 type="text"
                 class="search-input"
                 :class="{ 'has-value': Boolean(searchQuery) }"
-                :disabled="!workspace.activeWorkspaceId"
                 :placeholder="t('workbench.filterRequestsPlaceholder')"
               />
               <button
@@ -2084,7 +2142,6 @@ onBeforeUnmount(() => {
               type="button"
               class="search-add-btn"
               :class="{ 'is-open': createMenuOpen }"
-              :disabled="!workspace.activeWorkspaceId"
               :title="t('workbench.createAction')"
               :aria-label="t('workbench.createAction')"
               :aria-expanded="createMenuOpen"
@@ -2095,7 +2152,7 @@ onBeforeUnmount(() => {
               <Plus :size="13" />
             </button>
 
-            <div v-if="createMenuOpen" class="create-menu" role="menu">
+            <div v-if="createMenuOpen" v-popover-fit="'right'" class="create-menu" role="menu">
               <div
                 class="create-menu-sub-anchor"
                 @mouseenter="protocolSubmenuOpen = true"
@@ -2122,7 +2179,7 @@ onBeforeUnmount(() => {
                   <ChevronRight :size="12" class="menu-item-arrow" />
                 </button>
 
-                <div v-if="protocolSubmenuOpen" class="new-api-submenu-bridge">
+                <div v-if="protocolSubmenuOpen" v-popover-fit="{ placement: 'right-submenu', gap: 0 }" class="new-api-submenu-bridge">
                   <div class="new-api-submenu" role="menu">
                     <button
                       v-for="opt in protocolCreateOptions"
@@ -2154,25 +2211,32 @@ onBeforeUnmount(() => {
                 <FolderPlus :size="13" class="menu-item-icon" />
                 <span class="menu-item-label">{{ t('workbench.newDirectory') }}</span>
               </button>
+
+              <div class="create-menu-divider" role="separator" />
+
+              <button
+                type="button"
+                class="new-api-menu-item"
+                role="menuitem"
+                data-testid="sidebar-import-collection-btn"
+                @click="handleOpenImportCollection"
+              >
+                <ArrowDownToLine :size="13" class="menu-item-icon" />
+                <span class="menu-item-label">{{ t('workbench.importCollection') }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="new-api-menu-item"
+                role="menuitem"
+                data-testid="sidebar-export-collection-btn"
+                @click="handleOpenExportCollection"
+              >
+                <ArrowUpFromLine :size="13" class="menu-item-icon" />
+                <span class="menu-item-label">{{ t('workbench.exportCollection') }}</span>
+              </button>
             </div>
           </div>
-        </div>
-
-        <!-- Inline Sidebar Error Notice -->
-        <div
-          v-if="sidebarError && workspace.activeWorkspaceId"
-          class="sidebar-inline-error"
-          role="alert"
-        >
-          <span class="truncate">{{ sidebarError }}</span>
-          <button
-            type="button"
-            class="row-action-btn"
-            :aria-label="t('modals.cancel')"
-            @click="clearSidebarError"
-          >
-            <X :size="11" />
-          </button>
         </div>
       </template>
 
@@ -2295,7 +2359,6 @@ onBeforeUnmount(() => {
 
             <div class="row-actions" @click.stop @mouseenter="hideHoverCard">
               <button
-                v-if="workspace.activeWorkspaceId"
                 type="button"
                 class="row-action-btn"
                 :title="t('workbench.historySaveToCollection')"
@@ -2325,28 +2388,9 @@ onBeforeUnmount(() => {
       :class="{ 'is-tree-dragging': isDraggingActive }"
       @scroll.passive="closeAllRowMenus"
     >
-      <!-- No workspace open -->
-      <div v-if="!workspace.activeWorkspaceId" class="sm-empty-state">
-        <FolderOpen :size="26" class="empty-icon" />
-        <p class="empty-text">{{ t('tree.noWorkspaceSelected') }}</p>
-        <div v-if="sidebarError" class="sm-alert sm-alert--danger" role="alert">
-          <span>{{ sidebarError }}</span>
-        </div>
-        <div class="empty-actions">
-          <button
-            type="button"
-            class="sm-btn sm-btn--primary sm-btn--sm"
-            @click="workbench.openCreateProjectModal()"
-          >
-            <Plus :size="13" />
-            <span>{{ t('workbench.workspaceCreate') }}</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Workspace has zero saved requests -->
+      <!-- Collection has zero saved requests -->
       <div
-        v-else-if="requests.activeRequests.length === 0 && requests.activeDirectories.length === 0"
+        v-if="requests.activeRequests.length === 0 && requests.activeDirectories.length === 0"
         class="sm-empty-state"
       >
         <Folder :size="26" class="empty-icon" />
@@ -2367,6 +2411,15 @@ onBeforeUnmount(() => {
           >
             <Zap :size="13" />
             <span>{{ t('workbench.quickRequest') }}</span>
+          </button>
+          <button
+            type="button"
+            class="sm-btn sm-btn--sm"
+            data-testid="sidebar-empty-import-btn"
+            @click="handleOpenImportCollection"
+          >
+            <ArrowDownToLine :size="13" />
+            <span>{{ t('workbench.importCollectionShort') }}</span>
           </button>
           <button
             v-if="workspace.activeApis.length > 0"
@@ -2584,6 +2637,7 @@ onBeforeUnmount(() => {
             :class="[
               {
                 'is-active': isRequestActive(row.request),
+                'is-dirty': isRequestDirty(row.request.id),
                 'is-dragging-source': isRowDraggingSource(row),
                 'is-menu-open': isRequestMenuOpen(row.request.id),
               },
@@ -2691,8 +2745,8 @@ onBeforeUnmount(() => {
           <div
             v-if="dirActionSubmenuOpen"
             ref="dirSubmenuRef"
+            v-popover-fit="{ placement: 'right-submenu', gap: 0 }"
             class="dir-menu-submenu-bridge"
-            :style="dirSubmenuStyle"
           >
             <div class="dir-menu-submenu" role="menu">
               <button
@@ -2740,6 +2794,28 @@ onBeforeUnmount(() => {
         <div class="dir-menu-divider" />
         <button
           type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="dir-menu-import-btn"
+          @click="handleImportIntoDir(dirActionMenu.dirPath, dirActionMenu.isRoot)"
+        >
+          <ArrowDownToLine :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.importIntoDirectory') }}</span>
+        </button>
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="dir-menu-export-btn"
+          @click="handleExportDir(dirActionMenu.dirPath, dirActionMenu.isRoot)"
+        >
+          <ArrowUpFromLine :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.exportDirectory') }}</span>
+        </button>
+
+        <div class="dir-menu-divider" />
+        <button
+          type="button"
           class="dir-menu-item dir-menu-item--danger"
           role="menuitem"
           data-testid="dir-menu-delete-btn"
@@ -2781,6 +2857,18 @@ onBeforeUnmount(() => {
         >
           <Copy :size="13" class="dir-menu-icon" />
           <span class="dir-menu-label">{{ t('workbench.duplicate') }}</span>
+        </button>
+
+        <div class="dir-menu-divider" />
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="req-menu-export-btn"
+          @click="handleExportRequest(requestActionMenu.request)"
+        >
+          <ArrowUpFromLine :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.exportRequest') }}</span>
         </button>
 
         <div class="dir-menu-divider" />
@@ -2857,30 +2945,6 @@ onBeforeUnmount(() => {
   bottom: 0;
 }
 
-.parse-error-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 10px;
-  border: none;
-  border-bottom: 1px solid var(--sm-wb-danger-border);
-  background: var(--sm-wb-danger-soft);
-  color: var(--sm-wb-danger);
-  font-size: 12px;
-  font-weight: 600;
-  text-align: left;
-  transition: background var(--sm-wb-ease);
-}
-
-.parse-error-banner:hover {
-  background: var(--sm-wb-hover);
-}
-
-.parse-error-icon {
-  flex-shrink: 0;
-}
-
 .sidebar-header {
   display: flex;
   flex-direction: column;
@@ -2906,14 +2970,25 @@ onBeforeUnmount(() => {
 }
 
 .sidebar-dirty-pill {
+  display: inline-flex;
+  align-items: center;
   padding: 1px 6px;
   border-radius: var(--sm-wb-radius-pill);
   background: var(--sm-wb-warning-soft);
   border: 1px solid var(--sm-wb-warning-border);
   color: var(--sm-wb-warning);
+  font-family: inherit;
   font-size: 10px;
   font-weight: 600;
+  line-height: 1.3;
   flex-shrink: 0;
+  cursor: pointer;
+  transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease), color var(--sm-wb-ease);
+}
+
+.sidebar-dirty-pill:hover {
+  background: var(--sm-wb-warning-border);
+  color: var(--sm-wb-text);
 }
 
 .search-action-row {
@@ -3160,12 +3235,23 @@ onBeforeUnmount(() => {
   position: relative;
 }
 
+.create-menu-divider {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--sm-wb-border);
+}
+
 .new-api-submenu-bridge {
   position: absolute;
   top: -4px;
   left: 100%;
   padding-left: 6px;
   z-index: var(--sm-wb-z-popover);
+}
+
+.new-api-submenu-bridge[data-popover-flip-x='true'] {
+  padding-left: 0;
+  padding-right: 6px;
 }
 
 .new-api-submenu {
@@ -3395,6 +3481,7 @@ onBeforeUnmount(() => {
 }
 
 .api-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -3403,6 +3490,18 @@ onBeforeUnmount(() => {
   cursor: pointer;
   border: 1px solid transparent;
   transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease);
+}
+
+.api-row.is-dirty::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--sm-wb-warning);
+  pointer-events: none;
 }
 
 .api-row:hover,
@@ -3421,6 +3520,7 @@ onBeforeUnmount(() => {
 }
 
 .api-row-name {
+  min-width: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--sm-wb-text);
@@ -3625,6 +3725,11 @@ body.sm-tree-dragging-active * {
   left: 100%;
   padding-left: 6px;
   z-index: calc(var(--sm-z-menubar) + 5);
+}
+
+.dir-menu-submenu-bridge[data-popover-flip-x='true'] {
+  padding-left: 0;
+  padding-right: 6px;
 }
 
 .dir-menu-submenu {

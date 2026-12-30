@@ -57,6 +57,7 @@ import CaptureRewriteRulesModal from './CaptureRewriteRulesModal.vue'
 import CaptureThrottlePopover from './CaptureThrottlePopover.vue'
 import SmSelect from '../common/SmSelect.vue'
 import { hostClient } from '../../services/hostClient.ts'
+import type { RichTooltipMetaItem, RichTooltipPayload, RichTooltipTone } from '../../utils/globalTooltip.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -71,6 +72,30 @@ import type {
   ProtocolKind,
 } from '../../types/host.ts'
 import { openCaptureEntryInApiCaller } from '../../utils/apiCallerLaunch.ts'
+import {
+  executeCopyTerminalProxyCmd,
+  executeLaunchCaptureBrowser,
+  executeLaunchCaptureTerminal,
+  executeRecheckCaTrust,
+  executeRedetectUpstream,
+  executeStartAndEnableSystemProxy,
+  executeSwitchUpstreamToDirect,
+} from '../../utils/captureActions.ts'
+import { notifyUndoableCaptureAction } from '../../utils/undoNotifications.ts'
+import {
+  clampCaptureColumnWidth,
+  clampCaptureHorizontalSplit,
+  clampCaptureTreeWidth,
+  clampCaptureVerticalSplit,
+  computeCustomTableMinWidth,
+  createDefaultCaptureLayoutSizes,
+  hasAnyCustomCaptureLayoutSize,
+  readPersistedCaptureLayoutSizes,
+  writePersistedCaptureLayoutSizes,
+  type CaptureLayoutSizes,
+  type CaptureResizableColumnKey,
+  type CaptureTableBreakpoint,
+} from '../../utils/captureLayout.ts'
 import {
   computeApiKey,
   createDefaultApiSpec,
@@ -148,10 +173,38 @@ const throttlePopoverOpen = ref(false)
 const hasActiveColorFilter = computed(
   () => capture.filter.colors.length > 0 || capture.filter.onlyMarked,
 )
+const MAX_REPLAY_COUNT = 10000
+const MAX_REPLAY_CONCURRENCY = 256
 const replayCount = ref(5)
 const replayConcurrency = ref(1)
 const replayIntervalMs = ref(0)
+const replayPerWorker = ref(false)
 const replaySkipBp = ref(true)
+
+const replayConcurrencyClamped = computed(() =>
+  Math.min(MAX_REPLAY_CONCURRENCY, Math.max(1, Math.round(Number(replayConcurrency.value) || 1))),
+)
+const replayCountMaxForMode = computed(() =>
+  replayPerWorker.value
+    ? Math.max(1, Math.floor(MAX_REPLAY_COUNT / replayConcurrencyClamped.value))
+    : MAX_REPLAY_COUNT,
+)
+const replayRawCount = computed(() =>
+  Math.max(1, Math.round(Number(replayCount.value) || 1)),
+)
+const replayPlannedTotal = computed(() =>
+  replayPerWorker.value
+    ? replayRawCount.value * replayConcurrencyClamped.value
+    : replayRawCount.value,
+)
+const replayTotalTooLarge = computed(() => replayPlannedTotal.value > MAX_REPLAY_COUNT)
+watch(
+  () => capture.settings.replay_skip_breakpoints,
+  (val) => {
+    replaySkipBp.value = val
+  },
+  { immediate: true },
+)
 const treeFilter = ref('')
 const needWorkspaceModalOpen = ref(false)
 
@@ -179,21 +232,9 @@ const contextMenu = ref<ContextMenuState | null>(null)
 const contextMenuRef = ref<HTMLElement | null>(null)
 
 const nowTickMs = ref(Date.now())
-let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let pendingTickTimer: ReturnType<typeof setInterval> | null = null
 let resizeObserver: ResizeObserver | null = null
 let lastSeenInterceptIds = new Set<string>()
-
-watch(
-  () => capture.notice,
-  (val) => {
-    if (!val) return
-    if (noticeTimer) clearTimeout(noticeTimer)
-    noticeTimer = setTimeout(() => {
-      capture.clearNotice()
-    }, 3200)
-  },
-)
 
 watch(
   () => capture.settings.port,
@@ -293,6 +334,70 @@ function rowEndpointBpBadge(row: CaptureEntrySummary): string {
   if (map.size === 0) return ''
   const key = `${row.method.trim().toUpperCase()}|${buildEndpointBreakpointPattern(row).toLowerCase()}`
   return map.get(key) ?? ''
+}
+
+function rowEndpointBpTip(row: CaptureEntrySummary): string {
+  const badge = rowEndpointBpBadge(row)
+  if (!badge) return ''
+  if (badge === t('capture.table.epBothBadge')) return t('capture.table.epBothBadgeTip')
+  if (badge === t('capture.table.epReqBadge')) return t('capture.table.epReqBadgeTip')
+  if (badge === t('capture.table.epRespBadge')) return t('capture.table.epRespBadgeTip')
+  return ''
+}
+
+function captureMethodTone(method: string): RichTooltipTone {
+  const upper = method.trim().toUpperCase()
+  if (upper === 'GET') return 'get'
+  if (upper === 'POST') return 'post'
+  if (upper === 'PUT') return 'put'
+  if (upper === 'PATCH') return 'patch'
+  if (upper === 'DELETE') return 'delete'
+  return 'neutral'
+}
+
+function captureRowTooltip(row: CaptureEntrySummary): RichTooltipPayload {
+  const statusVal =
+    row.intercepted_phase && row.status_code === null
+      ? t('capture.table.holdStatus')
+      : row.status_code !== null
+        ? String(row.status_code)
+        : t('capture.table.errorStatus')
+  const statusTone: RichTooltipMetaItem['tone'] =
+    row.intercepted_phase && row.status_code === null
+      ? 'warning'
+      : row.status_code === null || row.status_code >= 500
+        ? 'danger'
+        : row.status_code >= 400
+          ? 'warning'
+          : row.status_code >= 200 && row.status_code < 300
+            ? 'success'
+            : 'default'
+  const pathWithQuery = `${row.path || '/'}${row.query_string ? `?${row.query_string}` : ''}`
+  const sizeMeta: RichTooltipMetaItem = row.resp_truncated
+    ? {
+        label: t('notifications.richTip.size'),
+        value: `${formatBytesCompact(row.response_size)} · ${t('capture.table.truncatedBadge')}`,
+        mono: true,
+        tone: 'warning',
+      }
+    : { label: t('notifications.richTip.size'), value: formatBytesCompact(row.response_size), mono: true }
+  const meta: RichTooltipMetaItem[] = [
+    { label: t('notifications.richTip.status'), value: statusVal, mono: true, tone: statusTone },
+    { label: t('notifications.richTip.latency'), value: formatDurationMs(row.duration_ms), mono: true },
+    sizeMeta,
+    { label: t('notifications.richTip.type'), value: row.resource_type, mono: true },
+    { label: t('notifications.richTip.app'), value: rowAppLabel(row) },
+    { label: t('notifications.richTip.time'), value: formatStartTime(row.started_at_ms), mono: true },
+  ]
+  return {
+    badge: row.method.toUpperCase(),
+    badgeTone: captureMethodTone(row.method),
+    prefix: row.host,
+    title: pathWithQuery,
+    subtitle: buildCaptureFullUrl(row),
+    subtitleMono: true,
+    meta,
+  }
 }
 
 function pendingCountdownSecs(item: PendingIntercept): number {
@@ -741,10 +846,10 @@ async function handleDeleteEntriesByApps(appKeys: string[]): Promise<void> {
     return
   }
   if (removed > 0) {
-    capture.setNotice(
-      'success',
-      t('capture.toast.deletedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
-    )
+    notifyUndoableCaptureAction(t, {
+      title: t('capture.toast.deletedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
   }
 }
 
@@ -1000,12 +1105,7 @@ async function handleToggleSystemProxy(): Promise<void> {
 }
 
 async function handleStartAndEnableSystemProxy(): Promise<void> {
-  const ok = await capture.setSystemProxy(true)
-  if (!ok && capture.lastError) {
-    capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
-    return
-  }
-  capture.setNotice('success', t('capture.toast.sysProxyEnabled'))
+  await executeStartAndEnableSystemProxy(t)
 }
 
 async function handleToggleHttpsDecryptMode(): Promise<void> {
@@ -1041,62 +1141,27 @@ async function handleToggleCaptureLoopback(): Promise<void> {
 }
 
 async function handleCopyTerminalProxyCmd(): Promise<void> {
-  const proxyUrl = `http://${capture.status.bind_host}:${capture.status.port}`
-  const cmd = `export HTTP_PROXY=${proxyUrl} HTTPS_PROXY=${proxyUrl} http_proxy=${proxyUrl} https_proxy=${proxyUrl}`
-  await copyText(cmd, 'capture.toast.envCmdCopied')
+  await executeCopyTerminalProxyCmd(t)
 }
 
 async function handleLaunchCaptureBrowser(): Promise<void> {
-  const name = await capture.launchCaptureBrowser()
-  if (!name && capture.lastError) {
-    capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
-    return
-  }
-  capture.setNotice('success', t('capture.toast.browserLaunched', { name: name ?? 'Browser' }))
+  await executeLaunchCaptureBrowser(t)
 }
 
 async function handleLaunchCaptureTerminal(): Promise<void> {
-  const name = await capture.launchCaptureTerminal()
-  if (!name && capture.lastError) {
-    capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
-    return
-  }
-  capture.setNotice('success', t('capture.toast.terminalLaunched', { name: name ?? 'Terminal' }))
+  await executeLaunchCaptureTerminal(t)
 }
 
 async function handleRecheckCaTrust(): Promise<void> {
-  await capture.checkCaTrust()
+  await executeRecheckCaTrust(t)
 }
 
 async function handleSwitchUpstreamToDirect(): Promise<void> {
-  const ok = await capture.switchUpstreamToDirect()
-  if (!ok && capture.lastError) {
-    capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
-    return
-  }
-  capture.setNotice('success', t('capture.toast.switchedToDirect'))
+  await executeSwitchUpstreamToDirect(t)
 }
 
 async function handleRedetectUpstream(): Promise<void> {
-  const found = await capture.detectUpstreamProxy()
-  if (capture.lastError) {
-    capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
-    return
-  }
-  if (!found) {
-    capture.setNotice('success', t('capture.toast.upstreamClearedDirect'))
-    return
-  }
-  try {
-    const probe = await capture.probeUpstreamProxy(null)
-    if (probe.reachable) {
-      capture.setNotice('success', t('capture.sysProxy.detectedUpstream', { proxy: found }))
-    } else {
-      capture.setNotice('warning', t('capture.toast.upstreamStillUnreachable', { proxy: found }))
-    }
-  } catch (err: unknown) {
-    capture.setNotice('warning', formatHostError(err, workbench.locale))
-  }
+  await executeRedetectUpstream(t)
 }
 
 async function handleSelectRow(entry: CaptureEntrySummary): Promise<void> {
@@ -1175,12 +1240,14 @@ async function handleClearAll(): Promise<void> {
   treeFilter.value = ''
   scrollTop.value = 0
   if (listScrollRef.value) listScrollRef.value.scrollTop = 0
-  capture.setNotice(
-    'success',
-    removed > 0
-      ? t('capture.toast.clearedCountUndoable', { n: removed, shortcut: formatShortcut('Z') })
-      : t('capture.toast.clearedCount', { n: 0 }),
-  )
+  if (removed > 0) {
+    notifyUndoableCaptureAction(t, {
+      title: t('capture.toast.clearedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
+  } else {
+    capture.setNotice('success', t('capture.toast.clearedCount', { n: 0 }))
+  }
 }
 
 async function handleExportHar(redact: boolean): Promise<void> {
@@ -1192,7 +1259,7 @@ async function handleExportHar(redact: boolean): Promise<void> {
     }
     return
   }
-  downloadTextFile('simmock-capture.har', har)
+  downloadTextFile('mengdeck-capture.har', har)
   capture.setNotice('success', t('capture.toast.harExported'))
 }
 
@@ -1204,7 +1271,7 @@ async function handleExportIdsHar(ids: string[]): Promise<void> {
     }
     return
   }
-  downloadTextFile('simmock-capture-selected.har', har)
+  downloadTextFile('mengdeck-capture-selected.har', har)
   capture.setNotice('success', t('capture.toast.harExported'))
 }
 
@@ -1252,7 +1319,7 @@ async function handleReplayOnce(entryId?: string): Promise<void> {
   replayMenuOpen.value = false
   const targetId = entryId ?? activeDetail.value?.summary.id
   if (!targetId) return
-  const res = await capture.replayEntry(targetId)
+  const res = await capture.replayEntry(targetId, replaySkipBp.value)
   if (res) {
     capture.setNotice('success', t('capture.toast.replayCompleted', { status: res.summary.status_code ?? 'ERR' }))
   } else if (capture.lastError) {
@@ -1262,16 +1329,17 @@ async function handleReplayOnce(entryId?: string): Promise<void> {
 
 async function handleRunAdvancedReplay(): Promise<void> {
   const targetId = activeDetail.value?.summary.id
-  if (!targetId) return
+  if (!targetId || replayTotalTooLarge.value) return
+  replayMenuOpen.value = false
   const report = await capture.replayAdvanced({
     entry_id: targetId,
-    count: Math.min(100, Math.max(1, Math.round(replayCount.value || 1))),
-    concurrency: Math.min(10, Math.max(1, Math.round(replayConcurrency.value || 1))),
+    count: replayRawCount.value,
+    concurrency: replayConcurrencyClamped.value,
     interval_ms: Math.min(10000, Math.max(0, Math.round(replayIntervalMs.value || 0))),
     skip_breakpoints: replaySkipBp.value,
+    per_worker: replayPerWorker.value,
   })
   if (report) {
-    replayMenuOpen.value = false
     capture.setNotice(
       'success',
       t('capture.replay.reportSummary', {
@@ -1292,10 +1360,6 @@ async function handleRunAdvancedReplay(): Promise<void> {
 async function handleSaveAsRequest(entryId?: string): Promise<void> {
   const d = await ensureEntryDetail(entryId)
   if (!d) return
-  if (!workspace.activeWorkspaceId) {
-    needWorkspaceModalOpen.value = true
-    return
-  }
   const proto: ProtocolKind =
     d.summary.resource_type === 'sse'
       ? 'sse'
@@ -1652,12 +1716,13 @@ function handleBatchMarkHosts(hosts: string[], color: CaptureColorMark | null): 
   const affected = capture.setHostsColor(hosts, nextColor)
   closeMenus()
   if (affected > 0) {
-    capture.setNotice(
-      'success',
-      nextColor === null
-        ? t('capture.toast.batchHostsMarksCleared', { n: affected, shortcut: formatShortcut('Z') })
-        : t('capture.toast.batchHostsMarked', { n: affected, shortcut: formatShortcut('Z') }),
-    )
+    notifyUndoableCaptureAction(t, {
+      title:
+        nextColor === null
+          ? t('capture.toast.batchHostsMarksCleared', { n: affected, shortcut: formatShortcut('Z') })
+          : t('capture.toast.batchHostsMarked', { n: affected, shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
   }
 }
 
@@ -1681,10 +1746,10 @@ async function handleDeleteEntriesByHosts(hosts: string[]): Promise<void> {
     return
   }
   if (removed > 0) {
-    capture.setNotice(
-      'success',
-      t('capture.toast.deletedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
-    )
+    notifyUndoableCaptureAction(t, {
+      title: t('capture.toast.deletedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
   }
 }
 
@@ -1728,12 +1793,13 @@ function handleBatchMarkEntries(ids: string[], color: CaptureColorMark | null): 
   const affected = capture.setEntriesColor(ids, nextColor)
   closeMenus()
   if (affected > 0) {
-    capture.setNotice(
-      'success',
-      nextColor === null
-        ? t('capture.toast.batchMarksCleared', { n: affected, shortcut: formatShortcut('Z') })
-        : t('capture.toast.batchMarkedCount', { n: affected, shortcut: formatShortcut('Z') }),
-    )
+    notifyUndoableCaptureAction(t, {
+      title:
+        nextColor === null
+          ? t('capture.toast.batchMarksCleared', { n: affected, shortcut: formatShortcut('Z') })
+          : t('capture.toast.batchMarkedCount', { n: affected, shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
   }
 }
 
@@ -1749,10 +1815,10 @@ async function handleDeleteEntries(ids: string[]): Promise<void> {
     return
   }
   if (removed > 0) {
-    capture.setNotice(
-      'success',
-      t('capture.toast.deletedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
-    )
+    notifyUndoableCaptureAction(t, {
+      title: t('capture.toast.deletedCountUndoable', { n: removed, shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
   }
 }
 
@@ -1760,10 +1826,10 @@ function handleClearAllColorMarks(): void {
   const cleared = capture.clearAllColorMarks()
   closeMenus()
   if (cleared > 0) {
-    capture.setNotice(
-      'success',
-      t('capture.toast.allMarksCleared', { shortcut: formatShortcut('Z') }),
-    )
+    notifyUndoableCaptureAction(t, {
+      title: t('capture.toast.allMarksCleared', { shortcut: formatShortcut('Z') }),
+      expectedRevision: capture.undoRevision,
+    })
   }
 }
 
@@ -2160,12 +2226,208 @@ onMounted(() => {
   window.addEventListener('resize', repositionContextMenu)
   window.addEventListener('blur', closeMenus)
   window.addEventListener('contextmenu', handleWindowContextMenuCapture, true)
+  if (captureShellRef.value) {
+    shellWidth.value = captureShellRef.value.clientWidth || 1280
+    if (typeof ResizeObserver !== 'undefined') {
+      shellResizeObserver = new ResizeObserver(() => {
+        if (captureShellRef.value) {
+          shellWidth.value = captureShellRef.value.clientWidth || 1280
+        }
+      })
+      shellResizeObserver.observe(captureShellRef.value)
+    }
+  }
 })
 
 const TREE_ANIMATION_FALLBACK_MS = 300
 const TREE_REDUCED_FALLBACK_MS = 140
 const treeAnimating = ref(false)
 let treeAnimTimer: ReturnType<typeof setTimeout> | null = null
+
+const captureShellRef = ref<HTMLElement | null>(null)
+const shellWidth = ref(1280)
+let shellResizeObserver: ResizeObserver | null = null
+
+const layoutSizes = ref<CaptureLayoutSizes>(readPersistedCaptureLayoutSizes())
+const draggingTarget = ref<'tree' | 'split' | CaptureResizableColumnKey | null>(null)
+let stopActiveResizeDrag: (() => void) | null = null
+
+const tableBreakpoint = computed<CaptureTableBreakpoint>(() => {
+  if (shellWidth.value <= 880) return 'narrow'
+  if (shellWidth.value <= 1199) return 'mid'
+  return 'wide'
+})
+const isNarrowStacked = computed(() => tableBreakpoint.value === 'narrow')
+
+const hasCustomTreeWidth = computed(() => layoutSizes.value.treeWidth !== null)
+const hasCustomHorizontalSplit = computed(() => layoutSizes.value.horizontalSplitRatio !== null)
+const hasCustomVerticalSplit = computed(() => layoutSizes.value.verticalSplitRatio !== null)
+const hasCustomColumns = computed(() => Object.keys(layoutSizes.value.columns).length > 0)
+const hasCustomLayoutSizes = computed(() => hasAnyCustomCaptureLayoutSize(layoutSizes.value))
+
+const capMainResizeStyle = computed<Record<string, string> | undefined>(() => {
+  const style: Record<string, string> = {}
+  if (layoutSizes.value.treeWidth !== null) {
+    style['--cap-tree-width'] = `${layoutSizes.value.treeWidth}px`
+  }
+  if (layoutSizes.value.horizontalSplitRatio !== null) {
+    const r = layoutSizes.value.horizontalSplitRatio
+    style['--cap-h-table-fr'] = `${r}fr`
+    style['--cap-h-insp-fr'] = `${Number((1 - r).toFixed(4))}fr`
+  }
+  if (layoutSizes.value.verticalSplitRatio !== null) {
+    const r = layoutSizes.value.verticalSplitRatio
+    style['--cap-v-table-fr'] = `${r}fr`
+    style['--cap-v-insp-fr'] = `${Number((1 - r).toFixed(4))}fr`
+  }
+  return Object.keys(style).length > 0 ? style : undefined
+})
+
+const capTableResizeStyle = computed<Record<string, string> | undefined>(() => {
+  if (!hasCustomColumns.value) return undefined
+  const style: Record<string, string> = {
+    '--cap-table-min-width': `${computeCustomTableMinWidth(layoutSizes.value.columns, tableBreakpoint.value)}px`,
+  }
+  for (const [col, px] of Object.entries(layoutSizes.value.columns)) {
+    if (typeof px === 'number' && Number.isFinite(px)) {
+      style[`--cap-col-${col}`] = `${px}px`
+    }
+  }
+  return style
+})
+
+function persistLayoutSizes(): void {
+  writePersistedCaptureLayoutSizes(layoutSizes.value)
+}
+
+function beginResizeDrag(
+  target: 'tree' | 'split' | CaptureResizableColumnKey,
+  cursor: 'col-resize' | 'row-resize',
+  onMove: (ev: MouseEvent) => void,
+): void {
+  stopActiveResizeDrag?.()
+  draggingTarget.value = target
+  const prevUserSelect = document.body.style.userSelect
+  const prevCursor = document.body.style.cursor
+  document.body.style.userSelect = 'none'
+  document.body.style.cursor = cursor
+
+  const cleanup = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    window.removeEventListener('blur', onUp)
+    document.body.style.userSelect = prevUserSelect
+    document.body.style.cursor = prevCursor
+    draggingTarget.value = null
+    if (stopActiveResizeDrag === cleanup) {
+      stopActiveResizeDrag = null
+    }
+  }
+
+  const onUp = () => {
+    cleanup()
+    persistLayoutSizes()
+  }
+
+  stopActiveResizeDrag = cleanup
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  window.addEventListener('blur', onUp)
+}
+
+function startTreeResize(event: MouseEvent): void {
+  if (event.button !== 0) return
+  event.preventDefault()
+  const startX = event.clientX
+  const startWidth = treeSlotRef.value?.getBoundingClientRect().width ?? 204
+  beginResizeDrag('tree', 'col-resize', (ev) => {
+    layoutSizes.value = {
+      ...layoutSizes.value,
+      treeWidth: clampCaptureTreeWidth(startWidth + (ev.clientX - startX)),
+    }
+  })
+}
+
+function resetTreeWidth(): void {
+  if (layoutSizes.value.treeWidth === null) return
+  layoutSizes.value = { ...layoutSizes.value, treeWidth: null }
+  persistLayoutSizes()
+}
+
+function startSplitResize(event: MouseEvent): void {
+  if (event.button !== 0) return
+  const mainEl = capMainRef.value
+  if (!mainEl) return
+  event.preventDefault()
+  const vertical = capture.splitLayout === 'vertical' || isNarrowStacked.value
+  if (vertical) {
+    beginResizeDrag('split', 'row-resize', (ev) => {
+      const rect = mainEl.getBoundingClientRect()
+      if (rect.height <= 0) return
+      layoutSizes.value = {
+        ...layoutSizes.value,
+        verticalSplitRatio: clampCaptureVerticalSplit((ev.clientY - rect.top) / rect.height),
+      }
+    })
+    return
+  }
+
+  beginResizeDrag('split', 'col-resize', (ev) => {
+    const rect = mainEl.getBoundingClientRect()
+    const treeW = capture.showDomainTree ? (treeSlotRef.value?.getBoundingClientRect().width ?? 0) : 0
+    const contentW = rect.width - treeW
+    if (contentW <= 0) return
+    layoutSizes.value = {
+      ...layoutSizes.value,
+      horizontalSplitRatio: clampCaptureHorizontalSplit((ev.clientX - rect.left - treeW) / contentW),
+    }
+  })
+}
+
+function resetActiveSplit(): void {
+  if (capture.splitLayout === 'vertical' || isNarrowStacked.value) {
+    if (layoutSizes.value.verticalSplitRatio === null) return
+    layoutSizes.value = { ...layoutSizes.value, verticalSplitRatio: null }
+  } else {
+    if (layoutSizes.value.horizontalSplitRatio === null) return
+    layoutSizes.value = { ...layoutSizes.value, horizontalSplitRatio: null }
+  }
+  persistLayoutSizes()
+}
+
+function startColumnResize(col: CaptureResizableColumnKey, event: MouseEvent): void {
+  if (event.button !== 0) return
+  const cellEl = (event.currentTarget as HTMLElement | null)?.parentElement
+  if (!cellEl) return
+  event.preventDefault()
+  const startX = event.clientX
+  const startWidth = cellEl.getBoundingClientRect().width
+  beginResizeDrag(col, 'col-resize', (ev) => {
+    const nextWidth = clampCaptureColumnWidth(col, startWidth + (ev.clientX - startX))
+    layoutSizes.value = {
+      ...layoutSizes.value,
+      columns: {
+        ...layoutSizes.value.columns,
+        [col]: nextWidth,
+      },
+    }
+  })
+}
+
+function resetColumnWidth(col: CaptureResizableColumnKey): void {
+  if (!(col in layoutSizes.value.columns)) return
+  const nextCols = { ...layoutSizes.value.columns }
+  delete nextCols[col]
+  layoutSizes.value = { ...layoutSizes.value, columns: nextCols }
+  persistLayoutSizes()
+}
+
+function handleResetLayoutSizes(): void {
+  stopActiveResizeDrag?.()
+  layoutSizes.value = createDefaultCaptureLayoutSizes()
+  persistLayoutSizes()
+  capture.setNotice('success', t('capture.layout.resetSizesDone'))
+}
 
 const capMainRef = ref<HTMLElement | null>(null)
 const treeSlotRef = ref<HTMLElement | null>(null)
@@ -2196,7 +2458,12 @@ function computeTargetInspectorSize(layout: 'horizontal' | 'vertical'): {
   const treeW = treeSlotRef.value?.getBoundingClientRect().width ?? 0
   const contentW = Math.max(0, mainW - treeW)
   if (layout === 'vertical') {
-    return { width: contentW, height: Math.max(200, mainH / 2) }
+    const vRatio = layoutSizes.value.verticalSplitRatio ?? 0.5
+    return { width: contentW, height: Math.max(120, mainH * (1 - vRatio)) }
+  }
+  const hRatio = layoutSizes.value.horizontalSplitRatio
+  if (hRatio !== null) {
+    return { width: Math.max(240, contentW * (1 - hRatio)), height: mainH }
   }
   return {
     width: contentW >= 900 ? contentW * 0.4 : 360,
@@ -2435,7 +2702,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', closeMenus)
   window.removeEventListener('contextmenu', handleWindowContextMenuCapture, true)
   resizeObserver?.disconnect()
-  if (noticeTimer) clearTimeout(noticeTimer)
+  shellResizeObserver?.disconnect()
+  shellResizeObserver = null
+  stopActiveResizeDrag?.()
   clearTreeAnimTimer()
   cancelInspectorAnimations()
   stopPendingTickTimer()
@@ -2443,33 +2712,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="capture-shell" data-testid="traffic-capture-workbench">
-    <!-- Leftover Crash Proxy Recovery Banner -->
-    <div v-if="capture.status.stale_proxy_snapshot" class="stale-banner" role="alert">
-      <div class="stale-copy">
-        <AlertTriangle :size="15" aria-hidden="true" />
-        <div class="stale-text">
-          <strong>{{ t('capture.sysProxy.staleBannerTitle') }}</strong>
-          <span>
-            {{
-              t('capture.sysProxy.staleBannerDesc', {
-                port: capture.status.stale_proxy_snapshot.captured_port,
-                scope: capture.status.stale_proxy_snapshot.service_or_scope,
-              })
-            }}
-          </span>
-        </div>
-      </div>
-      <div class="stale-actions">
-        <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" @click="capture.restoreStaleProxy()">
-          {{ t('capture.sysProxy.restoreNow') }}
-        </button>
-        <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="capture.dismissStaleProxy()">
-          {{ t('capture.sysProxy.dismissStale') }}
-        </button>
-      </div>
-    </div>
-
+  <section ref="captureShellRef" class="capture-shell" data-testid="traffic-capture-workbench">
     <!-- Layer 1: Primary Control Bar (2 structured rows) -->
     <header class="cap-toolbar">
       <div class="cap-toolbar-row">
@@ -2539,7 +2782,7 @@ onBeforeUnmount(() => {
             <span>:{{ capture.status.port }}</span>
             <ChevronDown :size="11" class="cap-chevron" aria-hidden="true" />
           </button>
-          <div v-if="portPopoverOpen" class="cap-popover" @click.stop>
+          <div v-if="portPopoverOpen" v-popover-fit class="cap-popover" @click.stop>
             <div class="popover-title">{{ t('capture.toolbar.portPopoverTitle') }}</div>
             <p class="popover-hint">{{ t('capture.toolbar.portPopoverHint') }}</p>
             <div class="popover-row">
@@ -2667,7 +2910,7 @@ onBeforeUnmount(() => {
             <span>{{ t('capture.toolbar.clientToolsBtn') }}</span>
             <ChevronDown :size="11" class="cap-chevron" aria-hidden="true" />
           </button>
-          <div v-if="clientToolsMenuOpen" class="cap-popover cap-popover--tools" @click.stop>
+          <div v-if="clientToolsMenuOpen" v-popover-fit class="cap-popover cap-popover--tools" @click.stop>
             <button
               type="button"
               class="menu-item menu-item--rich"
@@ -2727,7 +2970,7 @@ onBeforeUnmount(() => {
             <span>{{ t('capture.toolbar.harShort') }}</span>
             <ChevronDown :size="11" class="cap-chevron" aria-hidden="true" />
           </button>
-          <div v-if="harMenuOpen" class="cap-popover cap-popover--right" @click.stop>
+          <div v-if="harMenuOpen" v-popover-fit="'right'" class="cap-popover cap-popover--right" @click.stop>
             <button type="button" class="menu-item" @click="handleExportHar(true)">
               {{ t('capture.toolbar.exportHar') }}
             </button>
@@ -2957,6 +3200,7 @@ onBeforeUnmount(() => {
 
         <div
           v-if="colorFilterMenuOpen"
+          v-popover-fit
           class="cap-popover color-filter-popover"
           @click.stop
         >
@@ -3079,10 +3323,10 @@ onBeforeUnmount(() => {
         >
           <span>{{ t('capture.filter.hiddenHostsBtn', { n: hiddenHosts.length }) }}</span>
         </button>
-        <div v-if="hiddenHostsMenuOpen" class="cap-popover cap-popover--wide" @click.stop>
+        <div v-if="hiddenHostsMenuOpen" v-popover-fit="'right'" class="cap-popover cap-popover--wide" @click.stop>
           <div class="popover-title">{{ t('capture.filter.hiddenHostsTitle') }}</div>
           <div v-for="host in hiddenHosts" :key="host" class="hidden-host-row">
-            <span class="sm-mono truncate">{{ host }}</span>
+            <span class="hidden-host-label sm-mono truncate" :title="host">{{ host }}</span>
             <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="handleUnhideHost(host)">
               {{ t('capture.filter.unhideBtn') }}
             </button>
@@ -3105,10 +3349,10 @@ onBeforeUnmount(() => {
         >
           <span>{{ t('capture.filter.hiddenAppsBtn', { n: hiddenApps.length }) }}</span>
         </button>
-        <div v-if="hiddenAppsMenuOpen" class="cap-popover cap-popover--wide" @click.stop>
+        <div v-if="hiddenAppsMenuOpen" v-popover-fit="'right'" class="cap-popover cap-popover--wide" @click.stop>
           <div class="popover-title">{{ t('capture.filter.hiddenAppsTitle') }}</div>
           <div v-for="appKey in hiddenApps" :key="appKey" class="hidden-host-row">
-            <span class="sm-mono truncate">{{ appFocusLabel(appKey) }}</span>
+            <span class="hidden-host-label sm-mono truncate" :title="appFocusLabel(appKey)">{{ appFocusLabel(appKey) }}</span>
             <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="handleUnhideApp(appKey)">
               {{ t('capture.filter.unhideBtn') }}
             </button>
@@ -3120,10 +3364,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <span class="filter-count sm-tabular">
-        {{ t('capture.filter.matchCount', { shown: capture.filteredEntries.length, total: capture.entries.length }) }}
-      </span>
-
       <button
         type="button"
         class="cap-chip"
@@ -3133,191 +3373,10 @@ onBeforeUnmount(() => {
         <RotateCcw :size="12" aria-hidden="true" />
         <span>{{ t('capture.filter.reset') }}</span>
       </button>
-    </div>
 
-    <!-- Actionable Capture Readiness Banners -->
-    <div
-      v-if="capture.status.active_upstream_proxy && capture.status.upstream_proxy_error && !capture.upstreamErrorBannerDismissed"
-      class="guide-banner guide-banner--danger"
-      role="alert"
-      data-testid="capture-upstream-error-banner"
-    >
-      <div class="guide-copy">
-        <AlertTriangle :size="14" aria-hidden="true" />
-        <div class="guide-text">
-          <strong>
-            {{ t('capture.guide.upstreamErrorTitle', { proxy: capture.status.active_upstream_proxy }) }}
-          </strong>
-          <span>
-            {{ t('capture.guide.upstreamErrorDesc', { detail: capture.status.upstream_proxy_error }) }}
-          </span>
-        </div>
-      </div>
-      <div class="guide-actions">
-        <button
-          type="button"
-          class="sm-btn sm-btn--primary sm-btn--sm"
-          :disabled="capture.busy"
-          data-testid="capture-upstream-direct-btn"
-          @click="handleSwitchUpstreamToDirect"
-        >
-          <span>{{ t('capture.guide.switchDirectBtn') }}</span>
-        </button>
-        <button
-          v-if="capture.settings.upstream_proxy_mode !== 'manual'"
-          type="button"
-          class="sm-btn sm-btn--sm"
-          :disabled="capture.busy"
-          @click="handleRedetectUpstream"
-        >
-          <RotateCcw :size="12" aria-hidden="true" />
-          <span>{{ t('capture.guide.redetectUpstreamBtn') }}</span>
-        </button>
-        <button
-          type="button"
-          class="sm-btn sm-btn--sm"
-          @click="workbench.openSettingsModal('capture')"
-        >
-          <span>{{ t('capture.guide.openProxySettingsBtn') }}</span>
-        </button>
-        <button
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-          :aria-label="t('capture.guide.dismissBannerBtn')"
-          :title="t('capture.guide.dismissBannerBtn')"
-          @click="capture.dismissUpstreamErrorBanner()"
-        >
-          <X :size="12" aria-hidden="true" />
-        </button>
-      </div>
-    </div>
-
-    <div
-      v-if="capture.status.system_proxy_enabled && capture.status.sys_proxy_override_interface && !capture.tunBannerDismissed"
-      class="guide-banner guide-banner--warn"
-      role="alert"
-      data-testid="capture-tun-override-banner"
-    >
-      <div class="guide-copy">
-        <AlertTriangle :size="14" aria-hidden="true" />
-        <div class="guide-text">
-          <strong>
-            {{ t('capture.guide.tunOverrideTitle', { iface: capture.status.sys_proxy_override_interface }) }}
-          </strong>
-          <span>{{ t('capture.guide.tunOverrideDesc') }}</span>
-        </div>
-      </div>
-      <div class="guide-actions">
-        <button type="button" class="sm-btn sm-btn--sm" :disabled="capture.busy" @click="handleLaunchCaptureBrowser">
-          <ExternalLink :size="12" aria-hidden="true" />
-          <span>{{ t('capture.guide.launchBrowserNowBtn') }}</span>
-        </button>
-        <button type="button" class="sm-btn sm-btn--sm" :disabled="capture.busy" @click="handleLaunchCaptureTerminal">
-          <Terminal :size="12" aria-hidden="true" />
-          <span>{{ t('capture.guide.launchTerminalNowBtn') }}</span>
-        </button>
-        <button
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-          :aria-label="t('capture.guide.dismissBannerBtn')"
-          :title="t('capture.guide.dismissBannerBtn')"
-          data-testid="capture-tun-override-dismiss-btn"
-          @click="capture.dismissTunBanner()"
-        >
-          <X :size="12" aria-hidden="true" />
-        </button>
-      </div>
-    </div>
-
-    <div
-      v-if="capture.status.running && !capture.status.system_proxy_enabled && !capture.sysProxyOffBannerDismissed"
-      class="guide-banner guide-banner--info"
-      role="status"
-      data-testid="capture-sysproxy-off-banner"
-    >
-      <div class="guide-copy">
-        <Globe :size="13" aria-hidden="true" />
-        <div class="guide-text">
-          <strong>{{ t('capture.guide.sysProxyOffTitle', { host: capture.status.bind_host, port: capture.status.port }) }}</strong>
-          <span>{{ t('capture.guide.sysProxyOffDesc') }}</span>
-        </div>
-      </div>
-      <div class="guide-actions">
-        <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" :disabled="capture.busy" @click="handleStartAndEnableSystemProxy">
-          {{ t('capture.guide.enableSysProxyBtn') }}
-        </button>
-        <button type="button" class="sm-btn sm-btn--sm" :disabled="capture.busy" @click="handleLaunchCaptureBrowser">
-          {{ t('capture.guide.launchBrowserNowBtn') }}
-        </button>
-        <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="handleCopyTerminalProxyCmd">
-          {{ t('capture.guide.copyEnvBtn') }}
-        </button>
-        <button
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-          :aria-label="t('capture.guide.dismissBannerBtn')"
-          :title="t('capture.guide.dismissBannerBtn')"
-          data-testid="capture-sysproxy-off-dismiss-btn"
-          @click="capture.dismissSysProxyOffBanner()"
-        >
-          <X :size="12" aria-hidden="true" />
-        </button>
-      </div>
-    </div>
-
-    <div
-      v-if="capture.status.running && !capture.status.https_mitm_active && !capture.httpOnlyBannerDismissed"
-      class="guide-banner guide-banner--warn"
-      role="status"
-      data-testid="capture-http-only-banner"
-    >
-      <div class="guide-copy">
-        <ShieldAlert :size="13" aria-hidden="true" />
-        <div class="guide-text">
-          <strong>
-            {{
-              capture.settings.https_decrypt_mode === 'http_only'
-                ? t('capture.guide.httpOnlyManualTitle')
-                : t('capture.guide.httpOnlyTitle')
-            }}
-          </strong>
-          <span>
-            {{
-              capture.settings.https_decrypt_mode === 'http_only'
-                ? t('capture.guide.httpOnlyManualDesc')
-                : t('capture.guide.httpOnlyDesc')
-            }}
-          </span>
-        </div>
-      </div>
-      <div class="guide-actions">
-        <button
-          v-if="capture.settings.https_decrypt_mode !== 'http_only'"
-          type="button"
-          class="sm-btn sm-btn--sm"
-          @click="capture.certGuideOpen = true"
-        >
-          {{ t('capture.guide.openCertGuideBtn') }}
-        </button>
-        <button
-          v-if="capture.settings.https_decrypt_mode !== 'http_only'"
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--sm"
-          @click="handleRecheckCaTrust"
-        >
-          {{ t('capture.guide.recheckTrustBtn') }}
-        </button>
-        <button
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-          :aria-label="t('capture.guide.dismissBannerBtn')"
-          :title="t('capture.guide.dismissBannerBtn')"
-          data-testid="capture-http-only-dismiss-btn"
-          @click="capture.dismissHttpOnlyBanner()"
-        >
-          <X :size="12" aria-hidden="true" />
-        </button>
-      </div>
+      <span class="filter-count sm-tabular">
+        {{ t('capture.filter.matchCount', { shown: capture.filteredEntries.length, total: capture.entries.length }) }}
+      </span>
     </div>
 
     <!-- Empty Onboarding View -->
@@ -3388,6 +3447,11 @@ onBeforeUnmount(() => {
       ref="capMainRef"
       class="cap-main"
       :class="[`is-${capture.splitLayout}`, { 'is-tree-hidden': !capture.showDomainTree }]"
+      :style="capMainResizeStyle"
+      :data-custom-tree="hasCustomTreeWidth ? 'true' : undefined"
+      :data-custom-h-split="hasCustomHorizontalSplit ? 'true' : undefined"
+      :data-custom-v-split="hasCustomVerticalSplit ? 'true' : undefined"
+      :data-resizing="draggingTarget ? 'true' : undefined"
       :data-dock-stage="dockStage ?? undefined"
     >
       <div
@@ -3749,23 +3813,39 @@ onBeforeUnmount(() => {
         </template>
           </aside>
         </div>
+        <div
+          v-if="capture.showDomainTree && !dockAnimating"
+          class="sm-split-handle sm-split-handle--vertical cap-tree-resizer"
+          :class="{ 'is-dragging': draggingTarget === 'tree' }"
+          role="separator"
+          aria-orientation="vertical"
+          :title="t('capture.layout.resizeTreeTip')"
+          data-testid="capture-tree-resizer"
+          @mousedown="startTreeResize"
+          @dblclick.stop="resetTreeWidth"
+        />
       </div>
 
       <!-- Virtualized Traffic Table -->
-      <div class="cap-table-pane" @contextmenu="openBlankContextMenu">
+      <div
+        class="cap-table-pane"
+        :style="capTableResizeStyle"
+        :data-custom-cols="hasCustomColumns ? 'true' : undefined"
+        @contextmenu="openBlankContextMenu"
+      >
         <div ref="listScrollRef" class="cap-table-scroll sm-scroll" @scroll="onListScroll">
           <div class="cap-table-head">
             <span class="col-idx" :title="t('capture.table.colIndexTip')">{{ t('capture.table.colIndex') }}</span>
             <span class="col-sec" :title="t('capture.table.colSecurityTip')">{{ t('capture.table.colSecurity') }}</span>
             <span class="col-method">{{ t('capture.table.colMethod') }}</span>
             <span class="col-code">{{ t('capture.table.colStatus') }}</span>
-            <span class="col-app">{{ t('capture.table.colApp') }}</span>
-            <span class="col-host">{{ t('capture.table.colHost') }}</span>
-            <span class="col-path">{{ t('capture.table.colPath') }}</span>
-            <span class="col-type">{{ t('capture.table.colType') }}</span>
-            <span class="col-size">{{ t('capture.table.colSize') }}</span>
-            <span class="col-time">{{ t('capture.table.colTime') }}</span>
-            <span class="col-start">{{ t('capture.table.colStart') }}</span>
+            <span class="col-app">{{ t('capture.table.colApp') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'app' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-app" @mousedown.stop="startColumnResize('app', $event)" @dblclick.stop="resetColumnWidth('app')" /></span>
+            <span class="col-host">{{ t('capture.table.colHost') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'host' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-host" @mousedown.stop="startColumnResize('host', $event)" @dblclick.stop="resetColumnWidth('host')" /></span>
+            <span class="col-path">{{ t('capture.table.colPath') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'path' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-path" @mousedown.stop="startColumnResize('path', $event)" @dblclick.stop="resetColumnWidth('path')" /></span>
+            <span class="col-type">{{ t('capture.table.colType') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'type' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-type" @mousedown.stop="startColumnResize('type', $event)" @dblclick.stop="resetColumnWidth('type')" /></span>
+            <span class="col-size" :title="t('capture.table.colSizeTip')">{{ t('capture.table.colSize') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'size' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-size" @mousedown.stop="startColumnResize('size', $event)" @dblclick.stop="resetColumnWidth('size')" /></span>
+            <span class="col-time">{{ t('capture.table.colTime') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'time' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-time" @mousedown.stop="startColumnResize('time', $event)" @dblclick.stop="resetColumnWidth('time')" /></span>
+            <span class="col-start">{{ t('capture.table.colStart') }}<span class="col-resizer" :class="{ 'is-dragging': draggingTarget === 'start' }" :title="t('capture.layout.resizeColTip')" data-testid="capture-col-resizer-start" @mousedown.stop="startColumnResize('start', $event)" @dblclick.stop="resetColumnWidth('start')" /></span>
           </div>
 
           <div
@@ -3781,7 +3861,7 @@ onBeforeUnmount(() => {
             data-testid="capture-pending-row"
             @click="handleFocusPending(item.intercept_id)"
           >
-            <span class="col-idx sm-mono">
+            <span class="col-idx sm-mono" :title="t('capture.table.pendingRowTip')">
               <PauseCircle :size="12" class="pending-row-icon" aria-hidden="true" />
             </span>
             <span
@@ -3895,7 +3975,7 @@ onBeforeUnmount(() => {
                   <component :is="rowAppIcon(row)" :size="11" class="col-app-icon" aria-hidden="true" />
                   <span class="col-app-label truncate">{{ rowAppLabel(row) }}</span>
                 </span>
-                <span class="col-host sm-mono truncate" :title="row.host">
+                <span class="col-host sm-mono truncate" v-rich-tooltip="captureRowTooltip(row)">
                   <span
                     v-if="rowEffectiveColor(row)"
                     class="row-mark-dot"
@@ -3903,27 +3983,37 @@ onBeforeUnmount(() => {
                     aria-hidden="true"
                   />
                   {{ row.host }}
-                  <span v-if="row.is_replay" class="inline-tag">{{ t('capture.table.replayBadge') }}</span>
-                  <span v-if="rowEndpointBpBadge(row)" class="inline-tag inline-tag--bp">{{ rowEndpointBpBadge(row) }}</span>
+                  <span v-if="row.is_replay" class="inline-tag" :title="t('capture.table.replayBadgeTip')">{{ t('capture.table.replayBadge') }}</span>
+                  <span v-if="rowEndpointBpBadge(row)" class="inline-tag inline-tag--bp" :title="rowEndpointBpTip(row)">{{ rowEndpointBpBadge(row) }}</span>
                   <span v-if="row.matched_rule" class="inline-tag inline-tag--rule" :title="row.matched_rule">{{ t('capture.table.matchedRuleBadge') }}</span>
-                  <span v-if="(row.ws_frame_count ?? 0) > 0" class="inline-tag">{{ t('capture.table.wsFrameCountBadge', { n: row.ws_frame_count }) }}</span>
+                  <span v-if="(row.ws_frame_count ?? 0) > 0" class="inline-tag" :title="t('capture.table.wsFrameCountTip', { n: row.ws_frame_count })">{{ t('capture.table.wsFrameCountBadge', { n: row.ws_frame_count }) }}</span>
                 </span>
-                <span class="col-path sm-mono truncate" :title="buildCaptureFullUrl(row)">
+                <span class="col-path sm-mono truncate" v-rich-tooltip="captureRowTooltip(row)">
                   {{ row.path }}{{ row.query_string ? `?${row.query_string}` : '' }}
                 </span>
                 <span class="col-type sm-mono truncate">{{ row.resource_type }}</span>
-                <span class="col-size sm-mono">
+                <span
+                  class="col-size sm-mono"
+                  :title="row.tls_state !== 'tls_failed' && row.resp_truncated ? t('capture.table.truncatedTip') : undefined"
+                >
                   <button
                     v-if="row.tls_state === 'tls_failed'"
                     type="button"
                     class="bypass-inline-btn"
+                    :title="t('capture.table.bypassActionTip')"
                     @click.stop="handleBypassHost(row.host)"
                   >
                     {{ t('capture.table.bypassAction') }}
                   </button>
                   <template v-else>
-                    <Scissors v-if="row.resp_truncated" :size="10" class="trunc-icon" aria-hidden="true" />
-                    {{ formatBytesCompact(row.response_size) }}
+                    <span
+                      v-if="row.resp_truncated"
+                      class="trunc-icon-wrap"
+                      :title="t('capture.table.truncatedTip')"
+                    >
+                      <Scissors :size="11" class="trunc-icon" :aria-label="t('capture.table.truncatedBadge')" />
+                    </span>
+                    <span class="col-size-text">{{ formatBytesCompact(row.response_size) }}</span>
                   </template>
                 </span>
                 <span class="col-time sm-mono">{{ formatDurationMs(row.duration_ms) }}</span>
@@ -3941,6 +4031,26 @@ onBeforeUnmount(() => {
         :class="{ 'is-dock-animating': dockAnimating }"
         :style="dockInspectorStyle"
       >
+        <div
+          v-if="!dockAnimating"
+          class="sm-split-handle cap-insp-resizer"
+          :class="[
+            capture.splitLayout === 'vertical' || isNarrowStacked
+              ? 'sm-split-handle--horizontal cap-insp-resizer--top'
+              : 'sm-split-handle--vertical cap-insp-resizer--left',
+            { 'is-dragging': draggingTarget === 'split' },
+          ]"
+          role="separator"
+          :aria-orientation="capture.splitLayout === 'vertical' || isNarrowStacked ? 'horizontal' : 'vertical'"
+          :title="
+            capture.splitLayout === 'vertical' || isNarrowStacked
+              ? t('capture.layout.resizeSplitVerticalTip')
+              : t('capture.layout.resizeSplitHorizontalTip')
+          "
+          data-testid="capture-split-resizer"
+          @mousedown="startSplitResize"
+          @dblclick.stop="resetActiveSplit"
+        />
         <div class="cap-inspector-head" data-testid="capture-inspector-head">
           <span class="cap-inspector-title">
             {{
@@ -3951,21 +4061,16 @@ onBeforeUnmount(() => {
           </span>
           <div class="cap-inspector-head-actions">
             <button
-              v-if="activeDetail && !(showingBreakpointView && capture.activeIntercept)"
+              v-if="hasCustomLayoutSizes"
               type="button"
               class="cap-head-icon-btn"
-              :title="t('capture.inspector.copyCurl')"
-              :aria-label="t('capture.inspector.copyCurl')"
-              data-testid="capture-insp-copy-curl-btn"
-              @click="handleCopyCurl()"
+              :title="t('capture.layout.resetSizesTip')"
+              :aria-label="t('capture.layout.resetSizesTip')"
+              data-testid="capture-reset-layout-btn"
+              @click="handleResetLayoutSizes"
             >
-              <Copy :size="12" aria-hidden="true" />
+              <RotateCcw :size="12" aria-hidden="true" />
             </button>
-            <span
-              v-if="activeDetail && !(showingBreakpointView && capture.activeIntercept)"
-              class="cap-head-sep"
-              aria-hidden="true"
-            />
             <button
               type="button"
               class="cap-split-btn"
@@ -4027,30 +4132,52 @@ onBeforeUnmount(() => {
                 <span>{{ t('capture.inspector.replayMenu') }}</span>
                 <ChevronDown :size="11" class="cap-chevron" aria-hidden="true" />
               </button>
-              <div v-if="replayMenuOpen" class="cap-popover cap-popover--wide" @click.stop>
+              <div v-if="replayMenuOpen" v-popover-fit class="cap-popover cap-popover--wide" @click.stop>
                 <button type="button" class="menu-item" @click="handleReplayOnce()">
                   {{ t('capture.inspector.replayOnce') }}
                 </button>
                 <div class="popover-divider" />
                 <div class="popover-title">{{ t('capture.replay.advancedTitle') }}</div>
                 <label class="pop-field">
-                  <span>{{ t('capture.replay.countLabel') }}</span>
-                  <input v-model.number="replayCount" type="number" min="1" max="100" class="sm-input sm-mono pop-num" />
+                  <span>
+                    {{
+                      replayPerWorker
+                        ? t('capture.replay.roundsPerWorkerLabel', { max: replayCountMaxForMode })
+                        : t('capture.replay.countLabel')
+                    }}
+                  </span>
+                  <input v-model.number="replayCount" type="number" min="1" :max="replayCountMaxForMode" class="sm-input sm-mono pop-num" />
                 </label>
                 <label class="pop-field">
                   <span>{{ t('capture.replay.concurrencyLabel') }}</span>
-                  <input v-model.number="replayConcurrency" type="number" min="1" max="10" class="sm-input sm-mono pop-num" />
+                  <input v-model.number="replayConcurrency" type="number" min="1" :max="MAX_REPLAY_CONCURRENCY" class="sm-input sm-mono pop-num" />
                 </label>
                 <label class="pop-field">
                   <span>{{ t('capture.replay.intervalLabel') }}</span>
                   <input v-model.number="replayIntervalMs" type="number" min="0" max="10000" class="sm-input sm-mono pop-num" />
                 </label>
+                <label class="pop-check" :title="t('capture.replay.perWorkerTip')">
+                  <input v-model="replayPerWorker" type="checkbox" />
+                  <span>{{ t('capture.replay.perWorkerLabel') }}</span>
+                </label>
                 <label class="pop-check">
                   <input v-model="replaySkipBp" type="checkbox" />
                   <span>{{ t('capture.replay.skipBreakpointsLabel') }}</span>
                 </label>
-                <button type="button" class="sm-btn sm-btn--primary sm-btn--sm" :disabled="capture.busy" @click="handleRunAdvancedReplay">
-                  {{ capture.busy ? t('capture.replay.runningBtn') : t('capture.replay.startBtn') }}
+                <p v-if="replayTotalTooLarge" class="popover-error" role="alert">
+                  {{ t('capture.replay.totalExceedsLimit', { max: MAX_REPLAY_COUNT, total: replayPlannedTotal }) }}
+                </p>
+                <button
+                  type="button"
+                  class="sm-btn sm-btn--primary sm-btn--sm"
+                  :disabled="capture.busy || replayTotalTooLarge"
+                  @click="handleRunAdvancedReplay"
+                >
+                  {{
+                    capture.busy
+                      ? t('capture.replay.runningBtn')
+                      : t('capture.replay.startBtnWithTotal', { total: replayPlannedTotal })
+                  }}
                 </button>
               </div>
             </div>
@@ -4075,6 +4202,7 @@ onBeforeUnmount(() => {
               </button>
               <div
                 v-if="interceptMenuOpen"
+                v-popover-fit="'right'"
                 class="cap-popover cap-popover--right cap-popover--menu"
                 role="menu"
                 @click.stop
@@ -4137,6 +4265,7 @@ onBeforeUnmount(() => {
               </button>
               <div
                 v-if="moreActionsMenuOpen"
+                v-popover-fit="'right'"
                 class="cap-popover cap-popover--right cap-popover--menu"
                 role="menu"
                 @click.stop
@@ -4177,6 +4306,7 @@ onBeforeUnmount(() => {
                   type="button"
                   role="menuitem"
                   class="menu-item"
+                  data-testid="capture-insp-copy-curl-btn"
                   @click="moreActionsMenuOpen = false; handleCopyCurl()"
                 >
                   <Copy :size="13" aria-hidden="true" />
@@ -4814,7 +4944,7 @@ onBeforeUnmount(() => {
           <button type="button" class="menu-item" @click="handleWhitelistHost(contextMenu.host); closeMenus()">{{ t('capture.contextMenu.addWhitelistHost') }}</button>
           <button type="button" class="menu-item" @click="addBreakpointFor(`*${contextMenu.host}*`)">{{ t('capture.contextMenu.addBreakpointForHost') }}</button>
           <div class="popover-divider" />
-          <button type="button" class="menu-item menu-item--danger" @click="capture.deleteEntriesByHost(contextMenu.host); closeMenus()">{{ t('capture.contextMenu.deleteHostEntries') }}</button>
+          <button type="button" class="menu-item menu-item--danger" @click="handleDeleteEntriesByHosts([contextMenu.host])">{{ t('capture.contextMenu.deleteHostEntries') }}</button>
         </template>
 
         <template v-else-if="contextMenu.kind === 'app' && contextMenu.appKey && contextMenuIsMultiApp">
@@ -4931,11 +5061,6 @@ onBeforeUnmount(() => {
       </div>
     </Teleport>
 
-    <!-- Live Atomic Toast -->
-    <div v-if="capture.notice" class="cap-toast" :class="`toast--${capture.notice.tone}`" role="status" aria-atomic="true">
-      {{ capture.notice.text }}
-    </div>
-
     <CaptureBreakpointRulesModal />
     <CaptureRewriteRulesModal />
     <CaptureMobileQrModal />
@@ -4954,33 +5079,6 @@ onBeforeUnmount(() => {
   background: var(--sm-bg-canvas);
   container-type: inline-size;
   container-name: capture-shell;
-}
-
-.stale-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  background: var(--sm-warning-soft);
-  border-bottom: 1px solid var(--sm-warning-border);
-  color: var(--sm-warning);
-  font-size: 12px;
-  flex-shrink: 0;
-}
-
-.stale-copy,
-.stale-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.stale-text {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .cap-toolbar {
@@ -5162,6 +5260,12 @@ onBeforeUnmount(() => {
 }
 
 .cap-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 16px;
+  height: 16px;
   padding: 0 5px;
   border-radius: var(--sm-radius-pill);
   border: 1px solid var(--sm-border);
@@ -5169,6 +5273,9 @@ onBeforeUnmount(() => {
   color: var(--sm-text-secondary);
   font-size: 10px;
   font-weight: 600;
+  line-height: 1;
+  text-box-trim: none;
+  font-variant-numeric: tabular-nums;
 }
 
 .resume-all-btn {
@@ -5193,6 +5300,7 @@ onBeforeUnmount(() => {
   left: 0;
   z-index: var(--sm-z-popover);
   min-width: 240px;
+  max-width: min(360px, calc(100vw - 20px));
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -5356,7 +5464,7 @@ onBeforeUnmount(() => {
 }
 
 .pop-num {
-  width: 80px;
+  width: 88px;
   height: 24px;
 }
 
@@ -5451,6 +5559,7 @@ onBeforeUnmount(() => {
 }
 
 .filter-count {
+  margin-left: auto;
   min-width: 108px;
   text-align: right;
   flex-shrink: 0;
@@ -5533,82 +5642,6 @@ onBeforeUnmount(() => {
 .empty-step-actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.guide-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 12px;
-  font-size: 12px;
-  border-bottom: 1px solid var(--sm-border);
-  flex-shrink: 0;
-}
-
-.guide-banner--info {
-  background: var(--sm-bg-subtle);
-  box-shadow: inset 3px 0 0 var(--sm-primary);
-  color: var(--sm-text-primary);
-}
-
-.guide-banner--info .guide-copy > svg {
-  color: var(--sm-primary);
-  flex-shrink: 0;
-}
-
-.guide-banner--warn {
-  background: var(--sm-bg-subtle);
-  box-shadow: inset 3px 0 0 var(--sm-warning-dot);
-  color: var(--sm-text-primary);
-}
-
-.guide-banner--warn .guide-copy > svg {
-  color: var(--sm-warning-dot);
-  flex-shrink: 0;
-}
-
-.guide-banner--danger {
-  background: var(--sm-danger-soft);
-  border-bottom-color: var(--sm-danger-border);
-  box-shadow: inset 3px 0 0 var(--sm-danger-dot);
-  color: var(--sm-danger);
-}
-
-.guide-banner--danger .guide-copy > svg {
-  color: var(--sm-danger-dot);
-  flex-shrink: 0;
-}
-
-.guide-copy {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.guide-text {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-}
-
-.guide-text strong {
-  font-weight: 600;
-}
-
-.guide-text span {
-  font-size: 11.5px;
-  color: var(--sm-text-secondary);
-}
-
-.guide-actions {
-  display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
@@ -6082,7 +6115,7 @@ onBeforeUnmount(() => {
 }
 
 .cap-table-pane {
-  --cap-table-min-width: 844px;
+  --cap-table-min-width: 862px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -6101,7 +6134,7 @@ onBeforeUnmount(() => {
 .cap-table-head,
 .cap-row {
   display: grid;
-  grid-template-columns: 40px 24px 54px 54px 96px minmax(112px, 0.85fr) minmax(128px, 1.2fr) 76px 58px 62px 64px;
+  grid-template-columns: 40px 24px 54px 54px 96px minmax(112px, 0.85fr) minmax(128px, 1.2fr) 76px 76px 62px 64px;
   align-items: center;
   gap: 6px;
   padding: 0 8px;
@@ -6486,6 +6519,14 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.col-size {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  min-width: 0;
+}
+
 .col-sec,
 .col-method,
 .col-code {
@@ -6582,9 +6623,14 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+.trunc-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
 .trunc-icon {
   color: var(--sm-warning);
-  margin-right: 2px;
 }
 
 .table-empty,
@@ -6690,14 +6736,6 @@ onBeforeUnmount(() => {
   outline: none;
   border-color: var(--sm-primary);
   box-shadow: 0 0 0 2px var(--sm-primary-soft);
-}
-
-.cap-head-sep {
-  width: 1px;
-  height: 12px;
-  margin: 0 2px;
-  background: var(--sm-border);
-  flex-shrink: 0;
 }
 
 .cap-split-btn {
@@ -6814,16 +6852,21 @@ onBeforeUnmount(() => {
 }
 
 .insp-bp-badge {
-  min-width: 15px;
-  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 16px;
+  height: 16px;
   padding: 0 4px;
   border-radius: var(--sm-radius-pill);
   background: var(--sm-warning-soft);
   color: var(--sm-warning);
   font-size: 10px;
-  line-height: 15px;
-  text-align: center;
+  line-height: 1;
+  text-box-trim: none;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .cap-popover--menu {
@@ -7106,24 +7149,6 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-.cap-toast {
-  position: fixed;
-  right: 16px;
-  bottom: 36px;
-  z-index: var(--sm-z-toast);
-  padding: 7px 12px;
-  border-radius: var(--sm-radius-md);
-  border: 1px solid var(--sm-border);
-  background: var(--sm-bg-elevated);
-  box-shadow: var(--sm-shadow-popover);
-  font-size: 12px;
-  color: var(--sm-text-primary);
-}
-
-.toast--success { border-color: var(--sm-success-border); color: var(--sm-success); }
-.toast--warning { border-color: var(--sm-warning-border); color: var(--sm-warning); }
-.toast--danger { border-color: var(--sm-danger-border); color: var(--sm-danger); }
-
 .inline-tag--rule {
   border-color: var(--sm-primary);
   color: var(--sm-primary);
@@ -7135,8 +7160,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 2px 6px;
   font-size: 11px;
+}
+
+.hidden-host-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hidden-host-row > .sm-btn {
+  flex-shrink: 0;
 }
 
 .ws-frames-list {
@@ -7307,11 +7342,123 @@ onBeforeUnmount(() => {
     display: none;
   }
   .cap-table-pane {
-    --cap-table-min-width: 652px;
+    --cap-table-min-width: 670px;
   }
   .cap-table-head,
   .cap-row {
-    grid-template-columns: 40px 24px 54px 54px minmax(100px, 0.8fr) minmax(120px, 1.2fr) 76px 58px 62px;
+    grid-template-columns: 40px 24px 54px 54px minmax(100px, 0.8fr) minmax(120px, 1.2fr) 76px 76px 62px;
+  }
+}
+
+/* Custom draggable pane & column sizes (kept after invariant base blocks) */
+.cap-tree-slot,
+.cap-inspector:not(.is-dock-animating) {
+  position: relative;
+}
+
+.cap-main[data-custom-tree='true'] .cap-tree-slot:not(.is-collapsed),
+.cap-main[data-custom-tree='true'] .cap-tree-slot-inner,
+.cap-main[data-custom-tree='true'] .cap-tree {
+  width: var(--cap-tree-width, 204px);
+}
+
+.cap-main[data-resizing='true'] .cap-tree-slot {
+  transition: none !important;
+}
+
+.cap-main.is-horizontal[data-custom-h-split='true'] {
+  grid-template-columns: auto minmax(240px, var(--cap-h-table-fr)) minmax(240px, var(--cap-h-insp-fr));
+}
+
+.cap-main.is-vertical[data-custom-v-split='true'] {
+  grid-template-rows: minmax(120px, var(--cap-v-table-fr)) minmax(120px, var(--cap-v-insp-fr));
+}
+
+.cap-tree-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  margin: 0;
+}
+
+.cap-insp-resizer--top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  margin: 0;
+}
+
+.cap-insp-resizer--left {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 6px;
+  margin: 0;
+}
+
+.cap-table-head > span {
+  position: relative;
+}
+
+.col-resizer {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  right: -4px;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 3;
+}
+
+.cap-table-head > .col-start .col-resizer {
+  right: 0;
+  width: 5px;
+}
+
+.col-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: var(--sm-radius-pill);
+  background: transparent;
+  transition: background var(--sm-wb-ease);
+}
+
+.col-resizer:hover::after,
+.col-resizer.is-dragging::after {
+  background: var(--sm-primary);
+}
+
+@container capture-shell (max-width: 880px) {
+  .cap-main[data-custom-v-split='true'] {
+    grid-template-rows: minmax(120px, var(--cap-v-table-fr)) minmax(120px, var(--cap-v-insp-fr));
+  }
+  .cap-table-pane[data-custom-cols='true'] .cap-table-head,
+  .cap-table-pane[data-custom-cols='true'] .cap-row {
+    grid-template-columns: 44px 24px 54px 54px var(--cap-col-host, minmax(100px, 1fr)) var(--cap-col-path, minmax(110px, 1fr)) var(--cap-col-time, 62px);
+  }
+}
+
+@container capture-shell (min-width: 881px) and (max-width: 1199px) {
+  .cap-table-pane[data-custom-cols='true'] .cap-table-head,
+  .cap-table-pane[data-custom-cols='true'] .cap-row {
+    grid-template-columns: 40px 24px 54px 54px var(--cap-col-host, minmax(100px, 0.8fr)) var(--cap-col-path, minmax(120px, 1.2fr)) var(--cap-col-type, 76px) var(--cap-col-size, 76px) var(--cap-col-time, 62px);
+  }
+}
+
+@container capture-shell (min-width: 1200px) {
+  .cap-table-pane[data-custom-cols='true'] .cap-table-head,
+  .cap-table-pane[data-custom-cols='true'] .cap-row {
+    grid-template-columns: 40px 24px 54px 54px var(--cap-col-app, 96px) var(--cap-col-host, minmax(112px, 0.85fr)) var(--cap-col-path, minmax(128px, 1.2fr)) var(--cap-col-type, 76px) var(--cap-col-size, 76px) var(--cap-col-time, 62px) var(--cap-col-start, 64px);
   }
 }
 </style>

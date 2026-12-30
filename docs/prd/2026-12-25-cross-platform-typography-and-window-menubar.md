@@ -3,7 +3,7 @@
 > **功能标识**：`cross-platform-typography-and-window-menubar`  
 > **创建日期**：`2026-12-25`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`  
+> **涉及仓库**：`mengdeck`  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -84,7 +84,7 @@ flowchart TD
 | `FR-08` | 关于弹窗 `AboutModal` | 展示品牌 SVG 图标、应用名、动态版本号（Tauri 下通过 `getVersion()` 读取，浏览器降级 `'1.0.0'`）、说明、运行平台与「打开日志目录」按钮，全量使用语义 CSS Token。 |
 | `FR-09` | Windows 路径前缀清洗 | 新增纯函数 `formatDisplayPath()`，将 `\\?\UNC\server\share` 转为 `\\server\share`、`\\?\C:\...` 转为 `C:\...`，其余路径原样返回；应用于状态栏与顶栏工作区路径提示。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - **入口位置**：Windows / Linux 位于主壳 `.sm-workbench-shell` 最顶部（`TopWorkbenchBar` 之上，`34px`）；非最大化时外框保留 `1px solid var(--sm-wb-border-strong)`，最大化时移除边框避免多余像素线。
 - **快捷键对齐**：菜单右侧统一显示 `Ctrl+*` 提示；`Ctrl+Q` 在非 macOS 直接触发 `app_quit`。
 - **关于弹窗**：通过「帮助 → 关于 SimMock」打开，支持 `Esc` 与遮罩点击关闭，纳入 `workbench.hasOpenModal` 门禁。
@@ -99,7 +99,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 无改动。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **Tauri 配置与权限**：`tauri.conf.json` 增加 `"visible": false`（启动流程全部路径均会显式 `show()`）；`capabilities/default.json` 增补最小化/最大化/还原/切换最大化/关闭/查询最大化状态 6 项窗口权限。
 - **Tauri IPC 增量**：新增 `app_quit`（`HOST_IPC_COMMANDS` 由 `116` 增至 `117`）。
 - **纯文本工作区 / SQLite / 钥匙串**：无变动。
@@ -140,8 +140,8 @@ flowchart TD
   - `frontend/scripts/host-client.test.mts`：断言 `117` 条 IPC 命令全注册并覆盖 `appQuit()`；
   - `frontend/scripts/workbench-hygiene.test.mts`：断言中英 i18n 100% 键对称、占位符一致、零版本后缀词元。
 - **端到端验收清单**：
-  - [ ] `cd simmock-desktop/frontend && npm test && ./node_modules/.bin/vue-tsc --noEmit && npm run build` 退出码 0
-  - [ ] `cd simmock-desktop/src-tauri && cargo test && cargo clippy --all-targets -- -D warnings` 退出码 0
+  - [ ] `cd mengdeck/frontend && npm test && ./node_modules/.bin/vue-tsc --noEmit && npm run build` 退出码 0
+  - [ ] `cd mengdeck/src-tauri && cargo test && cargo clippy --all-targets -- -D warnings` 退出码 0
   - [ ] 构建产物 `dist/assets/style-*.css` 确认包含 `Noto Sans SC Variable` `@font-face` 与 `--sm-font-mono` 中文回退链
   - [ ] `MASTER.md` 与 `docs/USER_MANUAL.md` 同步更新
 
@@ -149,7 +149,7 @@ flowchart TD
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **交付顺序**：仅单仓 `simmock-desktop`：PRD 与设计系统 → 字体栈与路径清洗 → Rust 宿主适配 → 前端标题菜单栏与关于弹窗 → 测试、文档与独立审修。
+- **交付顺序**：仅单仓 `mengdeck`：PRD 与设计系统 → 字体栈与路径清洗 → Rust 宿主适配 → 前端标题菜单栏与关于弹窗 → 测试、文档与独立审修。
 - **已知风险与缓解**：
   - Windows `visible: false` 依赖启动路径必达 `window.show()`：`restore_and_sanitize_main_window` 全部分支均已显式调用 `window.show()`；
   - Vite `cssCodeSplit: false` 下引入可变中文字体：CSS 中保留 `unicode-range` 切片，WebView2 仅解码命中字符集的分片，不影响首屏加载。

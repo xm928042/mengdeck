@@ -23,6 +23,8 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import { useTabsStore } from '../../stores/tabs.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
+import type { RichTooltipMetaItem, RichTooltipPayload, RichTooltipTone } from '../../utils/globalTooltip.ts'
 import { useTrafficStore } from '../../stores/traffic.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -69,6 +71,7 @@ const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const traffic = useTrafficStore()
+const notifications = useNotificationsStore()
 const tabs = useTabsStore()
 
 const sourceMode = ref<TrafficSourceMode>('live')
@@ -129,6 +132,42 @@ const manualExpectedJson = ref('{\n  \n}')
 const reportExtraFields = ref(true)
 const autoInferManualSchema = ref(true)
 const schemaDiffValidationError = ref('')
+
+watch(
+  () => traffic.lastError,
+  (err) => {
+    if (err) {
+      notifications.notify({
+        level: 'error',
+        source: 'mock',
+        title: formatHostError(err, workbench.locale),
+      })
+    }
+  },
+)
+watch(actionNotice, (notice) => {
+  if (!notice) return
+  notifications.notify({
+    level: notice.tone === 'success' ? 'success' : 'error',
+    source: 'mock',
+    title: notice.text,
+    actions: notice.api
+      ? [
+          {
+            id: 'open-api-tab',
+            label: t('traffic.openApiTabBtn'),
+            variant: 'primary',
+            onClick: () => handleOpenSavedApi(notice.api!),
+          },
+        ]
+      : undefined,
+  })
+})
+watch(schemaDiffValidationError, (msg) => {
+  if (msg) {
+    notifications.notify({ level: 'error', source: 'mock', title: msg })
+  }
+})
 
 let copiedCurlTimer: ReturnType<typeof setTimeout> | null = null
 let copiedPayloadTimer: ReturnType<typeof setTimeout> | null = null
@@ -473,6 +512,46 @@ watch(searchQuery, () => {
   }, 250)
 })
 
+function liveTrafficTooltip(item: TrafficRecordItem): RichTooltipPayload {
+  const badge = badgeForTraffic(item.protocol, item.method)
+  const validTone: RichTooltipTone =
+    badge.tone === 'get' ||
+    badge.tone === 'post' ||
+    badge.tone === 'put' ||
+    badge.tone === 'patch' ||
+    badge.tone === 'delete' ||
+    badge.tone === 'graphql' ||
+    badge.tone === 'sse' ||
+    badge.tone === 'websocket' ||
+    badge.tone === 'grpc'
+      ? badge.tone
+      : 'neutral'
+  const statusTone: RichTooltipMetaItem['tone'] =
+    item.status_code >= 500
+      ? 'danger'
+      : item.status_code >= 400
+        ? 'warning'
+        : item.status_code >= 200 && item.status_code < 300
+          ? 'success'
+          : 'default'
+  const meta: RichTooltipMetaItem[] = [
+    { label: t('notifications.richTip.status'), value: String(item.status_code), mono: true, tone: statusTone },
+    { label: t('notifications.richTip.latency'), value: formatDurationMs(item.latency_ms), mono: true },
+    { label: t('notifications.richTip.source'), value: sourceLabel(item.match_source) },
+    { label: t('notifications.richTip.time'), value: formatTimestamp(item.timestamp_utc), mono: true },
+  ]
+  if (item.matched_example_name) {
+    meta.push({ label: t('notifications.richTip.example'), value: item.matched_example_name })
+  }
+  return {
+    badge: badge.label,
+    badgeTone: validTone,
+    prefix: sourceLabel(item.match_source),
+    title: item.path,
+    meta,
+  }
+}
+
 function formatTimestamp(iso: string): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return iso
@@ -581,6 +660,7 @@ async function handleCopyCurl(): Promise<void> {
     }
     await navigator.clipboard.writeText(curlText)
     copiedCurl.value = true
+    notifications.notify({ level: 'success', source: 'mock', title: t('traffic.copiedCurl') })
     if (copiedCurlTimer) clearTimeout(copiedCurlTimer)
     copiedCurlTimer = setTimeout(() => {
       copiedCurl.value = false
@@ -598,6 +678,7 @@ async function handleCopyPayload(target: 'request' | 'response'): Promise<void> 
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
     await navigator.clipboard.writeText(text)
     copiedPayloadTarget.value = target
+    notifications.notify({ level: 'success', source: 'mock', title: t('api.copied') })
     if (copiedPayloadTimer) clearTimeout(copiedPayloadTimer)
     copiedPayloadTimer = setTimeout(() => {
       copiedPayloadTarget.value = null
@@ -934,62 +1015,6 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- Host / Store Error Banner -->
-    <div
-      v-if="traffic.lastError"
-      class="sm-traffic-banner sm-traffic-banner--danger"
-      role="alert"
-    >
-      <div class="sm-traffic-banner-msg">
-        <XCircle :size="13" />
-        <span>{{ formatHostError(traffic.lastError, workbench.locale) }}</span>
-      </div>
-      <button
-        type="button"
-        class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-        :aria-label="t('traffic.dismissError')"
-        @click="traffic.clearError()"
-      >
-        <X :size="12" />
-      </button>
-    </div>
-
-    <!-- Action Success / Validation Banner -->
-    <div
-      v-if="actionNotice"
-      class="sm-traffic-banner"
-      :class="
-        actionNotice.tone === 'success'
-          ? 'sm-traffic-banner--success'
-          : 'sm-traffic-banner--danger'
-      "
-    >
-      <div class="sm-traffic-banner-msg">
-        <CheckCircle2 v-if="actionNotice.tone === 'success'" :size="13" />
-        <AlertTriangle v-else :size="13" />
-        <span>{{ actionNotice.text }}</span>
-      </div>
-      <div class="sm-traffic-banner-actions">
-        <button
-          v-if="actionNotice.api"
-          type="button"
-          class="sm-btn sm-btn--sm"
-          @click="handleOpenSavedApi(actionNotice.api)"
-        >
-          <ExternalLink :size="11" />
-          <span>{{ t('traffic.openApiTabBtn') }}</span>
-        </button>
-        <button
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-          :aria-label="t('traffic.dismissError')"
-          @click="actionNotice = null"
-        >
-          <X :size="12" />
-        </button>
-      </div>
-    </div>
-
     <!-- Clipboard Fallback Banner -->
     <div v-if="manualCurlFallback" class="sm-traffic-banner sm-traffic-banner--warning">
       <div class="sm-traffic-banner-msg sm-traffic-curl-fallback">
@@ -1146,7 +1171,7 @@ onBeforeUnmount(() => {
                     {{ badgeForTraffic(item.protocol, item.method).label }}
                   </span>
                 </td>
-                <td class="sm-traffic-col-path sm-mono" :title="item.path">
+                <td class="sm-traffic-col-path sm-mono" v-rich-tooltip="liveTrafficTooltip(item)">
                   <span class="sm-traffic-path-ellipsis">{{ item.path }}</span>
                 </td>
                 <td class="sm-traffic-col-status sm-mono">
@@ -1595,11 +1620,6 @@ onBeforeUnmount(() => {
                     class="sm-textarea sm-mono"
                     :placeholder="t('traffic.schemaDiffManualPlaceholder')"
                   />
-
-                  <div v-if="schemaDiffValidationError" class="sm-alert sm-alert--danger">
-                    <XCircle :size="14" />
-                    <span>{{ schemaDiffValidationError }}</span>
-                  </div>
 
                   <div v-if="!traffic.schemaDiffResult" class="sm-traffic-muted-note">
                     {{ t('traffic.schemaDiffEmpty') }}

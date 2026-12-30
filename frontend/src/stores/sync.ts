@@ -14,6 +14,10 @@ import type {
 import { defaultSyncTokenSecretRef } from '../utils/envBankDraft.ts'
 import { parseHostError } from '../utils/hostError.ts'
 import { applySyncMerge, type SyncResolutionChoice } from '../utils/syncDiff.ts'
+import { useDebugStore } from './debug.ts'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from './requests.ts'
+import { useStorageStore } from './storage.ts'
+import { useTabsStore } from './tabs.ts'
 import { useWorkspaceStore } from './workspace.ts'
 
 interface RememberedSyncConfig {
@@ -227,6 +231,21 @@ export const useSyncStore = defineStore('sync', () => {
         } else {
           personalPlan.value = null
           personalSelectedKey.value = null
+        }
+        const requestsStore = useRequestsStore()
+        const storageStore = useStorageStore()
+        const tabsStore = useTabsStore()
+        const debugStore = useDebugStore()
+        await Promise.all([
+          requestsStore.loadPersonalCollection(true),
+          storageStore.refreshPersonalEnvs(),
+        ])
+        const { syncedTabs } = tabsStore.reconcileWorkspaceRequests(
+          PERSONAL_REQUEST_SCOPE,
+          requestsStore.activeRequests,
+        )
+        for (const item of syncedTabs) {
+          debugStore.hydrateFromSavedRequest(item.tabId, item.request)
         }
       }
       return outcome
@@ -513,6 +532,9 @@ export const useSyncStore = defineStore('sync', () => {
         remote_project: remote,
         acknowledged_entity_keys: mergeResult.acknowledgedKeys,
         include_local_envs: includeLocalEnvs.value,
+        server_url: serverUrl.value.trim() || undefined,
+        project_id: projectId.value.trim() || undefined,
+        token_secret_ref: tokenSecretRef.value.trim() || undefined,
       })
       if (
         gen !== workspaceGeneration ||

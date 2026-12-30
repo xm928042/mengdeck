@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Clock, Columns2, MoreHorizontal, Pencil, Pin, PinOff, Plus, Rows2, X, Zap } from 'lucide-vue-next'
-import { useRequestsStore } from '../../stores/requests.ts'
+import { Clock, MoreHorizontal, Pencil, Pin, PinOff, Plus, X, Zap } from 'lucide-vue-next'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore, type WorkbenchTab } from '../../stores/tabs.ts'
 import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -12,6 +12,7 @@ import {
   computeContextMenuPosition,
   measureMenuNaturalSize,
 } from '../../utils/contextMenu.ts'
+import { shouldBreakAllText } from '../../utils/globalTooltip.ts'
 import {
   buildTabBreadcrumbSegments,
   placeTabTooltip,
@@ -91,14 +92,17 @@ const visibleTooltipPathSegments = computed<string[]>(() => {
   if (!tab) return []
 
   let directoryPath = ''
-  if (tab.workspaceId && tab.workspaceId === workspace.activeWorkspaceId) {
-    if (tab.kind === 'saved_request' && tab.requestId) {
-      directoryPath =
-        requests.activeRequests.find((item) => item.id === tab.requestId)?.directory_path ?? ''
-    } else if (tab.kind === 'api' && tab.apiKey) {
-      directoryPath =
-        workspace.activeApis.find((item) => computeApiKey(item) === tab.apiKey)?.directory_path ?? ''
-    }
+  if (tab.kind === 'saved_request' && tab.requestId && tab.workspaceId === PERSONAL_REQUEST_SCOPE) {
+    directoryPath =
+      requests.activeRequests.find((item) => item.id === tab.requestId)?.directory_path ?? ''
+  } else if (
+    tab.kind === 'api' &&
+    tab.apiKey &&
+    tab.workspaceId &&
+    tab.workspaceId === workspace.activeWorkspaceId
+  ) {
+    directoryPath =
+      workspace.activeApis.find((item) => computeApiKey(item) === tab.apiKey)?.directory_path ?? ''
   }
 
   return buildTabBreadcrumbSegments({
@@ -247,19 +251,18 @@ function commitRenameTab(tab: WorkbenchTab): void {
   if (
     tab.kind === 'saved_request' &&
     tab.requestId &&
-    tab.workspaceId &&
-    tab.workspaceId === workspace.activeWorkspaceId
+    tab.workspaceId === PERSONAL_REQUEST_SCOPE
   ) {
     const beforeTree = requests.captureTreeSnapshot()
     const updated = requests.renameRequest(tab.requestId, trimmed)
     if (updated) {
       undoHistory.recordTreeMutation(
-        workspace.activeWorkspaceId,
+        PERSONAL_REQUEST_SCOPE,
         beforeTree,
         requests.captureTreeSnapshot(),
         'undo.renameRequest',
       )
-      tabs.syncTabFromRequest(updated.id, updated, workspace.activeWorkspaceId)
+      tabs.syncTabFromRequest(updated.id, updated, PERSONAL_REQUEST_SCOPE)
       void requests.persistTreeStructure()
     }
     return
@@ -446,6 +449,17 @@ onMounted(() => {
   window.addEventListener('blur', closeContextMenu)
 })
 
+watch(
+  () => tabs.activeTabId,
+  () => {
+    void nextTick(() => {
+      scrollerRef.value
+        ?.querySelector('.tab-item.is-active')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    })
+  },
+)
+
 onBeforeUnmount(() => {
   clearHoverTooltip()
   document.removeEventListener('mousedown', handleDocumentClick)
@@ -470,6 +484,7 @@ onBeforeUnmount(() => {
         class="tab-item"
         :class="{
           'is-active': tab.id === tabs.activeTabId,
+          'is-dirty': tab.dirty,
           'is-pinned': Boolean(tab.pinned),
           'is-renaming': renamingTabId === tab.id,
         }"
@@ -517,18 +532,13 @@ onBeforeUnmount(() => {
         />
         <span v-else class="tab-title truncate">{{ formatTabTitle(tab) }}</span>
 
-        <span
-          v-if="tab.dirty"
-          class="tab-dirty-dot"
-          :title="t('workbench.tabUnsaved')"
-        />
-
         <button
           v-if="tab.pinned"
           type="button"
           class="tab-pin-btn"
           :title="t('workbench.tabUnpin')"
           :aria-label="t('workbench.tabUnpin')"
+          @mouseenter="clearHoverTooltip"
           @click.stop="tabs.togglePinTab(tab.id)"
           @dblclick.stop
         >
@@ -540,6 +550,7 @@ onBeforeUnmount(() => {
           class="tab-close-btn"
           :title="t('workbench.tabClose')"
           :aria-label="t('workbench.tabClose')"
+          @mouseenter="clearHoverTooltip"
           @click.stop="tabs.closeTab(tab.id)"
           @dblclick.stop
         >
@@ -559,27 +570,6 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="tab-actions">
-      <button
-        type="button"
-        class="tab-action-btn"
-        data-testid="tab-strip-split-toggle"
-        :disabled="!tabs.activeTab"
-        :title="
-          workbench.splitDirection === 'horizontal'
-            ? t('workbench.splitVertical')
-            : t('workbench.splitHorizontal')
-        "
-        :aria-label="
-          workbench.splitDirection === 'horizontal'
-            ? t('workbench.splitVertical')
-            : t('workbench.splitHorizontal')
-        "
-        @click="workbench.toggleSplitDirection()"
-      >
-        <Rows2 v-if="workbench.splitDirection === 'horizontal'" :size="14" />
-        <Columns2 v-else :size="14" />
-      </button>
-
       <div ref="overflowMenuRef" class="tab-overflow">
         <button
           type="button"
@@ -592,7 +582,7 @@ onBeforeUnmount(() => {
           <MoreHorizontal :size="14" />
         </button>
 
-        <div v-if="overflowOpen" class="tab-menu tab-menu--right" role="menu">
+        <div v-if="overflowOpen" v-popover-fit="'right'" class="tab-menu tab-menu--right" role="menu">
           <button
             type="button"
             class="tab-menu-item"
@@ -675,7 +665,14 @@ onBeforeUnmount(() => {
             >
               {{ visibleTooltipBadge.label }}
             </span>
-            <div class="tab-hover-tooltip-crumb">
+            <div
+              class="tab-hover-tooltip-crumb"
+              :class="{
+                'is-break-all':
+                  shouldBreakAllText(visibleTooltipTitle) ||
+                  visibleTooltipPathSegments.some((s) => shouldBreakAllText(s)),
+              }"
+            >
               <template v-for="(seg, idx) in visibleTooltipPathSegments" :key="`${idx}-${seg}`">
                 <span class="tab-hover-crumb-seg">{{ seg }}</span>
                 <span class="tab-hover-crumb-sep" aria-hidden="true">/</span>
@@ -755,6 +752,22 @@ onBeforeUnmount(() => {
   background: var(--sm-wb-accent);
 }
 
+.tab-item.is-dirty::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--sm-wb-warning);
+  pointer-events: none;
+}
+
+.tab-item.is-dirty:not(.is-active) .tab-title {
+  color: var(--sm-wb-warning);
+}
+
 .tab-history-icon {
   color: var(--sm-wb-accent);
   flex-shrink: 0;
@@ -789,14 +802,6 @@ onBeforeUnmount(() => {
   line-height: 20px;
   outline: none;
   user-select: text;
-}
-
-.tab-dirty-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--sm-wb-radius-pill);
-  background: var(--sm-wb-warning);
-  flex-shrink: 0;
 }
 
 .tab-pin-btn {
@@ -880,7 +885,6 @@ onBeforeUnmount(() => {
   align-items: center;
 }
 
-.tab-action-btn,
 .tab-overflow-btn {
   width: 26px;
   height: 26px;
@@ -893,13 +897,11 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-muted);
 }
 
-.tab-action-btn:hover:not(:disabled),
 .tab-overflow-btn:hover:not(:disabled) {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
 }
 
-.tab-action-btn:disabled,
 .tab-overflow-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -968,9 +970,9 @@ onBeforeUnmount(() => {
 
 .tab-hover-tooltip {
   position: fixed;
-  z-index: var(--sm-wb-z-popover);
-  max-width: min(520px, calc(100vw - 24px));
-  padding: 7px 11px;
+  z-index: var(--sm-wb-z-tooltip);
+  max-width: min(540px, calc(100vw - 24px));
+  padding: 8px 10px;
   border: 1px solid var(--sm-wb-border-strong);
   border-radius: var(--sm-wb-radius-md);
   background: var(--sm-wb-elevated);
@@ -995,12 +997,18 @@ onBeforeUnmount(() => {
 }
 
 .tab-hover-tooltip-crumb {
+  flex: 1 1 auto;
   min-width: 0;
   font-family: var(--sm-font-sans);
   font-size: 12.5px;
   line-height: 1.45;
   white-space: normal;
   word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.tab-hover-tooltip-crumb.is-break-all {
+  word-break: break-all;
   overflow-wrap: anywhere;
 }
 
@@ -1027,7 +1035,7 @@ onBeforeUnmount(() => {
   line-height: 1.35;
   color: var(--sm-wb-text-secondary);
   white-space: pre-wrap;
-  word-break: break-word;
+  word-break: break-all;
   overflow-wrap: anywhere;
 }
 
@@ -1046,5 +1054,18 @@ onBeforeUnmount(() => {
 .tab-tooltip-leave-to {
   opacity: 0;
   transform: translateY(-2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-tooltip-enter-active,
+  .tab-tooltip-leave-active {
+    transform: none;
+    transition: opacity 90ms ease;
+  }
+
+  .tab-tooltip-enter-from,
+  .tab-tooltip-leave-to {
+    transform: none;
+  }
 }
 </style>

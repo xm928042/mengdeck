@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { FolderOpen, X } from 'lucide-vue-next'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { detectClientPlatform } from '../../utils/shortcut.ts'
 
@@ -13,6 +14,11 @@ const appVersion = ref('1.0.0')
 const platformOs = ref(detectClientPlatform())
 const logsBusy = ref(false)
 const logsError = ref('')
+const notifications = useNotificationsStore()
+
+watch(logsError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'system', title: msg })
+})
 
 const platformLabel = computed(() => {
   if (platformOs.value === 'macos') return 'macOS'
@@ -129,10 +135,6 @@ onBeforeUnmount(() => {
                 <span class="about-meta-k">{{ t('about.engineLabel') }}</span>
                 <span class="about-meta-v">{{ t('about.engineValue') }}</span>
               </div>
-            </div>
-
-            <div v-if="logsError" class="sm-alert sm-alert--danger">
-              <span>{{ logsError }}</span>
             </div>
           </div>
 

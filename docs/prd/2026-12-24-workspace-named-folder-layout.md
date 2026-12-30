@@ -1,17 +1,17 @@
-# SimMock Desktop 工作区按名称建目录与指纹索引 产品需求文档（PRD）
+# MengDeck 工作区按名称建目录与指纹索引 产品需求文档（PRD）
 
 > **功能标识**：`workspace-named-folder-layout`（干净命名，禁止附带任何数字版本后缀）  
 > **创建日期**：`2026-12-24`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`  
+> **涉及仓库**：`mengdeck`  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
 
 ## 1. 背景与问题定义
 
-- **要解决的真实痛点**：此前 `simmock-desktop` 新建工作区时会直接把 `simmock.project.json`、`.gitignore`、`apis/`、`assets/`、`bank/`、`datasets/`、`environments/`、`load_plans/`、`protos/`、`requests/`、`scenarios/` 等 10 余个文件与目录散落到用户所选目录根部；若改用固定子目录名 `simmockdata`，又无法直观体现工作区名称，也不符合 JetBrains/Xcode/Bruno/Obsidian 等开发工具「存放位置 + 名称」的标准心智，且同一父目录下难以共存多个工作区。
-- **目标用户与使用场景**：覆盖使用 `simmock-desktop` 的开发者与测试工程师，在本地工作区目录或代码仓库中创建、命名、打开与索引多个 SimMock 工作区。
+- **要解决的真实痛点**：此前 `mengdeck` 新建工作区时会直接把 `simmock.project.json`、`.gitignore`、`apis/`、`assets/`、`bank/`、`datasets/`、`environments/`、`load_plans/`、`protos/`、`requests/`、`scenarios/` 等 10 余个文件与目录散落到用户所选目录根部；若改用固定子目录名 `simmockdata`，又无法直观体现工作区名称，也不符合 JetBrains/Xcode/Bruno/Obsidian 等开发工具「存放位置 + 名称」的标准心智，且同一父目录下难以共存多个工作区。
+- **目标用户与使用场景**：覆盖使用 `mengdeck` 的开发者与测试工程师，在本地工作区目录或代码仓库中创建、命名、打开与索引多个 SimMock 工作区。
 - **核心价值与成功指标**：
   - 新建工作区统一创建/复用 `<存放位置>/<清洗后工作区名称>/`，父目录零散落文件且支持同目录共存多个工作区；
   - 同名目录或直选同名目录绝不嵌套 `<名称>/<名称>`，且绝不覆写已有 `simmock.project.json`；
@@ -83,7 +83,7 @@ flowchart TD
 | `FR-05` | 打开 / 新建统一弹窗体验 | `CreateWorkspaceModal.vue` 统一收口为「打开或新建工作区」单一弹窗入口（欢迎页、顶栏 `+`、侧边栏空状态不再并列独立的「打开目录」按钮；系统菜单仍保留 `⌘O` / `Ctrl+O` 快捷打开目录）。选完目录后仅更新 `rootPath`，不再覆盖 `name` / `projectCode`；浏览器预览模式默认填入 `/demo-workspace`。选择或输入目录后立即调用只读 `workspace_inspect_folder` 探测目录根部 `simmock.project.json`：命中有效工作区时自动回填「项目标识」「工作区名称」「默认端口」并锁定这三个字段、展示信息提示并将主操作按钮切换为「打开工作区」（点击或回车直接打开，切回未初始化目录时无损恢复先前草稿）；命中损坏/非法清单或非目录路径时立即提示并阻止提交；当所选为普通父目录但填写名称/标识后的目标子目录 `<parent>/<dir_name>` 已存在工作区（或损坏清单/非目录）时带防抖即时预警并提供「直接打开该工作区」按钮（不覆写用户正在输入的值）。 |
 | `FR-06` | 浏览器预览模拟层对齐 | `hostClient.ts` 在 `workspaceCreate` 中以 `resolveWorkspaceDataDirPreview` 生成 `root_path` 并校验冲突；在 `workspaceOpen` 中先精确匹配 `root_path`，未命中则按 `getDirectParentDir` 匹配唯一子项或抛出 `desktop.workspace_selection_ambiguous`；新增 `workspaceInspectFolder` 模拟实现，精确匹配 `root_path` 返回 `existing_workspace` 及元数据，未命中返回 `empty_or_new`（不误扫一级子目录）。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **入口位置**：欢迎页、顶栏工作区选择器 `+`、左侧请求集合空状态统一收口为单一的「打开 / 新建工作区」按钮（弹窗内已去掉重复的「打开已有目录」按钮；系统菜单仍保留 `文件 → 打开工作区目录…` `⌘O` / `Ctrl+O` 快捷入口）。
 - **表单字段与即时反馈**：
   - 「工作区目录」支持选择已有工作区目录自动识别并回填打开，或选择外层目录创建同名子目录；
@@ -103,7 +103,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 无改动；契约格式、`schemas/simmock-project.schema.json`、`contracts.ts` 与 Golden Tests 保持不变。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯文本目录结构**：
   ```text
   <parent-folder>/
@@ -167,7 +167,7 @@ flowchart TD
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **拓扑交付顺序**：仅涉及 `simmock-desktop` 单仓 + 本地 `Desktop-test` 迁移：
+- **拓扑交付顺序**：仅涉及 `mengdeck` 单仓 + 本地 `Desktop-test` 迁移：
   1. 迁移 `Desktop-test` 散落文件并更新 PRD；
   2. 更新 `workspace_store.rs`、`host_runtime.rs`、`desktop_host_e2e.rs`；
   3. 更新 `workspacePath.ts`、`CreateWorkspaceModal.vue`、中英 i18n、`hostClient.ts` 及前端测试；

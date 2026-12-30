@@ -30,6 +30,7 @@ import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 import AssertionsEditor from '../api/AssertionsEditor.vue'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useScenariosStore } from '../../stores/scenarios.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -47,6 +48,7 @@ import type {
 } from '../../types/host.ts'
 import { cloneValue, createDefaultScenarioStep } from '../../utils/apiDraft.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
+import type { RichTooltipPayload } from '../../utils/globalTooltip.ts'
 import { isValidEntityKey } from '../../utils/envBankDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import {
@@ -174,6 +176,29 @@ const overrideVarsJsonError = ref('')
 const saveNotice = ref('')
 const saveActionError = ref('')
 const runPreError = ref('')
+const notifications = useNotificationsStore()
+
+watch(saveNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'scenarios', title: msg })
+})
+watch(saveActionError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'scenarios', title: msg })
+})
+watch(runPreError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'scenarios', title: msg })
+})
+watch(
+  () => scenarios.lastError,
+  (err) => {
+    if (err) {
+      notifications.notify({
+        level: 'error',
+        source: 'scenarios',
+        title: formatHostError(err, workbench.locale),
+      })
+    }
+  },
+)
 
 const stepUidsByPhase = ref<Record<ScenarioPhase, string[]>>({
   setup: [],
@@ -581,6 +606,23 @@ watch(
     }
   },
 )
+
+function scenarioCardTooltip(sc: ScenarioSpec): RichTooltipPayload {
+  return {
+    badge: 'SCN',
+    badgeTone: scenarios.runningById[sc.id] ? 'success' : 'accent',
+    prefix: sc.id,
+    title: sc.name || sc.id,
+    subtitle: sc.description?.trim() || undefined,
+    subtitleMono: false,
+    meta: [
+      { label: t('notifications.richTip.setup'), value: String(sc.setup_steps.length), mono: true },
+      { label: t('notifications.richTip.main'), value: String(sc.main_steps.length), mono: true },
+      { label: t('notifications.richTip.teardown'), value: String(sc.teardown_steps.length), mono: true },
+      { label: t('notifications.richTip.vars'), value: String(Object.keys(sc.variables ?? {}).length), mono: true },
+    ],
+  }
+}
 
 function selectScenarioCard(sc: ScenarioSpec): void {
   if (selectedScenario.value?.id === sc.id) return
@@ -1451,20 +1493,6 @@ function stepKindLabel(kind: ScenarioStepKind): string {
             <span>{{ workspace.saving ? t('scenarios.savingBtn') : t('scenarios.saveWorkspaceBtn') }}</span>
           </button>
         </div>
-
-        <!-- Save / Pre-Run Error Feedback -->
-        <div v-if="saveNotice" class="sm-alert sm-alert--success">
-          <CheckCircle2 :size="14" class="banner-icon" />
-          <span>{{ saveNotice }}</span>
-        </div>
-        <div v-if="saveActionError" class="sm-alert sm-alert--danger" role="alert">
-          <AlertTriangle :size="14" class="banner-icon" />
-          <span>{{ saveActionError }}</span>
-        </div>
-        <div v-if="runPreError" class="sm-alert sm-alert--danger" role="alert">
-          <AlertTriangle :size="14" class="banner-icon" />
-          <span>{{ runPreError }}</span>
-        </div>
       </header>
 
       <!-- Main Split: Left Scenario List + Right 3-Lane Orchestration & Diagnostics -->
@@ -1502,6 +1530,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
             <div
               v-for="sc in filteredScenarios"
               :key="sc.id"
+              v-rich-tooltip="scenarioCardTooltip(sc)"
               class="sm-scenario-list-item"
               :class="{ 'is-selected': selectedScenario?.id === sc.id }"
               role="button"

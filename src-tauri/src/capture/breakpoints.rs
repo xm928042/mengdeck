@@ -131,6 +131,19 @@ impl BreakpointEngine {
     }
 
     #[must_use]
+    pub fn enabled_rule_phases(&self) -> (bool, bool) {
+        self.rules
+            .lock()
+            .ok()
+            .map(|guard| {
+                let req = guard.iter().any(|r| r.spec.enabled && r.spec.break_request);
+                let resp = guard.iter().any(|r| r.spec.enabled && r.spec.break_response);
+                (req, resp)
+            })
+            .unwrap_or((false, false))
+    }
+
+    #[must_use]
     pub fn scope(&self) -> BreakpointScope {
         self.scope
             .read()

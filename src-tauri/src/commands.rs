@@ -40,6 +40,7 @@ use crate::host_runtime::{
 };
 use crate::keyring::KeyringVault;
 use crate::personal_domain::{PersonalRequestsSnapshot, StorageStatus};
+use crate::postman_request_import::PersonalRequestImportReport;
 use crate::server_auth::{
     CloudProjectListResponse, PasswordLoginRequest, PersonalSyncPlanResponse,
     PersonalSyncPushOutcome, PersonalSyncPushRequest, PkceSessionStatus, PkceStartRequest,
@@ -598,6 +599,19 @@ pub async fn workspace_save_csv_asset(
 ) -> Result<AssetManifestEntry, DesktopHostError> {
     runtime
         .save_csv_asset(&workspace_id, &asset_key, &filename, &content)
+        .await
+}
+
+#[tauri::command]
+pub async fn workspace_save_proto_asset(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    asset_key: String,
+    relative_path: String,
+    content: String,
+) -> Result<AssetManifestEntry, DesktopHostError> {
+    runtime
+        .save_proto_asset(&workspace_id, &asset_key, &relative_path, &content)
         .await
 }
 
@@ -1801,6 +1815,25 @@ pub async fn storage_change_root(
     runtime.storage_change_root(Path::new(trimmed), migrate).await
 }
 
+/// Opens the active `MengDeck` storage root directory in the OS file manager.
+#[tauri::command]
+pub async fn storage_open_root(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<(), DesktopHostError> {
+    let path = runtime.resolve_storage_root_path().await?;
+    let path_str = path.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(path_str, None::<&str>)
+        .map_err(|e| {
+            DesktopHostError::io(
+                "在系统文件管理器中打开存储目录失败",
+                "Failed to open storage directory in file manager",
+                e,
+            )
+        })
+}
+
 /// Starts the unified multi-project Mock gateway (defaulting to `app_settings.unified_gateway_port`).
 #[tauri::command]
 pub async fn gateway_start(
@@ -1994,6 +2027,18 @@ pub async fn personal_request_save(
     runtime.personal_request_save(request).await
 }
 
+/// Validates and atomically saves the entire Personal Domain request tree and folders.
+#[tauri::command]
+pub async fn personal_request_save_all(
+    runtime: State<'_, DesktopHostRuntime>,
+    requests: Vec<SavedRequestSpec>,
+    directories: Vec<String>,
+) -> Result<PersonalRequestsSnapshot, DesktopHostError> {
+    runtime
+        .personal_request_save_all(requests, directories)
+        .await
+}
+
 /// Deletes a Personal Domain saved request by `id`.
 #[tauri::command]
 pub async fn personal_request_delete(
@@ -2002,6 +2047,24 @@ pub async fn personal_request_delete(
 ) -> Result<bool, DesktopHostError> {
     let trimmed = require_non_empty_arg(&id, "个人请求 ID", "id")?;
     runtime.personal_request_delete(trimmed).await
+}
+
+/// Parses a Postman Collection JSON payload directly into Personal Domain saved requests
+/// without requiring any open Mock workspace.
+#[tauri::command]
+pub async fn personal_request_import_postman(
+    runtime: State<'_, DesktopHostRuntime>,
+    content: String,
+) -> Result<PersonalRequestImportReport, DesktopHostError> {
+    let runtime_clone = runtime.inner().clone();
+    tokio::task::spawn_blocking(move || runtime_clone.import_postman_personal_requests(&content))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("Postman 请求集合解析任务异常中断：{err}"),
+                format!("Postman request import parsing task failed: {err}"),
+            )
+        })?
 }
 
 /// Lists all saved Team Server profiles (zero plaintext tokens).
@@ -2036,8 +2099,19 @@ pub async fn server_profile_logout(
 #[tauri::command]
 pub async fn server_auth_start_pkce(
     runtime: State<'_, DesktopHostRuntime>,
-    request: PkceStartRequest,
+    tray: State<'_, TrayState>,
+    mut request: PkceStartRequest,
 ) -> Result<PkceStartResult, DesktopHostError> {
+    if request
+        .locale
+        .as_deref()
+        .is_none_or(|raw| raw.trim().is_empty())
+    {
+        request.locale = Some(match tray.current_locale() {
+            crate::menu::UiLocale::ZhCn => "zh-CN".to_string(),
+            crate::menu::UiLocale::EnUs => "en-US".to_string(),
+        });
+    }
     runtime.server_auth_start_pkce(request).await
 }
 
@@ -2082,8 +2156,11 @@ pub async fn server_auth_login_token(
 #[tauri::command]
 pub async fn cloud_project_list(
     runtime: State<'_, DesktopHostRuntime>,
+    interactive: Option<bool>,
 ) -> Result<CloudProjectListResponse, DesktopHostError> {
-    runtime.cloud_project_list().await
+    runtime
+        .cloud_project_list_with_policy(interactive.unwrap_or(true))
+        .await
 }
 
 /// Pulls a remote project into `<storage_root>/projects/` with cross-Server collision isolation.

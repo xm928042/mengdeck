@@ -123,6 +123,7 @@ html.dark {
   --sm-wb-z-popover: 80;
   --sm-wb-z-modal: 100;
   --sm-wb-z-toast: 120;
+  --sm-wb-z-tooltip: 140;
 
   /* Transitions */
   --sm-wb-ease: 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
@@ -2602,6 +2603,8 @@ html.dark {
   width: 96px;
   color: var(--sm-wb-text-muted);
   font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .sm-traffic-col-method {
@@ -2622,16 +2625,21 @@ html.dark {
 .sm-traffic-col-status {
   width: 58px;
   font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .sm-traffic-col-source {
   width: 72px;
+  white-space: nowrap;
 }
 
 .sm-traffic-col-latency {
   width: 76px;
   text-align: right;
   color: var(--sm-wb-text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .status-code--ok {
@@ -3268,7 +3276,7 @@ html.dark {
   font-weight: 600;
   color: var(--sm-wb-text);
   white-space: pre-wrap;
-  word-break: break-word;
+  word-break: break-all;
   overflow-wrap: anywhere;
 }
 
@@ -3342,7 +3350,7 @@ html.dark {
   font-size: 11.5px;
   line-height: 1.45;
   white-space: pre-wrap;
-  word-break: break-word;
+  word-break: break-all;
   overflow-wrap: anywhere;
 }
 
@@ -3563,5 +3571,147 @@ body .monaco-editor .suggest-details code {
   color: var(--sm-wb-warning);
   font-family: var(--sm-font-sans);
 }
+
+/* ============================================================================
+ * Unified Notification Center, Status Pulse & Toast Stack
+ * ============================================================================ */
+
+.sm-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.sm-status-dot--danger-pulse {
+  background: var(--sm-wb-danger);
+}
+
+.sm-status-dot--danger-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--sm-wb-danger);
+  opacity: 0;
+  pointer-events: none;
+  animation: sm-wb-soft-pulse 2.4s var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) infinite;
+}
+
+.sm-status-dot--warning-pulse {
+  background: var(--sm-wb-warning);
+}
+
+.sm-status-dot--warning-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--sm-wb-warning);
+  opacity: 0;
+  pointer-events: none;
+  animation: sm-wb-soft-pulse 2.4s var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) infinite;
+}
+
+@keyframes sm-wb-soft-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  70%,
+  100% {
+    transform: scale(2);
+    opacity: 0;
+  }
+}
+
+.sm-notif-btn-pulse {
+  position: relative;
+}
+
+.sm-notif-btn-pulse::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid var(--sm-wb-danger);
+  opacity: 0;
+  pointer-events: none;
+  animation: sm-notif-ring 1.8s var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) infinite;
+}
+
+.sm-notif-btn-pulse.is-warning-only::before {
+  border-color: var(--sm-wb-warning);
+}
+
+@keyframes sm-notif-ring {
+  0% {
+    opacity: 0.72;
+  }
+  65%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes sm-toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.sm-toast-enter-active {
+  transition:
+    transform 200ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 180ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-toast-leave-active {
+  transition:
+    transform 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-toast-move {
+  transition: transform 180ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-toast-enter-from,
+.sm-toast-leave-to {
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sm-status-dot--danger-pulse::after,
+  .sm-status-dot--warning-pulse::after,
+  .sm-notif-btn-pulse::before {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+
+  .sm-toast-enter-active,
+  .sm-toast-leave-active,
+  .sm-toast-move {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+}
+
+.monaco-editor .monaco-hover {
+  border-radius: var(--sm-wb-radius-md);
+  border-color: var(--sm-wb-border-strong);
+  background-color: var(--sm-wb-elevated);
+  box-shadow: var(--sm-wb-shadow-popover);
+}
+
 
 

@@ -3,7 +3,6 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   ChevronRight,
-  FolderOpen,
   Package,
   Play,
   Radio,
@@ -11,36 +10,50 @@ import {
   Server,
   Square,
 } from 'lucide-vue-next'
-import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useMockProjectsStore } from '../../stores/mockProjects.ts'
+import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
-import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
-import type { MockProjectSummary } from '../../types/host.ts'
+import type { MockProjectSummary, SavedRequestSpec } from '../../types/host.ts'
+import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 import { joinStoragePath } from '../../utils/mockHub.ts'
-import { formatDisplayPath, normalizePathForCompare } from '../../utils/workspacePath.ts'
+import { normalizePathForCompare } from '../../utils/workspacePath.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const requests = useRequestsStore()
 const mockProjects = useMockProjectsStore()
 const storage = useStorageStore()
 const capture = useCaptureStore()
 const tabs = useTabsStore()
-const undoHistory = useUndoHistoryStore()
+const notifications = useNotificationsStore()
 
 const shortcutNew = computed(() => formatShortcut('N'))
 
-const recentWorkspaces = computed(() => workspace.workspaces.slice(0, 4))
+const brandCapabilities = computed(() =>
+  t('workbench.homeBrandTagline')
+    .split('·')
+    .map((item) => item.trim())
+    .filter(Boolean),
+)
+
+const recentRequests = computed(() => requests.activeRequests.slice(0, 4))
 const recentProjects = computed(() => mockProjects.projects.slice(0, 4))
 
 function reportError(err: unknown): void {
-  undoHistory.showUndoToast('danger', formatHostError(err, workbench.locale), 4000)
+  notifications.notify({
+    level: 'error',
+    source: 'workspace',
+    title: formatHostError(err, workbench.locale),
+    durationMs: 4000,
+  })
 }
 
 function openQuickRequest(): void {
@@ -92,42 +105,17 @@ async function confirmDiscardIfDirty(detail: string): Promise<boolean> {
   })
 }
 
-async function handleOpenFolder(): Promise<void> {
-  if (!isTauriRuntime()) {
-    undoHistory.showUndoToast('danger', t('workbench.browserPreviewPickFolderHint'), 4000)
-    return
-  }
-  try {
-    const picked = await hostClient.pickFolder()
-    if (!picked) return
-    if (!(await confirmDiscardIfDirty(picked))) return
-    const prevId = workspace.activeWorkspaceId
-    const snap = await workspace.openWorkspace(picked)
-    if (snap) {
-      if (prevId && prevId !== snap.record.id) tabs.closeWorkspaceTabs(prevId)
-      workbench.setActiveModule('api_caller')
-    } else if (workspace.lastError) {
-      reportError(workspace.lastError)
-    }
-  } catch (err: unknown) {
-    reportError(err)
-  }
+function handleOpenApiCaller(): void {
+  workbench.setActiveModule('api_caller')
 }
 
-async function handleOpenWorkspace(workspaceId: string, label: string): Promise<void> {
-  try {
-    if (!(await confirmDiscardIfDirty(label))) return
-    const prevId = workspace.activeWorkspaceId
-    const snap = await workspace.selectWorkspace(workspaceId)
-    if (snap) {
-      if (prevId && prevId !== snap.record.id) tabs.closeWorkspaceTabs(prevId)
-      workbench.setActiveModule('api_caller')
-    } else if (workspace.lastError) {
-      reportError(workspace.lastError)
-    }
-  } catch (err: unknown) {
-    reportError(err)
-  }
+function handleOpenSavedRequest(req: SavedRequestSpec): void {
+  tabs.openRequestTab(PERSONAL_REQUEST_SCOPE, req)
+  workbench.setActiveModule('api_caller')
+}
+
+function badgeForRequest(req: SavedRequestSpec) {
+  return protocolDisplayBadge(req.protocol, req.method)
 }
 
 async function handleOpenProject(project: MockProjectSummary): Promise<void> {
@@ -185,18 +173,22 @@ function projectRunning(project: MockProjectSummary): boolean {
 <template>
   <section class="home-pane sm-scroll" data-testid="welcome-pane" aria-labelledby="brand-wordmark">
     <div class="home-inner">
-      <!-- Brand Lockup: official MengDeck mark + wordmark (no "welcome" slogan) -->
+      <!-- Brand Lockup: official MengDeck mark + unified positioning -->
       <section class="hero" aria-label="MengDeck">
         <div class="brand-lockup">
           <img src="/favicon.svg" alt="MengDeck" class="brand-mark" />
           <div class="brand-copy">
-            <h1 id="brand-wordmark" class="brand-title">MengDeck</h1>
-            <p class="brand-tagline">{{ t('workbench.homeBrandTagline') }}</p>
+            <div class="brand-title-row">
+              <h1 id="brand-wordmark" class="brand-title">MengDeck</h1>
+              <span class="brand-role-pill">{{ t('workbench.homeBrandMetaSub') }}</span>
+            </div>
+            <div class="brand-caps" role="list">
+              <template v-for="(cap, idx) in brandCapabilities" :key="cap">
+                <span v-if="idx > 0" class="brand-cap-sep" aria-hidden="true" />
+                <span class="brand-cap-item" role="listitem">{{ cap }}</span>
+              </template>
+            </div>
           </div>
-        </div>
-        <div class="hero-meta">
-          <div class="hero-meta-top sm-mono">MengDeck Desktop</div>
-          <div class="hero-meta-sub">{{ t('workbench.homeBrandMetaSub') }}</div>
         </div>
       </section>
 
@@ -327,40 +319,43 @@ function projectRunning(project: MockProjectSummary): boolean {
         </div>
       </section>
 
-      <!-- Recent Workspaces & Mock Projects -->
+      <!-- Local API Requests & Mock Projects -->
       <div class="bottom-grid">
-        <section class="panel" aria-labelledby="panel-ws-title">
+        <section class="panel" aria-labelledby="panel-req-title" data-testid="welcome-local-requests-panel">
           <div class="panel-head">
             <div class="panel-title-wrap">
-              <FolderOpen :size="15" aria-hidden="true" />
-              <h2 id="panel-ws-title" class="panel-title">{{ t('workbench.homeRecentWorkspaces') }}</h2>
-              <span class="count-chip">{{ workspace.workspaces.length }}</span>
+              <Send :size="15" aria-hidden="true" />
+              <h2 id="panel-req-title" class="panel-title">{{ t('workbench.homeRecentRequests') }}</h2>
+              <span class="count-chip">{{ requests.activeRequests.length }}</span>
             </div>
-            <button type="button" class="quiet-link" data-testid="welcome-open-folder" @click="handleOpenFolder">
-              {{ t('workbench.homeOpenFolderEllipsis') }}
+            <button type="button" class="quiet-link" data-testid="welcome-view-all-requests" @click="handleOpenApiCaller">
+              {{ t('workbench.homeViewAllRequests') }}
             </button>
           </div>
 
-          <div v-if="recentWorkspaces.length > 0" class="row-list">
+          <div v-if="recentRequests.length > 0" class="row-list">
             <button
-              v-for="item in recentWorkspaces"
-              :key="item.record.id"
+              v-for="req in recentRequests"
+              :key="req.id"
               type="button"
               class="row-item"
-              :title="item.record.root_path"
-              @click="handleOpenWorkspace(item.record.id, item.record.name || item.record.project_code)"
+              :title="req.url"
+              @click="handleOpenSavedRequest(req)"
             >
-              <span class="row-tile" aria-hidden="true">
-                <FolderOpen :size="17" :stroke-width="1.75" />
+              <span
+                class="sm-proto-badge sm-proto-badge--sm"
+                :class="`sm-proto-badge--${badgeForRequest(req).tone}`"
+              >
+                {{ badgeForRequest(req).label }}
               </span>
               <span class="row-body">
-                <span class="row-name">{{ item.record.name || item.record.project_code }}</span>
-                <span class="row-sub">{{ formatDisplayPath(item.record.root_path) }}</span>
+                <span class="row-name">{{ req.name || req.url || req.id }}</span>
+                <span class="row-sub sm-mono">{{ req.url || req.directory_path }}</span>
               </span>
               <ChevronRight class="row-chevron" :size="14" aria-hidden="true" />
             </button>
           </div>
-          <p v-else class="empty-note">{{ t('workbench.homeEmptyWorkspaces') }}</p>
+          <p v-else class="empty-note">{{ t('workbench.homeEmptyRequests') }}</p>
         </section>
 
         <section class="panel" aria-labelledby="panel-proj-title">
@@ -430,25 +425,23 @@ function projectRunning(project: MockProjectSummary): boolean {
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  padding-bottom: 24px;
+  padding-bottom: 22px;
   border-bottom: 1px solid var(--sm-wb-border-subtle);
-  margin-bottom: 24px;
+  margin-bottom: 22px;
 }
 
 .brand-lockup {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
 }
 
 .brand-mark {
-  width: 52px;
-  height: 52px;
+  width: 46px;
+  height: 46px;
   display: block;
   flex-shrink: 0;
-  border-radius: var(--sm-wb-radius-lg);
-  box-shadow: 0 0 0 1px var(--sm-wb-border);
 }
 
 .brand-copy {
@@ -458,34 +451,59 @@ function projectRunning(project: MockProjectSummary): boolean {
   min-width: 0;
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
 .brand-title {
   margin: 0;
-  font-size: 24px;
-  font-weight: 650;
+  font-size: 22px;
+  font-weight: 600;
   line-height: 1.15;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
   color: var(--sm-wb-text);
 }
 
-.brand-tagline {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.4;
+.brand-role-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-panel);
+  border: 1px solid var(--sm-wb-border);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
   color: var(--sm-wb-text-secondary);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
-.hero-meta {
-  flex-shrink: 0;
-  text-align: right;
-  font-size: 11px;
-  line-height: 1.7;
+.brand-caps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.35;
   color: var(--sm-wb-text-muted);
 }
 
-.hero-meta-top {
-  font-size: 11px;
-  color: var(--sm-wb-text-secondary);
+.brand-cap-item {
+  white-space: nowrap;
+}
+
+.brand-cap-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--sm-wb-border-strong);
+  flex-shrink: 0;
 }
 
 .section-bar {
@@ -946,7 +964,6 @@ function projectRunning(project: MockProjectSummary): boolean {
     padding: 20px 20px 28px;
   }
 
-  .hero-meta,
   .section-hint {
     display: none;
   }

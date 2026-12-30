@@ -700,7 +700,7 @@ test('options control multiline, indent, redirects, timeout, auto headers, trimB
   assert.equal(singleLine.includes('\n'), false)
   assert.equal(singleLine.includes('--location'), false)
   assert.equal(singleLine.includes('--max-time'), false)
-  assert.equal(singleLine.includes('User-Agent: SimMock/1.0.0'), false)
+  assert.equal(singleLine.includes('User-Agent: MengDeck/1.0.0'), false)
   assert.ok(singleLine.includes('   padded body   '))
 
   const fourSpaces = generateCodeSnippet(state, 'python_requests', {
@@ -791,8 +791,10 @@ test('UI wiring: single split button and response-pane code snippet tab', () => 
     'utf8',
   )
   assert.equal(topBar.includes('toggleSplitDirection'), false)
-  assert.equal(apiPane.includes('toggleSplitDirection'), false)
-  assert.equal((tabStrip.match(/toggleSplitDirection/g) ?? []).length, 1)
+  assert.equal(tabStrip.includes('toggleSplitDirection'), false)
+  assert.equal((apiPane.match(/toggleSplitDirection/g) ?? []).length, 1)
+  assert.ok(respPane.includes('data-testid="api-split-layout-btn"'))
+  assert.ok(respPane.includes('data-testid="api-reset-layout-btn"'))
   assert.equal(apiPane.includes('copy-curl-btn'), false)
   assert.equal(apiPane.includes('handleCopyCurl'), false)
   assert.ok(respPane.includes('response-tab-code-snippet'))

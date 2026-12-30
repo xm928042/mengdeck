@@ -18,7 +18,9 @@ frontend/dist/
 
 # Rust / Tauri
 src-tauri/target/
-src-tauri/simmock-root-ca.crt
+src-tauri/mengdeck-root-ca.crt
+*.key
+*.pem
 
 # OS
 .DS_Store

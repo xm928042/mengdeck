@@ -26,6 +26,7 @@ import {
   type DebugBodyMode,
   type TabDebugState,
 } from '../../stores/debug.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import type {
   GrpcCallType,
   JsonValue,
@@ -155,13 +156,12 @@ const binaryMimeType = computed(() =>
   props.state.binaryFilePath.trim() ? inferMimeFromFilePath(props.state.binaryFilePath) : 'application/octet-stream',
 )
 
-function showBodyNotice(msg: string): void {
-  formatNotice.value = msg
-  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
-  formatNoticeTimer = setTimeout(() => {
-    formatNotice.value = ''
-    formatNoticeTimer = null
-  }, 2000)
+function showBodyNotice(msg: string, level: 'success' | 'error' = 'success'): void {
+  useNotificationsStore().notify({
+    level,
+    source: 'api',
+    title: msg,
+  })
 }
 
 const mpTableWrapRef = ref<HTMLElement | null>(null)
@@ -553,12 +553,7 @@ function handleFormatJson(target: 'http' | 'graphql_vars' | 'grpc'): void {
   } else {
     props.state.grpcMessageJson = res.text
   }
-  formatNotice.value = res.message
-  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
-  formatNoticeTimer = setTimeout(() => {
-    formatNotice.value = ''
-    formatNoticeTimer = null
-  }, 2000)
+  showBodyNotice(res.message)
 }
 
 // GraphQL Introspection summary
@@ -758,7 +753,6 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="toolbar-right">
-          <span v-if="formatNotice" class="format-notice">{{ formatNotice }}</span>
           <button
             v-if="canBeautifyBody"
             type="button"

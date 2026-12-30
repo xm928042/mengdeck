@@ -26,6 +26,7 @@ import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 import BatchVarModal from './BatchVarModal.vue'
 import { useBankStore } from '../../stores/bank.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -41,6 +42,7 @@ import type {
   JsonValue,
 } from '../../types/host.ts'
 import { cloneValue } from '../../utils/apiDraft.ts'
+import type { RichTooltipMetaItem, RichTooltipPayload } from '../../utils/globalTooltip.ts'
 import {
   bankSetSecretScope,
   bankVarSecretScope,
@@ -102,10 +104,30 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const storage = useStorageStore()
 const bank = useBankStore()
+const notifications = useNotificationsStore()
 
 const activeSubTab = ref<BankSubTab>('sets')
 const saveNotice = ref('')
 const saveActionError = ref('')
+
+watch(saveNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'bank', title: msg })
+})
+watch(saveActionError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'bank', title: msg })
+})
+watch(
+  () => bank.personalError,
+  (err) => {
+    if (err) {
+      notifications.notify({
+        level: 'error',
+        source: 'bank',
+        title: formatHostError(err, workbench.locale),
+      })
+    }
+  },
+)
 
 const isPersonalMode = computed<boolean>(() => bank.bankMode === 'personal')
 
@@ -594,6 +616,86 @@ async function persistSetMutation(nextSet: BankVariableSetSpec, originalSlug?: s
   if (!updated) return false
   selectedSetSlug.value = updated.slug
   return true
+}
+
+function bankSetTooltip(set: BankVariableSetSpec): RichTooltipPayload {
+  return {
+    badge: set.slug === 'global' || set.is_builtin ? t('bank.setBuiltinBadge') : 'SET',
+    badgeTone: set.slug === 'global' || set.is_builtin ? 'neutral' : 'accent',
+    prefix: `vars.${set.slug}.*`,
+    title: set.name || set.slug,
+    subtitle: set.description?.trim() || undefined,
+    subtitleMono: false,
+    meta: [
+      { label: t('notifications.richTip.vars'), value: String(set.variables.length), mono: true },
+      { label: t('notifications.richTip.ops'), value: String(set.operations.length), mono: true },
+    ],
+  }
+}
+
+function bankVarTooltip(v: BankVariableSpec): RichTooltipPayload {
+  return {
+    badge: v.is_secret ? t('notifications.richTip.secret') : t('notifications.richTip.plain'),
+    badgeTone: v.is_secret ? 'warning' : 'neutral',
+    prefix: v.key,
+    title: v.name || v.key,
+    subtitle: v.is_secret ? undefined : (v.value ?? undefined),
+    subtitleMono: true,
+    meta: v.source ? [{ label: t('notifications.richTip.source'), value: v.source }] : undefined,
+  }
+}
+
+function bankOpTooltip(op: BankOperationSpec): RichTooltipPayload {
+  const badge =
+    op.op_type === 'http_call' ? 'HTTP' : op.op_type === 'redis_cmd' ? 'REDIS' : 'SQL'
+  const subtitle =
+    op.op_type === 'http_call'
+      ? `${op.http_config?.method ?? 'GET'} ${op.http_config?.url ?? ''}`.trim()
+      : op.op_type === 'redis_cmd'
+        ? `${op.redis_command ?? ''} ${(op.redis_args ?? []).join(' ')}`.trim()
+        : op.sql_text?.trim() || undefined
+  const meta: RichTooltipMetaItem[] = [
+    {
+      label: t('notifications.richTip.type'),
+      value: op.is_write ? t('notifications.richTip.write') : t('notifications.richTip.readOnly'),
+      tone: op.is_write ? 'warning' : 'default',
+    },
+    { label: t('notifications.richTip.timeout'), value: `${op.timeout_ms}ms`, mono: true },
+  ]
+  if (op.datasource_key) {
+    meta.push({ label: t('notifications.richTip.target'), value: op.datasource_key, mono: true })
+  }
+  return {
+    badge,
+    badgeTone: op.op_type === 'http_call' ? 'get' : op.op_type === 'redis_cmd' ? 'danger' : 'post',
+    prefix: op.key,
+    title: op.name || op.key,
+    subtitle,
+    subtitleMono: true,
+    meta,
+  }
+}
+
+function bankDsTooltip(ds: DataSourceSpec): RichTooltipPayload {
+  const endpoint = ds.host
+    ? `${ds.host}${ds.port ? `:${ds.port}` : ''}${ds.database_name ? `/${ds.database_name}` : ''}`
+    : ds.database_name || undefined
+  return {
+    badge: ds.db_type.toUpperCase(),
+    badgeTone: ds.is_enabled ? 'success' : 'neutral',
+    prefix: ds.key,
+    title: ds.name || ds.key,
+    subtitle: endpoint,
+    subtitleMono: true,
+    meta: [
+      {
+        label: t('notifications.richTip.status'),
+        value: ds.is_enabled ? t('notifications.richTip.enabled') : t('notifications.richTip.disabled'),
+        tone: ds.is_enabled ? 'success' : 'default',
+      },
+      { label: t('notifications.richTip.scope'), value: scopeLabel(ds.scope) },
+    ],
+  }
 }
 
 function selectVariableSet(slug: string): void {
@@ -1364,6 +1466,37 @@ watch(
   },
 )
 
+watch(dsNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'bank', title: msg })
+})
+watch(dsError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'bank', title: msg })
+})
+watch(varNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'bank', title: msg })
+})
+watch(varError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'bank', title: msg })
+})
+watch(selectedDsTestError, (err) => {
+  if (err) {
+    notifications.notify({
+      level: 'error',
+      source: 'bank',
+      title: formatHostError(err, workbench.locale),
+    })
+  }
+})
+watch(selectedOpExecError, (err) => {
+  if (err) {
+    notifications.notify({
+      level: 'error',
+      source: 'bank',
+      title: formatHostError(err, workbench.locale),
+    })
+  }
+})
+
 onBeforeUnmount(() => {
   clearAllSecretBuffers()
 })
@@ -1455,17 +1588,6 @@ onBeforeUnmount(() => {
             <li v-for="(err, idx) in bankValidationErrors" :key="idx">{{ err }}</li>
           </ul>
         </div>
-      </div>
-
-      <div v-if="saveNotice" class="sm-alert sm-alert--success">
-        <CheckCircle2 :size="14" class="banner-icon" />
-        <span>{{ saveNotice }}</span>
-      </div>
-      <div v-if="saveActionError || bank.personalError" class="sm-alert sm-alert--danger" role="alert">
-        <AlertTriangle :size="14" class="banner-icon" />
-        <span>
-          {{ saveActionError || (bank.personalError ? formatHostError(bank.personalError, workbench.locale) : '') }}
-        </span>
       </div>
 
       <div class="sm-subtabs sm-bank-subtabs" role="tablist">
@@ -1579,6 +1701,7 @@ onBeforeUnmount(() => {
           <button
             v-for="set in activeSets"
             :key="set.slug"
+            v-rich-tooltip="bankSetTooltip(set)"
             type="button"
             class="sm-bank-list-item"
             :class="{ 'is-selected': selectedSet?.slug === set.slug }"
@@ -1684,15 +1807,6 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="varNotice" class="sm-alert sm-alert--success">
-              <CheckCircle2 :size="14" class="banner-icon" />
-              <span>{{ varNotice }}</span>
-            </div>
-            <div v-if="varError" class="sm-alert sm-alert--danger" role="alert">
-              <AlertTriangle :size="14" class="banner-icon" />
-              <span>{{ varError }}</span>
-            </div>
-
             <div class="bank-inline-grid">
               <div class="inline-list sm-scroll">
                 <div v-if="selectedSetVariables.length === 0" class="bank-list-empty">
@@ -1701,6 +1815,7 @@ onBeforeUnmount(() => {
                 <button
                   v-for="v in selectedSetVariables"
                   :key="v.key"
+                  v-rich-tooltip="bankVarTooltip(v)"
                   type="button"
                   class="sm-bank-list-item"
                   :class="{ 'is-selected': selectedVarKey === v.key }"
@@ -1888,6 +2003,7 @@ onBeforeUnmount(() => {
                 <button
                   v-for="op in selectedSetOperations"
                   :key="op.key"
+                  v-rich-tooltip="bankOpTooltip(op)"
                   type="button"
                   class="sm-bank-list-item"
                   :class="{ 'is-selected': selectedOp?.key === op.key }"
@@ -2234,6 +2350,7 @@ onBeforeUnmount(() => {
           <button
             v-for="ds in datasources"
             :key="ds.key"
+            v-rich-tooltip="bankDsTooltip(ds)"
             type="button"
             class="sm-bank-list-item"
             :class="{ 'is-selected': selectedDs?.key === ds.key }"
@@ -2325,19 +2442,6 @@ onBeforeUnmount(() => {
                 }}
               </span>
             </div>
-            <div v-if="selectedDsTestError" class="sm-alert sm-alert--danger">
-              <AlertTriangle :size="14" class="banner-icon" />
-              <span>{{ formatHostError(selectedDsTestError, workbench.locale) }}</span>
-            </div>
-            <div v-if="dsNotice" class="sm-alert sm-alert--success">
-              <CheckCircle2 :size="14" class="banner-icon" />
-              <span>{{ dsNotice }}</span>
-            </div>
-            <div v-if="dsError" class="sm-alert sm-alert--danger">
-              <AlertTriangle :size="14" class="banner-icon" />
-              <span>{{ dsError }}</span>
-            </div>
-
             <div class="sm-field-grid">
               <div class="sm-field">
                 <label class="sm-field-label" for="sm-bank-ds-key">{{ t('bank.dsKeyLabel') }}</label>

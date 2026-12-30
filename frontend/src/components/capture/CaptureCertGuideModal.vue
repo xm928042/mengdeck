@@ -39,14 +39,14 @@ const trustClass = computed(() => {
 })
 
 const platformCmd = computed(() => {
-  const certPath = capture.caInfo?.cert_path ?? 'simmock-root-ca.crt'
+  const certPath = capture.caInfo?.cert_path ?? 'mengdeck-root-ca.crt'
   if (activeOsTab.value === 'macos') {
     return `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${certPath}"`
   }
   if (activeOsTab.value === 'windows') {
     return `certutil -user -addstore Root "${certPath}"`
   }
-  return `sudo cp "${certPath}" /usr/local/share/ca-certificates/simmock-root-ca.crt && sudo update-ca-certificates`
+  return `sudo cp "${certPath}" /usr/local/share/ca-certificates/mengdeck-root-ca.crt && sudo update-ca-certificates`
 })
 
 watch(
@@ -65,7 +65,7 @@ function closeModal(): void {
 async function handleExport(): Promise<void> {
   busy.value = true
   try {
-    const dest = await hostClient.saveFile('simmock-root-ca.crt')
+    const dest = await hostClient.saveFile('mengdeck-root-ca.crt')
     if (!dest) return
     const res = await capture.exportCa(dest)
     if (res) {
@@ -166,7 +166,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeyDown))
               </div>
               <div class="cert-row">
                 <span class="cert-label">{{ t('capture.cert.subjectLabel') }}</span>
-                <span class="sm-mono">{{ capture.caInfo?.subject || 'SimMock Local Proxy CA' }}</span>
+                <span class="sm-mono">{{ capture.caInfo?.subject || 'MengDeck Local Proxy CA' }}</span>
               </div>
               <div class="cert-row">
                 <span class="cert-label">{{ t('capture.cert.fingerprintLabel') }}</span>

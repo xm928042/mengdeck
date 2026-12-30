@@ -9,13 +9,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Columns2,
   Copy,
   Download,
   FileDown,
   GitCompare,
   Loader2,
   Play,
+  RotateCcw,
   RotateCw,
+  Rows2,
   Server,
   Sparkles,
   Trash2,
@@ -32,6 +35,7 @@ import {
   type DebugResponseTab,
   type TabDebugState,
 } from '../../stores/debug.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useWorkbenchStore, type SplitDirection } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -68,11 +72,15 @@ const props = withDefaults(
     collapsed?: boolean
     splitDirection?: SplitDirection
     showSaveToMock?: boolean
+    showSplitControls?: boolean
+    hasCustomSplitSize?: boolean
   }>(),
   {
     collapsed: false,
     splitDirection: 'vertical',
     showSaveToMock: true,
+    showSplitControls: false,
+    hasCustomSplitSize: false,
   },
 )
 
@@ -81,6 +89,8 @@ const emit = defineEmits<{
   (event: 'toggle-collapse'): void
   (event: 'save-to-mock'): void
   (event: 'retry-request'): void
+  (event: 'toggle-split'): void
+  (event: 'reset-split'): void
 }>()
 
 const { t } = useI18n()
@@ -93,6 +103,7 @@ const expectedSourceOptions = computed<SmSelectOption[]>(() => [
   { value: '__manual__', label: t('api.schemaDiffManualJson') },
 ])
 const debug = useDebugStore()
+const notifications = useNotificationsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const startingMock = ref(false)
@@ -131,13 +142,43 @@ async function handleStartMockAndRetry(): Promise<void> {
   }
 }
 
+watch(
+  () => props.state.lastError,
+  (err) => {
+    if (!err) return
+    const text = errorBannerText.value
+    if (!text) return
+    const isMockHint = Boolean(mockNotRunningMatch.value && workspace.activeWorkspaceId)
+    notifications.notify({
+      level: mockNotRunningMatch.value ? 'warning' : 'error',
+      source: 'api',
+      title: text,
+      detail: props.state.url ? `${props.state.method} ${props.state.url}` : undefined,
+      dedupeKey: `api-req-err:${props.tabId}`,
+      actions: [
+        isMockHint
+          ? {
+              id: 'start-mock-retry',
+              label: isMockRunningNow.value ? t('api.retryRequest') : t('api.startMockAndRetry'),
+              variant: 'primary',
+              onClick: () => handleStartMockAndRetry(),
+            }
+          : {
+              id: 'retry-request',
+              label: t('api.retryRequest'),
+              variant: 'default',
+              onClick: () => emit('retry-request'),
+            },
+      ],
+    })
+  },
+)
+
 const MAX_MONACO_CHARS = 2 * 1024 * 1024
 
 const bodyViewMode = ref<'pretty' | 'raw' | 'preview'>('pretty')
 const wordWrap = ref<'on' | 'off'>('on')
 const copiedNotice = ref(false)
-const savedFileNotice = ref<string | null>(null)
-const saveFileError = ref('')
 const previewBlobUrl = ref<string | null>(null)
 const previewMounted = ref(false)
 const previewHtmlSrcdoc = shallowRef('')
@@ -844,7 +885,6 @@ function inferDownloadFilename(): string {
 }
 
 async function handleSaveResponseToFile(): Promise<void> {
-  saveFileError.value = ''
   const defaultName = inferDownloadFilename()
   const base64 =
     props.state.protocol === 'http' ? (props.state.httpResult?.body_base64 ?? null) : null
@@ -869,14 +909,17 @@ async function handleSaveResponseToFile(): Promise<void> {
       anchor.download = defaultName
       anchor.click()
       URL.revokeObjectURL(url)
-      savedFileNotice.value = t('api.responseDownloaded', { bytes: blob.size })
-      if (savedFileTimer) clearTimeout(savedFileTimer)
-      savedFileTimer = setTimeout(() => {
-        savedFileNotice.value = null
-        savedFileTimer = null
-      }, 2500)
+      notifications.notify({
+        level: 'success',
+        source: 'api',
+        title: t('api.responseDownloaded', { bytes: blob.size }),
+      })
     } catch (err: unknown) {
-      saveFileError.value = formatHostError(err, workbench.locale)
+      notifications.notify({
+        level: 'error',
+        source: 'api',
+        title: formatHostError(err, workbench.locale),
+      })
     }
     return
   }
@@ -885,14 +928,17 @@ async function handleSaveResponseToFile(): Promise<void> {
     const picked = await hostClient.saveFile(defaultName)
     if (!picked) return
     const written = await hostClient.debugSaveResponseFile(picked, base64, base64 ? null : text)
-    savedFileNotice.value = t('api.responseDownloaded', { bytes: written })
-    if (savedFileTimer) clearTimeout(savedFileTimer)
-    savedFileTimer = setTimeout(() => {
-      savedFileNotice.value = null
-      savedFileTimer = null
-    }, 2500)
+    notifications.notify({
+      level: 'success',
+      source: 'api',
+      title: t('api.responseDownloaded', { bytes: written }),
+    })
   } catch (err: unknown) {
-    saveFileError.value = formatHostError(err, workbench.locale)
+    notifications.notify({
+      level: 'error',
+      source: 'api',
+      title: formatHostError(err, workbench.locale),
+    })
   }
 }
 
@@ -920,8 +966,12 @@ async function handleCopyResponse(): Promise<void> {
       copiedNotice.value = false
       copiedTimer = null
     }, 1800)
-  } catch {
-    // Clipboard unavailable in restricted environment.
+  } catch (err: unknown) {
+    notifications.notify({
+      level: 'error',
+      source: 'api',
+      title: formatHostError(err, workbench.locale),
+    })
   }
 }
 
@@ -997,7 +1047,6 @@ async function handleRunTemplatize(): Promise<void> {
 
 onBeforeUnmount(() => {
   if (copiedTimer) clearTimeout(copiedTimer)
-  if (savedFileTimer) clearTimeout(savedFileTimer)
   clearFormattedCache()
   resetPreviewState()
 })
@@ -1144,6 +1193,53 @@ function handleConfirmAppendStub(): void {
         </button>
 
         <button
+          v-if="showSplitControls && hasCustomSplitSize && !collapsed"
+          type="button"
+          class="resp-head-icon-btn"
+          :title="t('workbench.resetSplitSizeTip')"
+          :aria-label="t('workbench.resetSplitSizeTip')"
+          data-testid="api-reset-layout-btn"
+          @click.stop="emit('reset-split')"
+        >
+          <RotateCcw :size="12" aria-hidden="true" />
+        </button>
+
+        <button
+          v-if="showSplitControls"
+          type="button"
+          class="resp-head-icon-btn"
+          :title="
+            splitDirection === 'horizontal'
+              ? t('workbench.splitVertical')
+              : t('workbench.splitHorizontal')
+          "
+          :aria-label="
+            splitDirection === 'horizontal'
+              ? t('workbench.splitVertical')
+              : t('workbench.splitHorizontal')
+          "
+          data-testid="api-split-layout-btn"
+          @click.stop="emit('toggle-split')"
+        >
+          <span class="resp-split-icon-swap" aria-hidden="true">
+            <span
+              class="resp-split-icon-swap__layer resp-split-icon-swap__layer--rows"
+              :class="{ 'is-visible': splitDirection === 'horizontal' }"
+              data-sm-motion-preserve
+            >
+              <Rows2 :size="13" />
+            </span>
+            <span
+              class="resp-split-icon-swap__layer resp-split-icon-swap__layer--cols"
+              :class="{ 'is-visible': splitDirection !== 'horizontal' }"
+              data-sm-motion-preserve
+            >
+              <Columns2 :size="13" />
+            </span>
+          </span>
+        </button>
+
+        <button
           type="button"
           class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
           :aria-expanded="!collapsed"
@@ -1165,39 +1261,6 @@ function handleConfirmAppendStub(): void {
 
     <Transition name="sm-resp-body">
       <div v-if="!collapsed" class="response-body-shell">
-      <!-- Error Banner -->
-      <div v-if="state.lastError" class="response-banner">
-        <div
-          class="sm-alert response-banner-alert"
-          :class="mockNotRunningMatch ? 'sm-alert--warning' : 'sm-alert--danger'"
-          role="alert"
-        >
-          <XCircle :size="15" class="banner-icon" />
-          <span class="response-banner-text">{{ errorBannerText }}</span>
-          <button
-            v-if="mockNotRunningMatch && workspace.activeWorkspaceId"
-            type="button"
-            class="sm-btn sm-btn--sm response-banner-action"
-            :class="{ 'sm-btn--primary': !isMockRunningNow }"
-            :disabled="startingMock || state.running"
-            @click="handleStartMockAndRetry"
-          >
-            <Loader2 v-if="startingMock" :size="12" class="spin-icon" />
-            <Play v-else-if="!isMockRunningNow" :size="12" />
-            <RotateCw v-else :size="12" />
-            <span>
-              {{
-                startingMock
-                  ? t('api.startingMock')
-                  : isMockRunningNow
-                    ? t('api.retryRequest')
-                    : t('api.startMockAndRetry')
-              }}
-            </span>
-          </button>
-        </div>
-      </div>
-
     <!-- Templatize Preview Card -->
     <div v-if="templatizeOpen && state.templatizeResult !== null" class="templatize-drawer">
       <div class="templatize-header">
@@ -1392,9 +1455,6 @@ function handleConfirmAppendStub(): void {
           </div>
 
           <div class="body-toolbar-actions">
-            <span v-if="savedFileNotice" class="saved-file-notice">{{ savedFileNotice }}</span>
-            <span v-else-if="saveFileError" class="save-file-error">{{ saveFileError }}</span>
-
             <span v-if="bodyViewMode === 'pretty' && formattingPretty" class="format-loading-hint">
               <Loader2 :size="11" class="spin-icon" />
               <span>{{ t('api.responseFormatting') }}</span>
@@ -2102,30 +2162,6 @@ function handleConfirmAppendStub(): void {
   justify-content: flex-start;
 }
 
-.response-banner {
-  padding: 8px 12px 0;
-}
-
-.response-banner-alert {
-  align-items: center;
-  gap: 10px;
-}
-
-.response-banner-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  word-break: break-word;
-}
-
-.response-banner-action {
-  margin-left: auto;
-  flex-shrink: 0;
-}
-
-.banner-icon {
-  flex-shrink: 0;
-}
-
 .templatize-drawer {
   margin: 8px 12px 0;
   padding: 10px;
@@ -2570,5 +2606,78 @@ function handleConfirmAppendStub(): void {
 .empty-muted {
   color: var(--sm-wb-text-muted);
   font-size: 12px;
+}
+
+.resp-head-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.resp-head-icon-btn:hover:not(:disabled) {
+  background: var(--sm-wb-hover);
+  border-color: var(--sm-wb-border);
+  color: var(--sm-wb-text);
+}
+
+.resp-head-icon-btn:focus-visible {
+  outline: none;
+  border-color: var(--sm-wb-accent);
+  box-shadow: 0 0 0 2px var(--sm-wb-accent-soft);
+}
+
+.resp-split-icon-swap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+
+.resp-split-icon-swap__layer {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    transform 360ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 260ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.resp-split-icon-swap__layer--rows {
+  transform: rotate(-90deg) scale(0.6);
+}
+
+.resp-split-icon-swap__layer--cols {
+  transform: rotate(90deg) scale(0.6);
+}
+
+.resp-split-icon-swap__layer.is-visible {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .resp-split-icon-swap__layer {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
 }
 </style>

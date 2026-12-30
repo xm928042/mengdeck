@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use simmock_matcher::MatchType;
 use simmock_protocol::{
     contains_pem_private_key_in_str, contains_smp_or_smu_token_in_json,
@@ -1886,6 +1887,7 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
         let mut parse_errors = Vec::new();
         let proto_sources =
             load_manifest_proto_sources(&canonical_root, &project, &mut parse_errors)?;
+        validate_non_proto_manifest_assets(&canonical_root, &project, &mut parse_errors)?;
         let (requests, request_directories) =
             load_split_requests(&canonical_root, &mut parse_errors)?;
         return Ok(WorkspaceLoadResult {
@@ -1953,6 +1955,7 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
     };
 
     let proto_sources = load_manifest_proto_sources(&canonical_root, &project, &mut parse_errors)?;
+    validate_non_proto_manifest_assets(&canonical_root, &project, &mut parse_errors)?;
 
     Ok(WorkspaceLoadResult {
         project,
@@ -2699,6 +2702,147 @@ fn load_manifest_proto_sources(
     }
 
     Ok(proto_sources)
+}
+
+/// Maximum asset blob size accepted for desktop materialization/upload (aligned with Server, 32 MiB).
+pub(crate) const MAX_ASSET_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
+const PROTECTED_ASSET_FILES: &[&str] = &["simmock.project.json", ".gitignore", "assets/assets.json"];
+const PROTECTED_ASSET_TOP_DIRS: &[&str] = &[
+    "apis",
+    "environments",
+    "bank",
+    "scenarios",
+    "load_plans",
+    "requests",
+    ".git",
+    ".simmock-cache",
+];
+
+/// Validates an `assets_manifest` target path: safe relative path that never overwrites
+/// workspace-managed files (`simmock.project.json`, `.gitignore`, `assets/assets.json`) or
+/// managed directories (`apis/`, `environments/`, `bank/`, `scenarios/`, `load_plans/`,
+/// `requests/`, `.git/`, `.simmock-cache/`). Matching is case-insensitive.
+pub(crate) fn validate_asset_target_relative_path(rel: &str) -> Result<PathBuf, DesktopHostError> {
+    let clean = validate_relative_path(rel)?;
+    let segments: Vec<String> = clean
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let joined = segments.join("/").to_ascii_lowercase();
+    let first = segments
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let protected_file = PROTECTED_ASSET_FILES.iter().any(|f| joined == *f);
+    let protected_dir = PROTECTED_ASSET_TOP_DIRS.iter().any(|d| first == *d);
+    if protected_file || protected_dir {
+        return Err(invalid_workspace_path_error(
+            format!("资源路径 `{rel}` 指向工作区受管文件或目录，禁止覆写"),
+            format!("Asset path `{rel}` targets a workspace-managed file or directory and is rejected"),
+        ));
+    }
+    Ok(clean)
+}
+
+/// Returns `Ok(true)` when the asset at `rel` exists as a regular file whose SHA-256 equals
+/// `expected_sha256`, `Ok(false)` when missing or mismatched.
+pub(crate) fn local_asset_matches_sha256(
+    root: &Path,
+    rel: &str,
+    expected_sha256: &str,
+) -> Result<bool, DesktopHostError> {
+    let path = resolve_safe_workspace_path(root, rel)?;
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(DesktopHostError::io(
+                format!("无法检查资源文件 `{rel}`"),
+                format!("Failed to inspect asset file `{rel}`"),
+                err,
+            ))
+        }
+        Ok(_) => {}
+    }
+    if !path.is_file() {
+        return Err(invalid_workspace_path_error(
+            format!("资源路径 `{rel}` 不是普通文件"),
+            format!("Asset path `{rel}` is not a regular file"),
+        ));
+    }
+    let meta = fs::metadata(&path).map_err(|err| {
+        DesktopHostError::io(
+            format!("无法读取资源文件元数据 `{rel}`"),
+            format!("Failed to read asset metadata `{rel}`"),
+            err,
+        )
+    })?;
+    if meta.len() > MAX_ASSET_BLOB_BYTES as u64 {
+        return Ok(false);
+    }
+    let bytes = fs::read(&path).map_err(|err| {
+        DesktopHostError::io(
+            format!("读取资源文件失败 `{rel}`"),
+            format!("Failed to read asset file `{rel}`"),
+            err,
+        )
+    })?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    Ok(actual == expected_sha256.trim().to_ascii_lowercase())
+}
+
+/// Isolates missing/invalid `DatasetCsv` and `MockAttachment` files into `parse_errors`
+/// (path traversal / escaping symlinks remain hard errors).
+fn validate_non_proto_manifest_assets(
+    canonical_root: &Path,
+    project: &SimMockProjectEnvelope,
+    parse_errors: &mut Vec<WorkspaceParseError>,
+) -> Result<(), DesktopHostError> {
+    for entry in project
+        .assets_manifest
+        .iter()
+        .filter(|item| item.kind != AssetKind::Proto)
+    {
+        let (label_zh, label_en) = match entry.kind {
+            AssetKind::DatasetCsv => ("CSV 数据集文件", "CSV dataset file"),
+            _ => ("Mock 附件文件", "Mock attachment file"),
+        };
+        let resolved = resolve_safe_workspace_path(canonical_root, &entry.relative_path)?;
+        match fs::symlink_metadata(&resolved) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: entry.relative_path.clone(),
+                    error: DesktopHostError::not_found(
+                        format!("{label_zh} `{}`", entry.relative_path),
+                        format!("{label_en} `{}`", entry.relative_path),
+                    ),
+                });
+            }
+            Err(err) => parse_errors.push(WorkspaceParseError {
+                relative_path: entry.relative_path.clone(),
+                error: DesktopHostError::io(
+                    format!("无法检查{label_zh} `{}`", entry.relative_path),
+                    format!("Failed to inspect {label_en} `{}`", entry.relative_path),
+                    err,
+                ),
+            }),
+            Ok(_) => {
+                if !resolved.is_file() {
+                    parse_errors.push(WorkspaceParseError {
+                        relative_path: entry.relative_path.clone(),
+                        error: invalid_workspace_path_error(
+                            format!("{label_zh} `{}` 不是普通文件", entry.relative_path),
+                            format!("{label_en} `{}` is not a regular file", entry.relative_path),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn canonicalize_workspace_root(root: &Path) -> Result<PathBuf, DesktopHostError> {
@@ -5708,5 +5852,107 @@ mod tests {
             let err = load_workspace(&mono_dir).expect_err("invalid standalone field must fail");
             assert_eq!(err.code, "desktop.invalid_json");
         }
+    }
+}
+
+#[cfg(test)]
+mod asset_target_tests {
+    use super::*;
+    use simmock_protocol::AssetManifestEntry;
+
+    #[test]
+    fn asset_target_path_allows_regular_paths_and_rejects_managed_targets() {
+        for ok in [
+            "demo/greeter.proto",
+            "demo/user/user_service.proto",
+            "billing/invoice.proto",
+            "data/products.csv",
+            "files/invoice.txt",
+            "assets/logo.png",
+            "protos/a.proto",
+            "datasets/a.csv",
+        ] {
+            assert!(validate_asset_target_relative_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "simmock.project.json",
+            "SIMMOCK.PROJECT.JSON",
+            ".gitignore",
+            "assets/assets.json",
+            "Assets/Assets.JSON",
+            "apis/x.api.json",
+            "environments/a.env.json",
+            "bank/datasources.json",
+            "scenarios/a.scenario.json",
+            "load_plans/a.load.json",
+            "requests/collection.json",
+            ".git/config",
+            ".simmock-cache/x",
+            "../escape.proto",
+            "/abs.proto",
+            "",
+        ] {
+            let err = validate_asset_target_relative_path(bad).expect_err(bad);
+            assert_eq!(err.code, "desktop.invalid_workspace_path", "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_asset_sha256_match_detects_missing_mismatch_and_match() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let digest = format!("{:x}", Sha256::digest(b"hello"));
+        assert!(!local_asset_matches_sha256(root, "data/a.csv", &digest).expect("missing"));
+        fs::create_dir_all(root.join("data")).expect("mkdir");
+        fs::write(root.join("data/a.csv"), b"hello").expect("write");
+        assert!(local_asset_matches_sha256(root, "data/a.csv", &digest.to_ascii_uppercase()).expect("match"));
+        fs::write(root.join("data/a.csv"), b"changed").expect("write");
+        assert!(!local_asset_matches_sha256(root, "data/a.csv", &digest).expect("mismatch"));
+    }
+
+    #[test]
+    fn load_workspace_isolates_missing_csv_and_attachment_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("ws");
+        let mut project = create_default_project("assets", "Assets", 8787);
+        project.assets_manifest = vec![
+            AssetManifestEntry {
+                asset_key: "products-csv".to_string(),
+                kind: AssetKind::DatasetCsv,
+                relative_path: "data/products.csv".to_string(),
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+                mime_type: "text/csv".to_string(),
+            },
+            AssetManifestEntry {
+                asset_key: "invoice".to_string(),
+                kind: AssetKind::MockAttachment,
+                relative_path: "files/invoice.txt".to_string(),
+                sha256: "b".repeat(64),
+                size_bytes: 1,
+                mime_type: "text/plain".to_string(),
+            },
+        ];
+        save_workspace(&root, &project, None).expect("save");
+        let loaded = load_workspace(&root).expect("load");
+        let missing: Vec<_> = loaded
+            .parse_errors
+            .iter()
+            .map(|e| (e.relative_path.as_str(), e.error.code.as_str()))
+            .collect();
+        assert_eq!(
+            missing,
+            vec![
+                ("data/products.csv", "desktop.not_found"),
+                ("files/invoice.txt", "desktop.not_found"),
+            ]
+        );
+
+        fs::create_dir_all(root.join("data")).expect("mkdir");
+        fs::create_dir_all(root.join("files")).expect("mkdir");
+        fs::write(root.join("data/products.csv"), "id\n1\n").expect("write");
+        fs::write(root.join("files/invoice.txt"), "inv").expect("write");
+        let healthy = load_workspace(&root).expect("load");
+        assert!(healthy.parse_errors.is_empty(), "{:?}", healthy.parse_errors);
     }
 }

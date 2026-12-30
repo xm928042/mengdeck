@@ -2,8 +2,8 @@
 
 ## 1. 核心工作流（双工作台 + 6 步闭环）
 
-1. **打开或新建 Git 友好工作区（Workspace）**：应用启动默认停在**首页品牌启动台**（顶部官方 MengDeck 船帆 Logo + 品牌字标与定位语「接口调试 · Mock 服务 · 网络抓包」，通栏细线分隔；中部「核心能力」三张等权卡片：**快速请求**（单入口直达调试标签页）、**Mock 中心**（卡片进入 Mock 模块，卡片底部栏实时显示统一网关状态并可原地 **启动 / 停止**）、**网络抓包**（卡片进入抓包模块，卡片底部栏实时显示抓包代理状态并可原地 **启动 / 停止**）；下方为带数量徽标的 **「最近工作区」** 与 **「Mock 项目」** 列表面板）；左侧模块栏顶部 **「首页」** 图标可随时切回欢迎页（即使已打开工作区或请求标签页）；可通过系统菜单 `文件 → 打开工作区目录…`（`⌘O` / `Ctrl+O`）、命令面板（`⌘K`）中的 **「打开工作区目录…」** 或已注册工作区项打开/切换工作区。在顶栏工作区展开列表中，鼠标悬浮或键盘聚焦任一项目即可查看其完整存放地址，每行右侧提供「在访达 / 资源管理器中打开目录」与「从列表移除工作区（不删除本地文件）」按钮。弹窗内选择目录后若根部已存在 `simmock.project.json`，将立即自动回填项目标识、名称与默认端口，并将主按钮切换为 **「打开工作区」**；若选择外层父目录，则采用 `<工作区名称>/` 子目录模式存放全部数据（若已存在同名未初始化目录或直选同名目录，则直接复用不再嵌套；若填写的目标子目录已存在工作区，也会即时预警并提供「直接打开该工作区」按钮）。打开目录以 `simmock.project.json` 为固定指纹索引：直选工作区目录直接打开；直选包含单个工作区的外层父目录会自动定位打开，包含多个工作区时会列出候选子目录名引导点选。打开仅包含 `apis/` 的存量工作区时，原有路由全部归属「Mock 服务」，可在「API 调用」空状态按需新建或一键复制生成初始请求集合。
-2. **在「API 调用」进行日常联调**：左侧默认进入独立的 **API 调用**工作台，支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、集合目录与本地历史记录（`集合 | 历史` 切换，持久化至应用私有 SQLite WAL，支持重放与存为集合）、环境变量替换、HTTP 断言、一键 **「填入本地 Mock 地址」**、在途请求 **「取消」** 以及仅保留于请求栏最右的唯一分栏方向切换按钮；请求草稿独立持久化至 `requests/`，保存时绝不修改 `apis/` 或重启运行中的 Mock 服务。
+1. **唯一存储目录工作区（Single Storage Workspace）**：应用启动默认停在**首页品牌启动台**（顶部官方 MengDeck 船帆 Logo + 品牌字标与定位语「接口调试 · Mock 服务 · 网络抓包」，通栏细线分隔；中部「核心能力」三张等权卡片：**快速请求**（单入口直达调试标签页）、**Mock 中心**（卡片进入 Mock 模块，卡片底部栏实时显示统一网关状态并可原地 **启动 / 停止**）、**网络抓包**（卡片进入抓包模块，卡片底部栏实时显示抓包代理状态并可原地 **启动 / 停止**）；下方为带数量徽标的 **「本地 API 请求」** 与 **「Mock 项目」** 列表面板）；左侧模块栏顶部 **「首页」** 图标可随时切回欢迎页（即使已打开请求标签页或 Mock 项目）。MengDeck 全局只有唯一一个本地存储目录（默认 `~/Documents/MengDeck`，仅在「设置 → 存储位置」查看或迁移，不存在多工作区/最近工作区切换）；系统菜单 `文件 → 打开存储目录`（`⌘O` / `Ctrl+O`）可直接在访达 / 资源管理器中打开该目录。
+2. **在「API 调用」进行日常联调**：左侧始终展示唯一本地存储目录下的 **API 调用**个人接口树（`<storage_root>/requests/`）与本地历史记录（`集合 | 历史` 切换，持久化至应用私有 SQLite WAL，支持重放与直接存为本地集合），无论是否打开 Mock 项目均立即可用，且切换或退出 Mock 项目绝不替换接口树或关闭已打开的请求标签页；支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、环境变量替换、HTTP 断言、一键 **「填入本地 Mock 地址」**、在途请求 **「取消」** 以及仅保留于请求栏最右的唯一分栏方向切换按钮；保存时原子写入 `<storage_root>/requests/`，并在「同步中心」执行个人空间同步时自动拉取/推送云端副本并刷新本地树。
    - **完整请求编辑器**：`Params`（自动识别 URL 路径变量 `:id`/`{id}` + 查询参数批量编辑）、`Headers`（自动生成默认请求头 `SimMock-Request-Id`、`Host`、`User-Agent`、`Connection`、`Accept`、`Accept-Encoding`、`Cache-Control`、`Content-Length`、`Content-Type` 与 Auth 预览，支持显隐切换、单行开关、自定义同名覆盖划线提示，以及原生 Header 键名与按键名智能值联想下拉）、`Auth`（Bearer / Basic / API Key 与明文密钥风险提示）、`Body`（统一 10 模式下拉切换：`none / json / text / xml / html / javascript / raw / multipart / urlencoded / binary`，含文件选择上传）、`Assertions`、`Extract`（零 JS 沙箱声明式响应提取至本地环境或 OS 钥匙串）以及 `Settings`（超时、重定向、最大响应体积、自动解压、本机自签名 TLS 跳过校验）。
    - **全工作台 `${...}` 变量与表达式自动联想（按场景精准收口）**：URL、Headers、Params、Auth（含 API Key 名称）、Multipart（含字段 Key）、WebSocket、Assertions、Mock Rules、Step Pipeline、Data Bank SQL/Redis 参数、Scenario 与 Monaco 模板编辑器统一内置基于单一真源引擎的 `VarInput` / `VarTextArea`（共享浮层与右上角 `{x}` 快捷入口）与悬浮预览（动态拉取 `simmock-core` 全部 41 个内置函数 + 33 个 Faker 方法，共 74 条元数据）；按场景真实运行时能力收口候选——**Mock JSON 响应体**开放全部能力、**主动发请求**隐藏无上下文的 `request.*`、**匹配条件**支持 `${vars.*}` + `${request.*}`（支持跨字段签名比对如 `${md5(request.body.id + vars.global.secret)}`）与确定性纯函数并屏蔽随机/`faker.*`/`http_*`、**断言**保留 `${vars.*}` 与确定性纯函数、**数据银行变量/步骤/压测**屏蔽 `request.*` 与 `http_*`（接口前后置步骤保留 `request.*`）；桌面端主动发请求同步注入 `env.*`、`vars.global.*` 与 `vars.<set_slug>.*` 子对象并兼容扁平 `vars.<key>`；报错信息附带具体字段位置、表达式及不可用原因；支持 12 语种 Faker 命名空间与常见别名（如 `faker_jp.` → `faker_ja.`、`faker_cn.` → `faker_zh.`、`faker_us.` → `faker_en_us.`）自动纠偏与 `cn_only` 过滤，带必填参内置函数补全自动填入经实测可执行的默认参数占位符并高亮选区；数据银行变量值支持受限递归展开（默认最多 3 层，环引用报错 `template.var_cycle_detected`），HTTP/GraphQL/SSE/WS/gRPC 请求头、Multipart Key、API Key 名称及 Mock 响应头均支持 `${...}` 动态 Key 渲染；输入 `${` 或光标置于 `${|}` 内即可联想当前激活环境变量、OS 钥匙串密钥名（仅键名脱敏展示，绝不暴露明文）、数据银行变量与接口提取变量，自动吞并右侧相邻 `}` 避免双右括号，并在候选展开时拦截 `Enter`/`Tab` 防止误发请求。
    - **响应检视器与多语言「调用代码」页签**：支持只读 Monaco 代码折叠/行号/`⌘F` 搜索与自动换行切换（大于 2 MiB 自动截断提示并引导下载）、`Preview`（图片 Blob 预览、严格 `sandbox=""` 隔离 HTML 预览与二进制下载卡片）、二进制安全 **「下载保存」**、`Cookies` 解析表以及 `gzip`/`br` 解压与重定向次数徽标。原请求栏单条复制 cURL 已升级为响应折叠面板末尾的独立 **「调用代码」** 页签（未发送请求时同样立即可用），内置 51 种跨协议生成器（HTTP / GraphQL / SSE 40 种，100% 覆盖 Postman 列表并扩展了 PowerShell / Windows CMD、Python httpx、Java HttpClient、Node Fetch、TypeScript Fetch，以及 WebSocket 6 种与 gRPC 5 种），支持实时搜索、分组切换、展开当前激活环境与数据银行的非密钥 `${vars.*}` 变量（默认开启，最多 3 层递归且防环引用）、格式化/缩进/超时/重定向/自动头/裁剪选项、一键复制与剪贴板降级提示，并强制对敏感头、鉴权凭据、`${secrets.*}` 与 `is_secret` 变量执行脱敏。
@@ -19,33 +19,35 @@
    - 在 **压测** 通过独立子进程 `simmock-cli worker --stdio-ipc` 运行 `fixed_vu` / `constant_rps` / `ramping` / `spike` 压测（非回环目标需二次确认）；导出目录亦完全兼容 `simmock-cli load --remote-workers` 分布式集群发压；
    - 在 **环境变量** 与 **同步** 管理 `Local` / `Server` 双轨环境并与 **SimMock Server** 执行三路哈希对比同步。
 
-## 2. Git 友好型工作区目录结构
+## 2. 唯一本地存储区目录结构
 
 ```text
-<parent-folder>/
-└── <workspace-name>/             # 按工作区名称命名（同名未初始化目录直接复用，支持同目录多工作区）
-    ├── simmock.project.json      # 固定指纹清单与项目元数据（ProjectMeta 与目录树 directories，严禁包含明文密钥）
-    ├── .gitignore                # 自动确保忽略 *.local.json / .simmock-cache/ / *.secret
-    ├── environments/             # Local / Server 双轨环境变量定义（仅保存 is_secret 元数据标记，不含密文）
-    ├── requests/                 # API 调用独立请求集合（SavedRequestSpec，仅桌面端本地/Git 管理）
-    │   ├── collection.json       # 请求目录树元数据
-    │   └── <dir>/<slug>.req.json # 单条多协议请求定义（严禁明文 Secret）
-    ├── apis/                     # Mock 服务多协议路由与 Stub 分身模板定义（与服务端同步对齐）
-    ├── bank/                     # 数据银行数据源与操作声明（凭据仅存 OS 钥匙串）
-    ├── scenarios/                # 三段式场景编排文件
-    ├── load_plans/               # 压测计划配置
-    ├── assets/
-    │   └── assets.json           # 外部资源清单索引（Proto / CSV 等）
-    ├── datasets/                 # CSV 参数化数据集文件
-    └── protos/                   # gRPC .proto 服务定义文件
+~/Documents/MengDeck/             # 唯一本地存储根目录（可在设置中迁移或切换）
+├── mengdeck.workspace.json       # 存储区元信息（不含任何明文密钥）
+├── environments/                 # 个人运行环境定义（Local / Server 双轨）
+├── requests/                     # API 调用唯一本地请求集合（可同步至 Server 个人空间做副本）
+│   ├── collection.json           # 请求目录树元数据
+│   └── <dir>/<slug>.req.json     # 单条多协议请求定义（严禁明文 Secret）
+├── bank/                         # 个人数据银行变量集合与数据源（凭据仅存 OS 钥匙串）
+├── datasets/                     # CSV 参数化数据集文件
+└── projects/
+    └── <project_code>/           # 每个 Mock 项目独立目录（与 Server 项目 1:1 双向同步）
+        ├── simmock.project.json  # 项目元数据与目录树 directories
+        ├── apis/                 # Mock 服务多协议路由与 Stub 分身模板定义
+        ├── environments/         # 项目级环境变量
+        ├── bank/                 # 项目级数据银行集合与数据源
+        ├── scenarios/            # 三段式场景编排文件
+        ├── load_plans/           # 压测计划配置
+        └── assets/               # 外部资源清单索引（Proto / CSV 等）
 ```
 
-- **独立脏状态与外部热重载保护**：`requests/` 与 `apis/` 拥有互相独立的未保存状态标记；外部编辑器（VS Code / Git pull）修改工作区文件后，Rust 原生文件监听器会自动防抖重载；若前端存在未保存草稿，界面仅针对冲突域提示「保留本地改动」或「采用外部文件」，互不覆盖。
+- **双域隔离与云端副本**：`requests/` 属于唯一本地工作区的个人接口集合，保存时仅原子写盘到 `<storage_root>/requests/`；「同步中心」执行个人空间同步成功后会自动刷新本地树并对账已打开的标签页。Mock 项目内 `apis/` 的修改与热重载互不干扰。
 
 ## 3. 环境变量、数据源凭据与 OS 钥匙串安全隔离
 
 - 普通环境变量与配置写入工作区纯文本 JSON，可安全纳入 Git 版本控制与团队 Review。
 - 敏感环境变量密钥、数据库/Redis 密码与 **SimMock Server** 同步 Token 统一通过 `keyring` 存入操作系统原生钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service；Linux 无 Secret Service 时降级为应用私有目录 `0600` 机器密钥加密文件），绝不写入工作区磁盘、Git 或前端 Storage。
+- **钥匙串会话缓存、零重复弹窗与授权拒绝兜底**：应用启动、切换「Mock 服务」、切到同步页等自动刷新均走**非交互读取**（绝不弹出系统密码框）；已从钥匙串读取过的密钥（含「不存在」结果）缓存在内存中，运行期命中缓存零钥匙串请求。云端列表只有手动点击「刷新」（或登录后首次刷新）才会触发一次钥匙串授权弹窗。若您点击了「拒绝/取消」：本地 Mock、接口调试与抓包等本地功能完全不受影响；界面会给出明确的未授权提示（而非误报「令牌丢失请重新登录」），不会把凭据误标为降级存储；您稍后再次点击「刷新」可立即重新授权，而后台自动刷新不会替您反复弹窗（被动运行时读取在拒绝后默认进入 30 秒冷却以防轰炸）。登出/删除凭据会立即清除内存缓存中的对应值。
 - 服务端同步授权的 `managed_by_server` 系统预设数据源在桌面端以只读脱敏占位呈现，不污染本地 `Local` 环境。
 
 ## 4. 实时流量与持久化日志（Live Traffic & SQLite WAL）

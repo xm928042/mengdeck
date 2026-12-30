@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AlertTriangle, KeyRound, ShieldCheck } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import type { ApiKeyLocation, RequestAuthKind, RequestAuthSpec } from '../../types/host.ts'
 import { detectSuspectedPlaintextSecret } from '../../utils/httpDebugHelpers.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
@@ -19,7 +20,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const notice = ref('')
+const notifications = useNotificationsStore()
 
 const authKindOptions = computed<SmSelectOption[]>(() => [
   { value: 'none', label: t('api.authNone') },
@@ -67,10 +68,11 @@ async function handleStoreSecretInKeyring(): Promise<void> {
   try {
     await hostClient.secretSet(scope, keyName, rawValue)
     updateAuth({ [field]: `\${vars.${keyName}}` } as Partial<RequestAuthSpec>)
-    notice.value = t('api.authStoredInKeyring')
-    setTimeout(() => {
-      notice.value = ''
-    }, 3000)
+    notifications.notify({
+      level: 'success',
+      source: 'api',
+      title: t('api.authStoredInKeyring'),
+    })
   } catch {
     // Non-fatal in preview environments without OS keyring.
   }
@@ -183,11 +185,6 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           <span>{{ t('api.authStoreInKeyring') }}</span>
         </button>
       </div>
-    </div>
-
-    <div v-if="notice" class="sm-alert sm-alert--success">
-      <ShieldCheck :size="14" />
-      <span>{{ notice }}</span>
     </div>
   </div>
 </template>

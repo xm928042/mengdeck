@@ -7,11 +7,16 @@ import { createPinia, setActivePinia } from 'pinia'
 
 import enUS from '../src/i18n/en-US.ts'
 import zhCN from '../src/i18n/zh-CN.ts'
-import { HostClient, createBrowserDemoTransport } from '../src/services/hostClient.ts'
+import {
+  HOST_IPC_COMMANDS,
+  HostClient,
+  createBrowserDemoTransport,
+  type HostTransport,
+} from '../src/services/hostClient.ts'
 import { useMockProjectsStore } from '../src/stores/mockProjects.ts'
 import { useStorageStore } from '../src/stores/storage.ts'
 import { useWorkspaceStore } from '../src/stores/workspace.ts'
-import type { CloudProjectItem, MockProjectSummary } from '../src/types/host.ts'
+import type { CloudProjectItem, MockProjectSummary, WorkspaceSnapshot } from '../src/types/host.ts'
 import {
   buildMockHubEntries,
   classifyLocalProjectSyncStatus,
@@ -333,4 +338,147 @@ test('syncEditingProjectWithWorkspace clears stale editingProjectId on external 
   assert.ok(hubSource.includes('input.checked = project.record.enabled'))
   assert.ok(hubSource.includes('handleToggleGateway(entry.local, $event)'))
   assert.ok(topbarSource.includes('resolveGatewayProjectErrors('))
+})
+test('refreshCloudProjects deduplicates concurrent calls and applies cooldown after failures without interactive prompts', async () => {
+  setActivePinia(createPinia())
+  const client = new HostClient(createBrowserDemoTransport())
+  const storage = useStorageStore()
+  const mockProjects = useMockProjectsStore()
+  storage.setClient(client)
+  mockProjects.setClient(client)
+
+  await storage.initialize()
+  // Simulate signed-in profile for cloud list gating
+  storage.serverProfiles = [
+    {
+      id: 'p1',
+      name: 'test',
+      server_url: 'http://127.0.0.1:5174',
+      profile_slug: 'test',
+      user_id: 'u1',
+      username: 'admin',
+      display_name: 'admin',
+      avatar_url: null,
+      auth_kind: 'password',
+      token_secret_ref: 'server-profile/p1',
+      has_token: true,
+      is_active: true,
+      last_verified_at: null,
+      updated_at: '2026-12-28T00:00:00Z',
+    },
+  ]
+
+  let calls = 0
+  const interactiveFlags: boolean[] = []
+  const failingClient = {
+    cloudProjectList: async (interactive?: boolean) => {
+      calls += 1
+      interactiveFlags.push(Boolean(interactive))
+      await new Promise((r) => setTimeout(r, 20))
+      if (calls === 1) {
+        throw { code: 'desktop.keychain_authorization_required', message_zh: '需要授权', message_en: 'Authorization required' }
+      }
+      return { items: [makeCloud({ code: 'fresh-cloud' })] }
+    },
+  }
+  mockProjects.setClient(failingClient as unknown as HostClient)
+
+  // 1. Concurrent auto refreshes coalesce to ONE call with interactive=false
+  await Promise.all([
+    mockProjects.refreshCloudProjects(),
+    mockProjects.refreshCloudProjects(),
+    mockProjects.refreshCloudProjects(),
+  ])
+  assert.equal(calls, 1, 'concurrent auto refreshCloudProjects must coalesce to 1 call')
+  assert.deepEqual(interactiveFlags, [false], 'auto refreshCloudProjects must be non-interactive')
+
+  // 2. Failure cooldown prevents repeated auto calls from re-triggering cloud list / keychain
+  await mockProjects.refreshCloudProjects()
+  await mockProjects.refreshCloudProjects()
+  assert.equal(calls, 1, 'failed auto refresh must have cooldown so re-clicking Mock service does not refetch')
+
+  // 3. Explicit force refresh (manual refresh button) bypasses cooldown and is interactive
+  const forced = await mockProjects.refreshCloudProjects(true)
+  assert.equal(calls, 2)
+  assert.equal(interactiveFlags[1], true, 'forced manual refresh must be interactive')
+  assert.equal(forced[0]?.code, 'fresh-cloud')
+})
+
+test('pullCloudProject refreshes clean active workspace snapshot and skips dirty workspaces', async () => {
+  setActivePinia(createPinia())
+  const baseDemo = createBrowserDemoTransport()
+  const baseline = await baseDemo.invoke<WorkspaceSnapshot>(
+    HOST_IPC_COMMANDS.workspaceGetSnapshot,
+    { workspaceId: 'demo-workspace' },
+  )
+  const freshSnapshot = structuredClone(baseline)
+  freshSnapshot.record.root_path = '/Users/demo/Workspace/projects/cloud-demo'
+  freshSnapshot.project.project.description = 'before-pull'
+
+  let snapshotCalls = 0
+  const transport: HostTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.workspaceGetSnapshot) {
+        snapshotCalls += 1
+        return structuredClone(freshSnapshot) as T
+      }
+      if (cmd === HOST_IPC_COMMANDS.cloudProjectPull) {
+        assert.equal(args?.projectCode, 'cloud-demo')
+        return {
+          record: {
+            id: 'pulled-cloud-demo',
+            project_code: 'cloud-demo',
+            name: 'Cloud Demo',
+            relative_path: 'projects/cloud-demo',
+            enabled: true,
+            standalone_port: null,
+            standalone_keep_prefix: true,
+            remote_server_url: 'https://team.example.com',
+            remote_project_id: 'remote-cloud-demo',
+            last_sync_hashes_json: '{}',
+            updated_at: '2026-12-29T00:00:00Z',
+          },
+          mounted_on_gateway: false,
+          gateway_port: null,
+          standalone_bound_port: null,
+          last_error: null,
+        } as T
+      }
+      return baseDemo.invoke<T>(cmd, args)
+    },
+    createChannel: baseDemo.createChannel,
+    listen: baseDemo.listen,
+  }
+  const client = new HostClient(transport)
+  const storage = useStorageStore()
+  const mockProjects = useMockProjectsStore()
+  const workspace = useWorkspaceStore()
+  storage.setClient(client)
+  mockProjects.setClient(client)
+  workspace.setClient(client)
+
+  await storage.initialize()
+  await workspace.refreshWorkspaces()
+  await workspace.selectWorkspace('demo-workspace')
+  assert.equal(snapshotCalls, 1)
+  assert.equal(workspace.snapshot?.project.project.description, 'before-pull')
+
+  freshSnapshot.project.project.description = 'fresh-from-server'
+  const pulled = await mockProjects.pullCloudProject('cloud-demo')
+  assert.ok(pulled)
+  assert.equal(pulled.record.relative_path, 'projects/cloud-demo')
+  assert.equal(snapshotCalls, 2)
+  assert.equal(workspace.snapshot?.project.project.description, 'fresh-from-server')
+  assert.equal(workspace.draftProject?.project.description, 'fresh-from-server')
+
+  // Dirty workspace edits must not be discarded by a cloud pull.
+  workspace.mutateDraftProject((proj) => {
+    proj.project.description = 'unsaved-local-edit'
+  })
+  assert.equal(workspace.isDirty, true)
+  freshSnapshot.project.project.description = 'third-server-revision'
+  const pulledAgain = await mockProjects.pullCloudProject('cloud-demo')
+  assert.ok(pulledAgain)
+  assert.equal(snapshotCalls, 2)
+  assert.equal(workspace.draftProject?.project.description, 'unsaved-local-edit')
 })

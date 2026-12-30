@@ -47,6 +47,7 @@ import type {
 } from '../../types/host.ts'
 import { suggestedPinningDomains } from '../../utils/captureHelpers.ts'
 import { formatHostError, parseHostError } from '../../utils/hostError.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 
@@ -56,12 +57,20 @@ const workspace = useWorkspaceStore()
 const capture = useCaptureStore()
 const storage = useStorageStore()
 const mockProjects = useMockProjectsStore()
+const notifications = useNotificationsStore()
 
 const platformInfo = ref<PlatformInfo | null>(null)
 const minimizeToTray = ref(true)
 const settingsBodyRef = ref<HTMLElement | null>(null)
 const statusMessage = ref('')
 const errorMessage = ref('')
+
+watch(errorMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'system', title: msg })
+})
+watch(statusMessage, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'system', title: msg })
+})
 
 // Capture settings local editable draft
 const captureDraft = ref<CaptureSettings>({ ...capture.settings })
@@ -145,18 +154,24 @@ const bpBodyOptions: SmSelectOption[] = [
   { value: String(1024 * 1024), label: '1 MB' },
   { value: String(2 * 1024 * 1024), label: '2 MB' },
   { value: String(4 * 1024 * 1024), label: '4 MB' },
+  { value: String(8 * 1024 * 1024), label: '8 MB' },
+  { value: String(16 * 1024 * 1024), label: '16 MB' },
 ]
 
 const memoryWindowOptions: SmSelectOption[] = [
   { value: '500', label: '500' },
   { value: '2000', label: '2,000' },
   { value: '5000', label: '5,000' },
+  { value: '10000', label: '10,000' },
+  { value: '20000', label: '20,000' },
 ]
 
 const sqliteMaxOptions: SmSelectOption[] = [
   { value: '5000', label: '5,000' },
   { value: '10000', label: '10,000' },
   { value: '50000', label: '50,000' },
+  { value: '100000', label: '100,000' },
+  { value: '200000', label: '200,000' },
 ]
 
 const previewLimitOptions: SmSelectOption[] = [
@@ -164,6 +179,8 @@ const previewLimitOptions: SmSelectOption[] = [
   { value: String(1024 * 1024), label: '1 MB' },
   { value: String(2 * 1024 * 1024), label: '2 MB' },
   { value: String(4 * 1024 * 1024), label: '4 MB' },
+  { value: String(8 * 1024 * 1024), label: '8 MB' },
+  { value: String(16 * 1024 * 1024), label: '16 MB' },
 ]
 
 const quickScopes = computed<QuickScopeChip[]>(() => {
@@ -399,7 +416,7 @@ async function handleApplyStorageChange(): Promise<void> {
 async function refreshCloudStateAfterAuth(): Promise<void> {
   await Promise.all([
     storage.refreshServerProfiles(),
-    mockProjects.refreshCloudProjects(),
+    mockProjects.refreshCloudProjects(true),
     storage.refreshPersonalEnvs(),
   ])
 }
@@ -522,6 +539,7 @@ async function handleStartPkceLogin(): Promise<void> {
       server_url: url,
       profile_name: cloudProfileName.value.trim() || null,
       allow_insecure_http: cloudAllowInsecureHttp.value,
+      locale: workbench.locale,
     })
     cloudPkceSession.value = started
     openAuthorizeUrl(started.authorize_url)
@@ -912,14 +930,6 @@ onBeforeUnmount(() => {
             </nav>
 
             <div ref="settingsBodyRef" class="sm-modal-body settings-body sm-scroll">
-              <div v-if="errorMessage" class="sm-alert sm-alert--danger" role="alert">
-                <span>{{ errorMessage }}</span>
-              </div>
-              <div v-else-if="statusMessage" class="sm-alert sm-alert--success">
-                <CheckCircle2 :size="14" class="alert-icon" aria-hidden="true" />
-                <span>{{ statusMessage }}</span>
-              </div>
-
               <!-- Tab 1: General -->
               <template v-if="workbench.settingsModalTab === 'general'">
                 <section class="settings-section">

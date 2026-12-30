@@ -1,6 +1,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { acceptHMRUpdate, defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
+import { useNotificationsStore } from './notifications.ts'
 import type {
   BreakpointScope,
   CaInfo,
@@ -375,6 +376,7 @@ export const useCaptureStore = defineStore('capture', () => {
   const uiUndoMetaByStepId = new Map<number, CaptureUiUndoMeta>()
   const undoTimeline = ref<CaptureTimelineEntry[]>([])
   const redoTimeline = ref<CaptureTimelineEntry[]>([])
+  const undoRevision = ref<number>(0)
   const colorBranchInvalidatedBackendRedo = ref<boolean>(false)
 
   const canUndo = computed<boolean>(
@@ -489,6 +491,7 @@ export const useCaptureStore = defineStore('capture', () => {
     }
     undoTimeline.value = next
     redoTimeline.value = []
+    undoRevision.value += 1
     if (status.value.can_redo) {
       colorBranchInvalidatedBackendRedo.value = true
     }
@@ -497,6 +500,7 @@ export const useCaptureStore = defineStore('capture', () => {
   function pushBackendUndoStep(meta: CaptureUndoMeta): void {
     undoTimeline.value = [...undoTimeline.value, { kind: 'backend', meta }]
     redoTimeline.value = []
+    undoRevision.value += 1
     colorBranchInvalidatedBackendRedo.value = false
   }
 
@@ -1134,6 +1138,12 @@ export const useCaptureStore = defineStore('capture', () => {
 
   function setNotice(tone: 'success' | 'warning' | 'danger', text: string): void {
     notice.value = { tone, text }
+    const notifications = useNotificationsStore()
+    notifications.notify({
+      level: tone === 'danger' ? 'error' : tone,
+      source: 'capture',
+      title: text,
+    })
   }
 
   function clearNotice(): void {
@@ -2331,6 +2341,7 @@ export const useCaptureStore = defineStore('capture', () => {
     if (top?.kind === 'color') {
       undoTimeline.value = undoTimeline.value.slice(0, -1)
       redoTimeline.value = [...redoTimeline.value, top]
+      undoRevision.value += 1
       applyColorSnapshot(top.before, top.restoreFilterOnToggle)
       clearNotice()
       return {
@@ -2372,6 +2383,7 @@ export const useCaptureStore = defineStore('capture', () => {
       if (undoTimeline.value[undoTimeline.value.length - 1]?.kind === 'backend') {
         undoTimeline.value = undoTimeline.value.slice(0, -1)
       }
+      undoRevision.value += 1
       if (res.action_kind) {
         redoTimeline.value = [
           ...redoTimeline.value,
@@ -2473,6 +2485,7 @@ export const useCaptureStore = defineStore('capture', () => {
     if (top?.kind === 'color') {
       redoTimeline.value = redoTimeline.value.slice(0, -1)
       undoTimeline.value = [...undoTimeline.value, top]
+      undoRevision.value += 1
       applyColorSnapshot(top.after, top.restoreFilterOnToggle)
       clearNotice()
       return {
@@ -2529,6 +2542,7 @@ export const useCaptureStore = defineStore('capture', () => {
       if (redoTimeline.value[redoTimeline.value.length - 1]?.kind === 'backend') {
         redoTimeline.value = redoTimeline.value.slice(0, -1)
       }
+      undoRevision.value += 1
       if (res.action_kind) {
         undoTimeline.value = [
           ...undoTimeline.value,
@@ -2974,6 +2988,7 @@ export const useCaptureStore = defineStore('capture', () => {
     busy,
     undoBusy,
     mutationSeq,
+    undoRevision,
     canUndo,
     canRedo,
     nextUndo,

@@ -1694,15 +1694,64 @@ impl CaptureManager {
         })
     }
 
+    async fn prepare_proxy_for_replay_breakpoints(
+        &self,
+    ) -> Result<Option<String>, DesktopHostError> {
+        let settings = self.get_settings();
+        let mut status_changed = false;
+
+        if self.inner.shared.breakpoints.scope() == BreakpointScope::RulesOnly
+            && !self.inner.shared.breakpoints.is_enabled()
+        {
+            let (has_req, has_resp) = self.inner.shared.breakpoints.enabled_rule_phases();
+            if has_req || has_resp {
+                self.inner
+                    .shared
+                    .breakpoints
+                    .set_intercept_modes(has_req, has_resp);
+                status_changed = true;
+            }
+        }
+
+        let mut bound_port = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+        if bound_port == 0 {
+            self.inner.shared.ca.ensure_loaded()?;
+            {
+                let mut guard = self.inner.server.lock().await;
+                if guard.is_none() {
+                    let handle = ProxyServerHandle::start(
+                        &settings.bind_host,
+                        settings.port,
+                        Arc::clone(&self.inner.shared),
+                    )
+                    .await?;
+                    *guard = Some(handle);
+                    status_changed = true;
+                }
+            }
+            self.sync_ca_trust(self.inner.shared.ca.probe_os_trust());
+            bound_port = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+        }
+
+        if status_changed {
+            self.broadcast_status_and_sync_shell();
+        }
+
+        Ok((bound_port > 0)
+            .then(|| format!("http://{}:{bound_port}", local_proxy_host(&settings.bind_host))))
+    }
+
     pub async fn replay_entry(
         &self,
         entry_id: &str,
         skip_breakpoints: bool,
     ) -> Result<CaptureEntryDetail, DesktopHostError> {
         let settings = self.get_settings();
-        let bound_port = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
-        let capture_proxy_url = (bound_port > 0)
-            .then(|| format!("http://{}:{bound_port}", local_proxy_host(&settings.bind_host)));
+        let capture_proxy_url = if skip_breakpoints {
+            None
+        } else {
+            self.prepare_proxy_for_replay_breakpoints().await?
+        };
         let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
         let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
         let shared = Arc::clone(&self.inner.shared);
@@ -1739,9 +1788,11 @@ impl CaptureManager {
         req: ReplayAdvancedRequest,
     ) -> Result<ReplayAdvancedReport, DesktopHostError> {
         let settings = self.get_settings();
-        let bound_port = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
-        let capture_proxy_url = (bound_port > 0)
-            .then(|| format!("http://{}:{bound_port}", local_proxy_host(&settings.bind_host)));
+        let capture_proxy_url = if req.skip_breakpoints {
+            None
+        } else {
+            self.prepare_proxy_for_replay_breakpoints().await?
+        };
         let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
         let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
         let vault = Some(self.inner.shared.vault.clone());
@@ -1889,7 +1940,7 @@ impl CaptureManager {
                     err,
                 )
             })?;
-            let script_path = capture_root.join("simmock-proxy-shell.command");
+            let script_path = capture_root.join("mengdeck-proxy-shell.command");
             let script_content = build_proxy_terminal_script(&proxy_url, no_proxy);
             write_executable_script(&script_path, &script_content)?;
             crate::process_util::background_std_command("open")
@@ -1935,7 +1986,7 @@ impl CaptureManager {
                     err,
                 )
             })?;
-            let script_path = capture_root.join("simmock-proxy-shell.sh");
+            let script_path = capture_root.join("mengdeck-proxy-shell.sh");
             let script_content = build_proxy_terminal_script(&proxy_url, no_proxy);
             write_executable_script(&script_path, &script_content)?;
             let script_str = script_path.to_string_lossy().to_string();
@@ -2119,7 +2170,7 @@ async fn flush_ingest_pending(
             }
         }
         Err(err) => {
-            eprintln!("[simmock-capture] failed to persist batch: {}", err.message_en);
+            eprintln!("[mengdeck-capture] failed to persist batch: {}", err.message_en);
             shared
                 .dropped_samples
                 .fetch_add(pending.len() as u64, Ordering::Relaxed);
@@ -2672,6 +2723,7 @@ mod tests {
                 concurrency: 2,
                 interval_ms: 0,
                 skip_breakpoints: true,
+                per_worker: false,
             })
             .await
             .unwrap();
@@ -3110,7 +3162,7 @@ mod tests {
     async fn live_real_network_http_and_https_mitm_with_installed_ca() {
         let home = std::env::var("HOME").expect("HOME");
         let real_data_dir =
-            std::path::PathBuf::from(home).join("Library/Application Support/dev.simmock.desktop");
+            std::path::PathBuf::from(home).join("Library/Application Support/dev.mengdeck.desktop");
         let real_ca_cert = real_data_dir.join("capture/ca/root-ca.crt");
         if !real_ca_cert.is_file() {
             println!("SKIP: real root CA not found at {}", real_ca_cert.display());
@@ -4365,6 +4417,233 @@ mod tests {
             .await;
         assert!(!fail_probe.reachable);
         assert!(fail_probe.error.unwrap_or_default().contains("TCP connect"));
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_auto_starts_proxy_enables_rules_and_hits_breakpoint() {
+        let (_dir, mgr, backend, ca) = build_test_manager().await;
+        let https_up = spawn_https_upstream(&ca).await;
+        let http_up = spawn_http_upstream().await;
+
+        // First capture one HTTP and one HTTPS entry while proxy runs, allowing insecure upstream for test leaf.
+        let mut s = mgr.get_settings();
+        s.allow_insecure_upstream = true;
+        s.breakpoint_scope = BreakpointScope::RulesOnly;
+        s.auto_system_proxy = false;
+        s.auto_bypass_https_when_ca_untrusted = true;
+        let temp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free_port = temp_listener.local_addr().unwrap().port();
+        drop(temp_listener);
+        s.port = free_port;
+        mgr.update_settings(s).await.unwrap();
+
+        let started = mgr.start_on_port(0).await.unwrap();
+        let ca_pem = ca.root_cert_pem().unwrap();
+        let cert = reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", started.port)).unwrap())
+            .add_root_certificate(cert)
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        // Force MITM only for the initial capture by marking trusted temporarily.
+        mgr.sync_ca_trust(CaTrustState::Trusted);
+        assert_eq!(
+            client
+                .get(format!("https://127.0.0.1:{https_up}/replay-tls-bp"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{http_up}/replay-http-bp"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let mut https_entry_opt = None;
+        for _ in 0..40 {
+            mgr.flush_ingest(false).await;
+            let entries = mgr.list_entries(CaptureListFilter::default()).await.unwrap();
+            if let Some(found) = entries.into_iter().find(|e| e.path == "/replay-tls-bp") {
+                https_entry_opt = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let https_entry = https_entry_opt.expect("https entry");
+
+        // Stop proxy, mark CA untrusted, disable intercept switches, and save an enabled RulesOnly breakpoint.
+        mgr.stop().await.unwrap();
+        mgr.sync_ca_trust(CaTrustState::Untrusted);
+        mgr.set_intercept_modes(false, false, Some(BreakpointScope::RulesOnly))
+            .await
+            .unwrap();
+        mgr.save_breakpoint(CaptureBreakpointRule {
+            id: "bp-replay-https".to_string(),
+            name: "ReplayHTTPS".to_string(),
+            enabled: true,
+            url_pattern: "*/replay-tls-bp*".to_string(),
+            is_regex: false,
+            methods: vec!["GET".to_string()],
+            break_request: true,
+            break_response: false,
+            status_filter: None,
+            sort_order: 1,
+        })
+        .await
+        .unwrap();
+        assert!(!mgr.get_status().running);
+        assert!(!mgr.get_status().intercept_request_enabled);
+
+        let mgr_c = mgr.clone();
+        let entry_id = https_entry.id.clone();
+        let replay_task = tokio::spawn(async move { mgr_c.replay_entry(&entry_id, false).await });
+
+        let mut pending_id = None;
+        for _ in 0..80 {
+            let pending = mgr.list_pending_intercepts();
+            if let Some(first) = pending.first() {
+                pending_id = Some(first.intercept_id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let pid = pending_id.expect("replay must auto-start proxy, force loopback MITM, and hit breakpoint");
+        assert!(mgr.get_status().running);
+        assert!(!mgr.get_status().system_proxy_enabled);
+        let os_state = backend.snapshot_current().unwrap();
+        assert!(!os_state.services[0].http_enabled);
+        assert!(!os_state.services[0].https_enabled);
+
+        mgr.resolve_intercept(
+            &pid,
+            InterceptResolution {
+                action: InterceptAction::Skip,
+                method: None,
+                url: None,
+                status_code: None,
+                reason: None,
+                headers: None,
+                body_text: None,
+                body_is_base64: false,
+            },
+        )
+        .unwrap();
+
+        let replayed = replay_task.await.unwrap().unwrap();
+        assert!(replayed.summary.is_replay);
+        assert_eq!(replayed.summary.status_code, Some(200));
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_advanced_enforces_raised_limits_and_runs_high_concurrency() {
+        use crate::capture::replay::{
+            MAX_REPLAY_ADVANCED_CONCURRENCY, MAX_REPLAY_ADVANCED_COUNT,
+        };
+        let (_dir, mgr, _backend, _ca) = build_test_manager().await;
+        let http_up = spawn_http_upstream().await;
+        let started = mgr.start_on_port(0).await.unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", started.port)).unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{http_up}/batch-hi"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let mut entry_opt = None;
+        for _ in 0..40 {
+            mgr.flush_ingest(false).await;
+            let entries = mgr.list_entries(CaptureListFilter::default()).await.unwrap();
+            if let Some(found) = entries.into_iter().find(|e| e.path == "/batch-hi") {
+                entry_opt = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let entry = entry_opt.expect("captured batch-hi entry");
+
+        assert!(mgr
+            .replay_advanced(ReplayAdvancedRequest {
+                entry_id: entry.id.clone(),
+                count: MAX_REPLAY_ADVANCED_COUNT + 1,
+                concurrency: 1,
+                interval_ms: 0,
+                skip_breakpoints: true,
+                per_worker: false,
+            })
+            .await
+            .is_err());
+        assert!(mgr
+            .replay_advanced(ReplayAdvancedRequest {
+                entry_id: entry.id.clone(),
+                count: 10,
+                concurrency: MAX_REPLAY_ADVANCED_CONCURRENCY + 1,
+                interval_ms: 0,
+                skip_breakpoints: true,
+                per_worker: false,
+            })
+            .await
+            .is_err());
+
+        let report = mgr
+            .replay_advanced(ReplayAdvancedRequest {
+                entry_id: entry.id.clone(),
+                count: 120,
+                concurrency: 24,
+                interval_ms: 0,
+                skip_breakpoints: true,
+                per_worker: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.total, 120);
+        assert_eq!(report.succeeded, 120);
+        assert_eq!(report.failed, 0);
+
+        // Charles / JMeter per-worker mode: 5 rounds × 5 workers = 25 total requests.
+        let per_worker_report = mgr
+            .replay_advanced(ReplayAdvancedRequest {
+                entry_id: entry.id.clone(),
+                count: 5,
+                concurrency: 5,
+                interval_ms: 0,
+                skip_breakpoints: true,
+                per_worker: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(per_worker_report.total, 25);
+        assert_eq!(per_worker_report.succeeded, 25);
+        assert_eq!(per_worker_report.failed, 0);
+
+        // Rejects per-worker product exceeding MAX_REPLAY_ADVANCED_COUNT (500 × 25 = 12500 > 10000).
+        assert!(mgr
+            .replay_advanced(ReplayAdvancedRequest {
+                entry_id: entry.id.clone(),
+                count: 500,
+                concurrency: 25,
+                interval_ms: 0,
+                skip_breakpoints: true,
+                per_worker: true,
+            })
+            .await
+            .is_err());
 
         mgr.shutdown().await;
     }

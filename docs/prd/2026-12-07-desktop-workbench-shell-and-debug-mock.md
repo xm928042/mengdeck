@@ -3,7 +3,7 @@
 > **功能标识**：`desktop-workbench-shell-and-debug-mock`  
 > **创建日期**：`2026-12-07`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（只读消费 `simmock-core` 已锁版 TypeScript 契约）  
+> **涉及仓库**：`mengdeck`（只读消费 `simmock-core` 已锁版 TypeScript 契约）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)（第 4.2 节）
 
 ---
@@ -11,7 +11,7 @@
 ## 1. 背景与问题定义
 
 - **要解决的真实痛点**：
-  - `simmock-desktop` 已完成原生 Rust Tauri 宿主替换（移除旧 Python Sidecar 并直嵌 `simmock-core` 五协议内核与 `simmock-cli worker` 子进程隔离），但前端仍残留旧 Sidecar HTTP 客户端（`sidecarClient.ts`）与旧版单协议 HTTP 界面，无法消费原生 Tauri IPC 命令面，也无法编辑与调试 GraphQL、SSE、WebSocket、gRPC、可视化前后置步骤、声明式断言、多协议动态 Mock 规则及单文件故障隔离诊断。
+  - `mengdeck` 已完成原生 Rust Tauri 宿主替换（移除旧 Python Sidecar 并直嵌 `simmock-core` 五协议内核与 `simmock-cli worker` 子进程隔离），但前端仍残留旧 Sidecar HTTP 客户端（`sidecarClient.ts`）与旧版单协议 HTTP 界面，无法消费原生 Tauri IPC 命令面，也无法编辑与调试 GraphQL、SSE、WebSocket、gRPC、可视化前后置步骤、声明式断言、多协议动态 Mock 规则及单文件故障隔离诊断。
   - 开发者在日常接口联调中高频同时切换“发起真实请求调试”和“配置本地动态 Mock 桩”，传统工具割裂为两套系统导致频繁拷贝 URL/Headers/响应体与环境配置漂移。
 - **目标用户与使用场景**：
   - 前后端研发工程师、测试开发工程师在本地离线或混合模式下进行全协议接口调试、动态 Mock 编写、响应模板化沉淀（`templatize`）、契约漂移检测（`schema_diff`）与跨工具集合导入导出。
@@ -52,7 +52,7 @@
 - 不实现完整的 Data Bank 数据源/变量/操作管理视图与三段式 Scenario 拖拽编排画布（归属 `PRD-03C`，本期仅在 Activity Rail 保留干净入口与工作区资产概览占位）；
 - 不实现 JMeter 级实时压测曲线图表仪表盘与完整高级实时流量分析抽屉（归属 `PRD-03D`，本期仅提供基础状态栏与实时流量条数预览）；
 - 不引入任何 JS 沙箱脚本编辑器或 `pm.*` 运行器；
-- 不修改 `simmock-core` 或 `simmock-server` 代码，仅在确有必要时保持 `simmock-desktop/src-tauri` 现有 IPC 契约不变。
+- 不修改 `simmock-core` 或 `simmock-server` 代码，仅在确有必要时保持 `mengdeck/src-tauri` 现有 IPC 契约不变。
 
 ---
 
@@ -100,7 +100,7 @@ flowchart TD
 | `FR-09` | Mock 端口冲突恢复与外部热重载响应 | 启动 Mock 遇到 `desktop.port_in_use` 时弹出 `PortConflictDialog` 允许修改端口覆写（`workspace_set_port_override`）或使用自动分配端口重试；监听 `"workspace:changed"` 事件自动刷新当前工作区快照（当存在未保存本地修改时给出不丢稿冲突提示，允许选择重新加载或保留当前草稿）。 |
 | `FR-10` | 开发脚本清理与双语错误统一呈现 | 更新 `scripts/dev-desktop.sh` 与 `scripts/dev-web.sh` 移除已删除的旧 Python sidecar 引用；所有 IPC 错误通过统一 `formatHostError(err, locale)` 呈现双语可读提示（零未捕获 Promise 拒绝或原始 `[object Object]` 弹窗）。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
+### 4.1 桌面端交互规格（`mengdeck`，类 Postman 布局）
 - **布局分区**：
   1. `ActivityRail`（52px 固定宽）：Collections / Scenarios / Load Runner / Data Bank / Sync & History + Settings / Theme / Locale；
   2. `CollectionSidebar`（默认 272px，可拖拽 `210px..440px`，可折叠）；
@@ -121,10 +121,10 @@ flowchart TD
 ## 5. 协议、数据契约与三仓职责分工
 
 ### 5.1 上游共享内核（`simmock-core`）
-- 只读同步 `simmock-core/schemas/generated/contracts.ts` 至 `simmock-desktop/frontend/src/types/contracts.ts`，并附带自动化同步漂移测试（核验核心契约类型与常量 `PROJECT_FORMAT` / `LOAD_REPORT_FORMAT` 一致）。
+- 只读同步 `simmock-core/schemas/generated/contracts.ts` 至 `mengdeck/frontend/src/types/contracts.ts`，并附带自动化同步漂移测试（核验核心契约类型与常量 `PROJECT_FORMAT` / `LOAD_REPORT_FORMAT` 一致）。
 - 不修改任何 `simmock-core` crate。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - `src-tauri/` 保持 `PRD-03A` 已锁版实现不变（57 个 IPC 命令 + 77 项 Rust 测试持续全绿）。
 - `frontend/src/` 采用全新目录组织：`types/`、`services/hostClient.ts`、`stores/{workspace,tabs,workbench,debug}.ts`、`components/workbench/*`、`components/api/*`、`components/modals/*`、`i18n/{zh-CN,en-US}.ts`、`styles/{tokens,theme,workbench}.css`、`utils/*`。
 - 严禁在前端 `localStorage` / 状态快照 / 日志中明文保存任何 Secret/Token/密码，所有凭据设置均通过 `secret_set` / `secret_delete` / `secret_list_keys` / `secret_has` 走宿主 OS 钥匙串。
@@ -163,10 +163,10 @@ flowchart TD
 
 - **风险定档**：`T1 单审`（前端新工作台壳层、IPC 适配层、多协议调试与 Mock 规则编辑器，不改动 Rust 判定层/安全内核；结合端到端整分支终审清零 P0/P1/P2）。
 - **自动化测试与静态检查门禁**：
-  - [ ] `cd simmock-desktop/frontend && ./node_modules/.bin/vue-tsc --noEmit` — 0 TypeScript 错误
-  - [ ] `cd simmock-desktop/frontend && npm test` — 全量前端单元测试通过（覆盖 `hostClient` IPC 映射与降级适配、契约常量对齐、`workspace`/`tabs`/`workbench`/`debug` Store、URL↔Params 双向同步、双语错误格式化、Postman `pm.*` 跳过报告解析、外部变更草稿保护）
-  - [ ] `cd simmock-desktop/frontend && npm run build` — Vite 生产包构建通过
-  - [ ] `cd simmock-desktop/src-tauri && cargo check --locked --all-targets && cargo test --locked` — 宿主 Rust 77 项测试继续全绿
+  - [ ] `cd mengdeck/frontend && ./node_modules/.bin/vue-tsc --noEmit` — 0 TypeScript 错误
+  - [ ] `cd mengdeck/frontend && npm test` — 全量前端单元测试通过（覆盖 `hostClient` IPC 映射与降级适配、契约常量对齐、`workspace`/`tabs`/`workbench`/`debug` Store、URL↔Params 双向同步、双语错误格式化、Postman `pm.*` 跳过报告解析、外部变更草稿保护）
+  - [ ] `cd mengdeck/frontend && npm run build` — Vite 生产包构建通过
+  - [ ] `cd mengdeck/src-tauri && cargo check --locked --all-targets && cargo test --locked` — 宿主 Rust 77 项测试继续全绿
   - [ ] 彻底移除 `sidecarClient.ts`、旧 `VITE_SIDECAR_*` 与旧 Python sidecar 启动脚本引用，且新增文件零 `v1`/`v2`/`v3` 版本号后缀、零 `v-html` 不可信渲染。
 
 ---
@@ -174,8 +174,8 @@ flowchart TD
 ## 9. 依赖、风险与拓扑交付计划
 
 - **拓扑交付顺序**：
-  1. 上游 `simmock-core`（`5c5f40e7`）与 `simmock-desktop` 宿主 `PRD-03A`（`905e5d5`）均已合并推送至各自 `main`；
-  2. 本期在 `simmock-desktop` 分支 `feat/iter3b-desktop-workbench-shell` 按 5 个可独立验证任务推进，逐任务审阅 + 全分支终审清零 P0/P1/P2 后合入 `main` 并推送。
+  1. 上游 `simmock-core`（`5c5f40e7`）与 `mengdeck` 宿主 `PRD-03A`（`905e5d5`）均已合并推送至各自 `main`；
+  2. 本期在 `mengdeck` 分支 `feat/iter3b-desktop-workbench-shell` 按 5 个可独立验证任务推进，逐任务审阅 + 全分支终审清零 P0/P1/P2 后合入 `main` 并推送。
 - **已知风险与缓解措施**：
   - **风险 1**：旧前端大量组件仍引用 `sidecarClient.ts` 与旧数据结构，局部修补容易留下死代码与类型碎片。**缓解**：按架构第 4.2 节要求从零重写组件树与 Store，彻底替换旧组件并同步更新测试套件，确保 `vue-tsc --noEmit` 与 `npm run build` 零死引用。
   - **风险 2**：Monaco Editor 在非浏览器 Node 单元测试环境下不可直接导入。**缓解**：所有纯业务逻辑（URL/Params 同步、Store 状态机、IPC 参数装配、错误格式化、模板补全数据）与 Vue/Monaco 视图层彻底解耦，确保 Node `--experimental-strip-types` 单元测试毫秒级无头运行。

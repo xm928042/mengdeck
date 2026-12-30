@@ -132,7 +132,7 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             quit: "退出 MengDeck",
             file_menu: "文件",
             new_request: "新建请求",
-            open_folder: "打开工作区目录…",
+            open_folder: "打开存储目录",
             import_export: "导入 / 导出…",
             edit_menu: "编辑",
             undo: "撤销",
@@ -173,7 +173,7 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             quit: "Quit MengDeck",
             file_menu: "File",
             new_request: "New Request",
-            open_folder: "Open Workspace Folder…",
+            open_folder: "Open Storage Folder",
             import_export: "Import / Export…",
             edit_menu: "Edit",
             undo: "Undo",
@@ -549,6 +549,7 @@ mod tests {
         let zh = app_menu_labels(UiLocale::ZhCn);
         assert_eq!(zh.settings, "设置…");
         assert_eq!(zh.file_menu, "文件");
+        assert_eq!(zh.open_folder, "打开存储目录");
         assert_eq!(zh.edit_menu, "编辑");
         assert_eq!(zh.view_menu, "视图");
         assert_eq!(zh.window_menu, "窗口");
@@ -559,6 +560,7 @@ mod tests {
         let en = app_menu_labels(UiLocale::EnUs);
         assert_eq!(en.settings, "Settings…");
         assert_eq!(en.file_menu, "File");
+        assert_eq!(en.open_folder, "Open Storage Folder");
         assert_eq!(en.edit_menu, "Edit");
         assert_eq!(en.view_menu, "View");
         assert_eq!(en.window_menu, "Window");

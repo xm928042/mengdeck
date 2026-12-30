@@ -347,7 +347,7 @@ fn map_friendly_app_name(raw: &str) -> String {
         "cursor" => Some("Cursor"),
         "postman" => Some("Postman"),
         "insomnia" => Some("Insomnia"),
-        "mengdeck" | "simmock-desktop" | "simmock" => Some("MengDeck"),
+        "mengdeck" | "mengdeck_lib" => Some("MengDeck"),
         "curl" => Some("curl"),
         "wget" => Some("wget"),
         "node" | "nodejs" => Some("Node.js"),

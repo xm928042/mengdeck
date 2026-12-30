@@ -32,6 +32,7 @@ import LoadProfilePreviewChart from './LoadProfilePreviewChart.vue'
 import SmSelect from '../common/SmSelect.vue'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { useLoadStore } from '../../stores/load.ts'
+import { useNotificationsStore } from '../../stores/notifications.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -49,6 +50,7 @@ import type {
 } from '../../types/host.ts'
 import { cloneValue } from '../../utils/apiDraft.ts'
 import { isValidEntityKey } from '../../utils/envBankDraft.ts'
+import type { RichTooltipMetaItem, RichTooltipPayload } from '../../utils/globalTooltip.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import {
   DATASET_SHARING_MODES,
@@ -202,6 +204,29 @@ const slaThresholdErrors = ref<string[]>([])
 const saveNotice = ref('')
 const saveActionError = ref('')
 const runPreError = ref('')
+const notifications = useNotificationsStore()
+
+watch(saveNotice, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'load', title: msg })
+})
+watch(saveActionError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'load', title: msg })
+})
+watch(runPreError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'load', title: msg })
+})
+watch(
+  () => load.lastError,
+  (err) => {
+    if (err) {
+      notifications.notify({
+        level: 'error',
+        source: 'load',
+        title: formatHostError(err, workbench.locale),
+      })
+    }
+  },
+)
 
 // CSV Uploader & Preview State
 const csvUploaderOpen = ref(false)
@@ -215,6 +240,16 @@ const csvUploadSuccess = ref('')
 const activePreviewAssetKey = ref<string | null>(null)
 const csvPreviewLoadingKey = ref<string | null>(null)
 const csvPreviewError = ref('')
+
+watch(csvUploadError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'load', title: msg })
+})
+watch(csvUploadSuccess, (msg) => {
+  if (msg) notifications.notify({ level: 'success', source: 'load', title: msg })
+})
+watch(csvPreviewError, (msg) => {
+  if (msg) notifications.notify({ level: 'error', source: 'load', title: msg })
+})
 
 // Reports Archive & Comparison State
 const reportFilterPlanOnly = ref(false)
@@ -469,6 +504,30 @@ watch(
   },
   { immediate: true },
 )
+
+function loadPlanTooltip(plan: LoadPlanSpec): RichTooltipPayload {
+  const meta: RichTooltipMetaItem[] = []
+  if (plan.scenario_id) {
+    meta.push({ label: t('notifications.richTip.scenario'), value: plan.scenario_id, mono: true })
+  }
+  if (plan.target_env_slug) {
+    meta.push({ label: t('notifications.richTip.env'), value: plan.target_env_slug, mono: true })
+  }
+  meta.push({ label: 'VU', value: String(plan.profile.max_vus), mono: true })
+  if (plan.profile.target_rps) {
+    meta.push({ label: 'RPS', value: String(plan.profile.target_rps), mono: true, tone: 'accent' })
+  }
+  if (plan.profile.duration_sec) {
+    meta.push({ label: t('notifications.richTip.duration'), value: `${plan.profile.duration_sec}s`, mono: true })
+  }
+  return {
+    badge: modeDisplayLabel(plan.profile.mode),
+    badgeTone: load.activeRun?.plan_id === plan.id ? 'success' : 'accent',
+    prefix: plan.id,
+    title: plan.name || plan.id,
+    meta,
+  }
+}
 
 function selectPlanCard(plan: LoadPlanSpec): void {
   if (selectedPlan.value?.id === plan.id) return
@@ -1467,37 +1526,6 @@ function formatTimestamp(iso: string): string {
           </button>
         </div>
 
-        <!-- Save / Pre-Run Error Feedback -->
-        <div v-if="saveNotice" class="sm-alert sm-alert--success">
-          <CheckCircle2 :size="14" class="banner-icon" />
-          <span>{{ saveNotice }}</span>
-        </div>
-        <div v-if="saveActionError" class="sm-alert sm-alert--danger" role="alert">
-          <AlertTriangle :size="14" class="banner-icon" />
-          <span>{{ saveActionError }}</span>
-        </div>
-        <div v-if="runPreError" class="sm-alert sm-alert--danger" role="alert">
-          <AlertTriangle :size="14" class="banner-icon" />
-          <span>{{ runPreError }}</span>
-        </div>
-        <div
-          v-if="load.lastError"
-          class="sm-alert sm-alert--danger"
-          role="alert"
-          data-testid="load-host-error-alert"
-        >
-          <AlertTriangle :size="14" class="banner-icon" />
-          <span class="banner-copy">{{ formatHostError(load.lastError, workbench.locale) }}</span>
-          <button
-            type="button"
-            class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-            :aria-label="t('load.closeCompareBtn')"
-            @click="load.clearError()"
-          >
-            <X :size="13" />
-          </button>
-        </div>
-
         <!-- 3 Sub-Tabs -->
         <nav class="sm-subtabs sm-load-subtabs" role="tablist">
           <button
@@ -1576,6 +1604,7 @@ function formatTimestamp(iso: string): string {
             <div
               v-for="plan in filteredPlans"
               :key="plan.id"
+              v-rich-tooltip="loadPlanTooltip(plan)"
               class="sm-load-list-item"
               :class="{ 'is-selected': selectedPlan?.id === plan.id }"
               role="button"
@@ -2087,15 +2116,6 @@ function formatTimestamp(iso: string): string {
                       </span>
                     </button>
                   </div>
-
-                  <div v-if="csvUploadError" class="sm-alert sm-alert--danger" role="alert">
-                    <AlertTriangle :size="14" class="banner-icon" />
-                    <span>{{ csvUploadError }}</span>
-                  </div>
-                  <div v-if="csvUploadSuccess" class="sm-alert sm-alert--success">
-                    <CheckCircle2 :size="14" class="banner-icon" />
-                    <span>{{ csvUploadSuccess }}</span>
-                  </div>
                 </div>
 
                 <!-- Dataset Bindings List -->
@@ -2191,11 +2211,6 @@ function formatTimestamp(iso: string): string {
                       </div>
                     </div>
                   </div>
-                </div>
-
-                <div v-if="csvPreviewError" class="sm-alert sm-alert--danger" role="alert">
-                  <AlertTriangle :size="14" class="banner-icon" />
-                  <span>{{ csvPreviewError }}</span>
                 </div>
 
                 <!-- CSV Preview Table -->

@@ -3,7 +3,7 @@
 > **功能标识**：`capture-advanced-rules-and-mobile`  
 > **创建日期**：`2026-12-25`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-desktop`（零修改 `simmock-core` 与 `simmock-server`）  
+> **涉及仓库**：`mengdeck`（零修改 `simmock-core` 与 `simmock-server`）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -89,7 +89,7 @@ flowchart TD
 | `FR-07` | 噪音域名快速隐藏 | 列表行与域名树右键提供「隐藏此域名」，写入 `settings.hidden_hosts`（大小写不敏感持久化）；过滤栏显示「已隐藏 N 个域名」胶囊，支持逐个恢复或一键清空。 |
 | `FR-08` | 跨平台收口与实测 | 修复 Windows `ProxyOverride` 仅在保留回环项时才追加 `<local>`；为端口重绑测试增加串行锁与可用端口重试消除并行竞态；完成 macOS Release `.app` 打包体积验证并在 PD `Windows 11` 虚拟机验证 Windows 构建与测试。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - **工具栏入口**：新增「改包规则」（带启用数量角标）、「弱网」`SmSelect` 下拉预设、「手机抓包」按钮。
 - **行与域名树右键**：新增「劫持到本地 Mock」、「隐藏此域名」。
 - **检视器**：主操作区新增「劫持到本地 Mock」主按钮；当选中项为 WebSocket 或存在帧数据时显示「WebSocket 帧」页签。
@@ -97,7 +97,7 @@ flowchart TD
 - **风格纪律**：全部使用 `--sm-*` 令牌与 `SmSelect`，零原生 `<select>`、零 `v-html`、零 `as any`、零硬编码颜色与 emoji。
 
 ### 4.2 服务端与 CLI 规格
-- 本期仅在 `simmock-desktop` 独立闭环，不涉及 `simmock-server` 与 `simmock-cli`。
+- 本期仅在 `mengdeck` 独立闭环，不涉及 `simmock-server` 与 `simmock-cli`。
 
 ---
 
@@ -106,7 +106,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 零修改。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **纯文本工作区**：仅在用户触发「劫持到本地 Mock」时通过既有 `workspace` 机制将 Mock 路由/Stub 写入 `apis/`，不写入抓包缓存或 CA 材料。
 - **应用私有 SQLite (WAL)**：
   - 新增 `capture_rewrite_rules` 表（`id`, `name`, `enabled`, `kind`, `url_pattern`, `is_regex`, `methods_json`, `target_url`, `local_file_path`, `mock_port`, `mock_path_override`, `actions_json`, `sort_order`）；
@@ -161,7 +161,7 @@ flowchart TD
 
 ## 9. 依赖、风险与拓扑交付计划
 
-- **拓扑交付顺序**：仅涉及 `simmock-desktop` 单仓（先 Rust 后端与单测 → 再 Vue 前端与单测 → 最后 macOS Release 打包与 PD Windows 11 实测）。
+- **拓扑交付顺序**：仅涉及 `mengdeck` 单仓（先 Rust 后端与单测 → 再 Vue 前端与单测 → 最后 macOS Release 打包与 PD Windows 11 实测）。
 - **已知风险与缓解措施**：
   - PD `Windows 11` 为 ARM64 且当前未预装 Rust/MSVC 工具链，如需管理员 UAC 或外网下载受阻将如实汇报阻塞并给出可复现步骤；
   - `0.0.0.0` 局域网监听仅在用户主动切换手机抓包开关时开启，默认仍锁定 `127.0.0.1`。
