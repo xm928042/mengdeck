@@ -1,37 +1,96 @@
 <div align="center">
 
-<img src="frontend/public/favicon.svg" alt="MengDeck Logo" width="76" height="76" />
+<img src="frontend/public/favicon.svg" alt="MengDeck Logo" width="84" height="84" />
 
 # MengDeck
 
-**Local-First Multi-Protocol API Debugger · Programmable Mock Server · HTTP/HTTPS Capture Proxy · Isolated Load Runner**
+**Open-Source Cross-Platform API Client · Local Mock Server · HTTP/HTTPS Traffic Capture Workbench**
 
 [![Latest Release](https://img.shields.io/github/v/release/xm928042/mengdeck?label=Release&color=2563eb)](https://github.com/xm928042/mengdeck/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/xm928042/mengdeck/ci.yml?label=CI)](https://github.com/xm928042/mengdeck/actions/workflows/ci.yml)
-[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0f766e)](#downloads--installation)
-[![Stack](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20%2B%20Vue%203-ea580c)](#architecture)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0f766e)](#installation)
 [![License](https://img.shields.io/github/license/xm928042/mengdeck?label=License)](https://github.com/xm928042/mengdeck)
 
-English | [简体中文](README.md) · [Downloads](#downloads--installation) · [Features](#feature-overview) · [Architecture](#architecture) · [User Manual](docs/USER_MANUAL.md)
+[简体中文](README.md) | English · [About](#about) · [API Client](#api-client) · [Mock Server](#mock-server) · [Traffic Capture](#traffic-capture) · [Installation](#installation) · [User Manual](docs/USER_MANUAL.md)
 
 </div>
 
 ---
 
-**MengDeck** is a cross-platform desktop workbench built from scratch with **Rust + Tauri + `simmock-core` + Vue 3 (TypeScript)**. It runs fully offline as a standalone Git-friendly developer workstation and also serves as the **Local Companion** for **SimMock Server**, syncing dual-track `local` and `server` environments via three-way content hashing.
+## About
 
-## Feature Overview
+**MengDeck = API Client + Local Mock Server + HTTP/HTTPS Traffic Capture**
 
-| Module | Key Capabilities |
-| :--- | :--- |
-| **Five-Protocol API Debugger** | Native **HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC** debugging; unified 10-mode Body editor; full Params / Headers / Auth / Assertions / Extract / Settings editors; **74 built-in functions** and **12-locale** Faker `${...}` autocomplete with smart alias correction; **51 cross-protocol** code snippet generators; Postman / OpenAPI / cURL / HAR / `.proto` / `websocat` import-export and global undo/redo. |
-| **Unified Multi-Project Mock Hub** | Single-port local coexistence routing (`/mock/<local_route_slug>`), hot-reload notices, and free-port suggestions; one-click **Save to Mock** and dynamic **Templatize** from API responses; `Schema Diff`, `$set/$if/$switch/$raw/repeat()` directives, and rolling **50-snapshot** stub rollback. |
-| **HTTP/HTTPS Traffic Capture Proxy** | Independent proxy listener (default `127.0.0.1:8888`) with one-click macOS / Windows / Linux system proxy takeover, crash-recovery snapshots, and automatic upstream proxy chaining; ECDSA P-256 **HTTPS MITM** decryption plus a zero-install-cert **Capture Browser**; Fiddler-style **Request / Response Breakpoints**; `MapLocalMock` / `MapLocalFile` / `MapRemote` / `Rewrite` rules; LAN mobile QR capture, network throttling, frame-by-frame WebSocket inspection, **app-process grouping** with bookmarks, **6-color session marks** with multi-select batch actions, **connection-reusing & cancellable replay**, and redacted HAR 1.2 export. |
-| **Data Bank & Isolated Load Testing** | Personal and project MySQL / PostgreSQL / SQLite / Redis datasources (secrets stored in OS keychain slots) and variable sets (`${vars.<set>.<symbol>}`); project-scoped three-phase scenarios (`Setup` / `Main` / `Teardown`, D-01); high-concurrency load tests isolated inside a child `simmock-cli worker --stdio-ipc` process. |
-| **Dual-Track Environments & Sync** | Strict isolation between `local` (device-only, never uploaded) and `server` (cloud-syncable) environments; `smu_` token and browser PKCE login for **SimMock Server** with three-way incremental hash sync, conflict resolution, and guided secret remediation. |
-| **Desktop Polish & Auto-Update** | Single plain-text storage root (default `~/Documents/MengDeck`); bundled offline `Inter` + `Noto Sans SC Variable` + `JetBrains Mono` typography; native macOS menu bar and unified `34px` Windows/Linux window menu bar; unified notification center; **Ed25519-signed in-app auto-updates** with silent startup checks, download progress, version skipping, and graceful proxy/server shutdown before restart. |
+MengDeck is an open-source, cross-platform desktop workbench built for macOS, Windows, and Linux. No sign-in required, fully usable offline, and ad-free—debug APIs, serve local mocks, and inspect network traffic inside one lightweight app.
 
-## Downloads & Installation
+![MengDeck Home](arts/home.png)
+
+## Contents
+
+- [About](#about)
+- [API Client](#api-client)
+- [Mock Server](#mock-server)
+- [Traffic Capture](#traffic-capture)
+- [Lightweight, Local-First & Private](#lightweight-local-first--private)
+- [Installation](#installation)
+- [Documentation & Development](#documentation--development)
+
+---
+
+# API Client
+
+Send, inspect, and organize requests in a clean multi-tab workspace:
+
+- **Multi-Protocol Support**: Debug HTTP, GraphQL, SSE, WebSocket, and gRPC natively in one place.
+- **Complete Request & Response Editors**: Params, Headers, Auth, multiple Body modes, assertions, variable extraction, and timing waterfalls.
+- **Variables & Dynamic Data**: Type `${...}` for autocomplete across variables, built-in functions, and multilingual Faker generators.
+- **Code Generation**: Export requests in 51 languages and protocol client snippets.
+- **Easy Import & Export**: Migrate collections from Postman, OpenAPI, cURL, HAR, `.proto`, and `websocat`.
+- **Save Straight to Mock**: Turn any API response into a reusable local Mock route in a single click.
+
+![API Client](arts/api.png)
+
+---
+
+# Mock Server
+
+Spin up multi-project local mocks instantly so frontend and backend work never block each other:
+
+- **Unified Gateway & Standalone Ports**: Mount multiple projects on a single local port or dedicate a standalone port per project, with instant hot reload.
+- **Conditional Stubs**: Match by Header, Query, or Body conditions across multiple response stubs with custom status codes, headers, and latency strategies.
+- **Dynamic Response Templates**: Combine template expressions and multilingual Faker helpers to generate realistic payloads with live preview rendering.
+- **Smart Templatize & Schema Diff**: Convert real responses into dynamic templates and compare contract changes at a glance.
+- **Snapshot History & Rollback**: Keep up to 50 rolling stub snapshots so every change is reversible.
+
+![Mock Server](arts/mock.png)
+
+---
+
+# Traffic Capture
+
+Built-in HTTP/HTTPS debugging proxy ready for desktop apps, browsers, and mobile devices:
+
+- **One-Click System Proxy**: Automatically toggle and restore system proxies on macOS, Windows, and Linux with upstream proxy chaining.
+- **HTTPS Decryption & Capture Browser**: Decrypt HTTPS traffic with a local root CA, or launch the built-in Capture Browser without installing a system certificate.
+- **Request & Response Breakpoints**: Pause outgoing requests or incoming responses, inspect and edit payloads, then forward them cleanly.
+- **Traffic Rewrite Rules**: Built-in MapLocal (Mock / local file), MapRemote, and Rewrite rules for reproducing edge cases fast.
+- **Mobile LAN Capture & Throttling**: Scan a QR code to proxy phones on your LAN, simulate slow networks, and inspect WebSocket frames.
+- **Fast Inspection & Safe Sharing**: Filter by domain or app process, apply color labels, run connection-reusing batch replays, and import/export HAR 1.2 files with automatic header redaction.
+
+![Traffic Capture](arts/capture.png)
+
+---
+
+# Lightweight, Local-First & Private
+
+- **Native Low Footprint**: Built with Rust + Tauri for fast startup and modest memory usage.
+- **No Account, Works Offline**: Open and use API debugging, Mock serving, and Traffic Capture immediately with zero cloud sign-in.
+- **Plain-Text Git-Friendly Workspace**: Projects and requests are stored as clean plain-text files (`~/Documents/MengDeck` by default, movable in Settings) that fit naturally into Git.
+- **OS Keychain Secret Protection**: Sensitive tokens, passwords, and environment secrets are encrypted via the OS keychain—never written in plaintext into workspace files.
+
+---
+
+# Installation
 
 | Platform | Architecture | Installer / Archive | Notes |
 | :--- | :--- | :--- | :--- |
@@ -41,50 +100,31 @@ English | [简体中文](README.md) · [Downloads](#downloads--installation) · 
 | **Windows** | `arm64` | [`MengDeck-windows-arm64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64-setup.exe) · [`MSI`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64.msi) · [`Portable ZIP`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64-portable.zip) | Windows 11 on ARM |
 | **Linux** | `x64` | [`MengDeck-linux-x64.AppImage`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.AppImage) · [`DEB`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.deb) · [`RPM`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.rpm) | AppImage supports in-app auto-update |
 
-> See [GitHub Releases](https://github.com/xm928042/mengdeck/releases) for release history and notes. Integrity checksums (`SHA256SUMS.txt`) and signed update metadata (`latest.json`) are attached to every release.
+> See [GitHub Releases](https://github.com/xm928042/mengdeck/releases) for release history and notes. Integrity checksums (`SHA256SUMS.txt`) and signed update metadata (`latest.json`) accompany every release.
 
-### First Launch Notes
+### First Launch & Auto-Update Tips
 
-- **macOS**: For unnotarized builds, right-click `MengDeck.app` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/MengDeck.app`.
+- **macOS**: If macOS blocks an unnotarized build, right-click `MengDeck.app` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/MengDeck.app`.
 - **Windows**: Click **More info** → **Run anyway** if SmartScreen prompts. Keep `MengDeck.exe` and `simmock-cli.exe` in the same folder for portable builds.
-- **In-App Auto-Updates**: Check from the menu bar (**Check for Updates…**), **About MengDeck**, or **Settings → General → Version & Auto-Update**.
+- **In-App Auto-Updates**: Check from **Check for Updates…**, **About MengDeck**, or **Settings → General → Version & Auto-Update**.
 
-## Architecture
+---
 
-- **In-Process `simmock-core` Kernel**: `src-tauri/` embeds the upstream pure Rust `simmock-core` crates directly—zero Node/Python sidecar runtime.
-- **Plain-Text Source of Truth + SQLite WAL**: Workspace definitions live as plain-text JSON / `.proto` files for clean Git review; app-private SQLite (`WAL`) caches indexes, traffic logs, snapshots, sync baselines, and non-sensitive settings.
-- **Single-Master-Key OS Keychain Envelope**: Secrets are AES-256-GCM encrypted in `vault-os.enc` (`0600`), while the OS keychain stores only a single master key with in-memory session caching and non-interactive reads.
-- **Native Sandboxed Expressions & Zero Plaintext Secrets**: Pre/post steps and assertions run in a sandboxed `minijinja` runtime with structured pipelines. Desktop outbound policy permits local targets while blocking mock passthrough self-loops.
+# Documentation & Development
 
-```text
-~/Documents/MengDeck/             # Single local storage root (movable in Settings)
-├── mengdeck.workspace.json       # Storage metadata (zero plaintext secrets)
-├── environments/                 # Personal environments (local / server dual-track)
-├── requests/                     # Personal API request collection tree
-├── bank/                         # Personal variable sets & datasource references
-├── datasets/                     # CSV parameterization datasets
-└── projects/<project_code>/      # Mock projects (1:1 bidirectional sync with Server)
-    ├── simmock.project.json
-    ├── apis/ · environments/ · bank/ · scenarios/ · load_plans/ · assets/
-```
-
-## Local Development & Verification
+- Simplified Chinese README: [README.md](README.md)
+- User Manual: [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 
 ```bash
 # Launch native Tauri desktop app (Vite HMR @ 127.0.0.1:5273 + Rust host)
 ./scripts/dev-desktop.sh
 
-# Launch browser-only preview mode (zero-write in-memory demo adapter)
+# Launch browser-only UI preview (in-memory demo data)
 ./scripts/dev-web.sh
 
-# Frontend typecheck, unit tests & production build
+# Frontend typecheck, tests & production build
 cd frontend && npm ci && npm run typecheck && npm test && npm run build
 
-# Rust host checks, clippy & tests
+# Rust host checks & tests
 cd src-tauri && cargo check --all-targets --locked && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked --no-fail-fast
 ```
-
-## Documentation
-
-- Simplified Chinese README: [README.md](README.md)
-- User Manual: [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
