@@ -23,6 +23,7 @@ pub struct MenuActionPayload {
 pub fn map_menu_id_to_action(id: &str) -> Option<&'static str> {
     match id {
         "menu:settings" => Some("settings"),
+        "menu:check_updates" => Some("check_updates"),
         "menu:new_request" => Some("new_request"),
         "menu:open_folder" => Some("open_folder"),
         "menu:import_export" => Some("import_export"),
@@ -79,6 +80,7 @@ pub struct CaptureMenuState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppMenuLabels {
     pub about: &'static str,
+    pub check_updates: &'static str,
     pub settings: &'static str,
     pub hide: &'static str,
     pub hide_others: &'static str,
@@ -125,6 +127,7 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
     match locale {
         UiLocale::ZhCn => AppMenuLabels {
             about: "关于 MengDeck",
+            check_updates: "检查更新…",
             settings: "设置…",
             hide: "隐藏 MengDeck",
             hide_others: "隐藏其他",
@@ -166,6 +169,7 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
         },
         UiLocale::EnUs => AppMenuLabels {
             about: "About MengDeck",
+            check_updates: "Check for Updates…",
             settings: "Settings…",
             hide: "Hide MengDeck",
             hide_others: "Hide Others",
@@ -230,6 +234,9 @@ pub fn apply_app_menu_with_capture(
         .build();
     let about_item = PredefinedMenuItem::about(app, Some(labels.about), Some(about_metadata))
         .map_err(|err| format!("menu about build failed: {err}"))?;
+    let check_updates_item = MenuItemBuilder::with_id("menu:check_updates", labels.check_updates)
+        .build(app)
+        .map_err(|err| format!("menu check_updates build failed: {err}"))?;
     let settings_item = MenuItemBuilder::with_id("menu:settings", labels.settings)
         .accelerator("CmdOrCtrl+,")
         .build(app)
@@ -367,6 +374,7 @@ pub fn apply_app_menu_with_capture(
             .map_err(|err| format!("menu show_all build failed: {err}"))?;
         let app_submenu = SubmenuBuilder::new(app, "MengDeck")
             .item(&about_item)
+            .item(&check_updates_item)
             .separator()
             .item(&settings_item)
             .separator()
@@ -484,6 +492,10 @@ mod tests {
     fn maps_all_known_menu_ids_and_ignores_tray_ids() {
         assert_eq!(map_menu_id_to_action("menu:settings"), Some("settings"));
         assert_eq!(
+            map_menu_id_to_action("menu:check_updates"),
+            Some("check_updates")
+        );
+        assert_eq!(
             map_menu_id_to_action("menu:new_request"),
             Some("new_request")
         );
@@ -547,6 +559,7 @@ mod tests {
         assert_eq!(UiLocale::parse("EN_US"), UiLocale::EnUs);
 
         let zh = app_menu_labels(UiLocale::ZhCn);
+        assert_eq!(zh.check_updates, "检查更新…");
         assert_eq!(zh.settings, "设置…");
         assert_eq!(zh.file_menu, "文件");
         assert_eq!(zh.open_folder, "打开存储目录");
@@ -558,6 +571,7 @@ mod tests {
         assert_eq!(zh.quit, "退出 MengDeck");
 
         let en = app_menu_labels(UiLocale::EnUs);
+        assert_eq!(en.check_updates, "Check for Updates…");
         assert_eq!(en.settings, "Settings…");
         assert_eq!(en.file_menu, "File");
         assert_eq!(en.open_folder, "Open Storage Folder");

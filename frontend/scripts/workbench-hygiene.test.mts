@@ -319,7 +319,9 @@ test('hygiene: package.json and README.md contain zero element-plus or legacy si
   const readmePath = path.resolve(frontendRoot, '..', 'README.md')
   const readmeRaw = fs.readFileSync(readmePath, 'utf8')
   assert.equal(/sidecar|VITE_SIDECAR|Element Plus|FastAPI/i.test(readmeRaw), false, 'README.md still contains legacy sidecar or Element Plus docs')
-  assert.equal(/\bv[123]\b/.test(readmeRaw), false, 'README.md must not carry v1/v2/v3 version suffix baggage')
+  // Allow standard SemVer Git release tags (e.g. v1.0.0) while still rejecting bare v1/v2/v3 baggage.
+  const readmeWithoutSemverTags = readmeRaw.replace(/\bv\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/g, '')
+  assert.equal(/\bv[123]\b/.test(readmeWithoutSemverTags), false, 'README.md must not carry v1/v2/v3 version suffix baggage')
 })
 
 test('hygiene: redundant settings button stays removed from capture toolbar', () => {

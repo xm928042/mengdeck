@@ -84,6 +84,7 @@ test('buildDesktopMenuBar reflects dynamic disabled, checked, theme, and maximiz
   assert.equal(findItem(idle, 'mock', 'toggle_mock').disabled, true)
   assert.equal(findItem(idle, 'capture', 'capture_resume_all').disabled, true)
   assert.equal(findItem(idle, 'window', 'window_toggle_maximize').label, zhCN.menuBar.maximize)
+  assert.equal(findItem(idle, 'help', 'check_updates').label, zhCN.menuBar.checkUpdates)
 
   const active = buildDesktopMenuBar(
     makeCtx({

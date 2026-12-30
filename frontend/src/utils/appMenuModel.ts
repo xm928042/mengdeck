@@ -29,6 +29,7 @@ export type DesktopMenuAction =
   | 'window_close'
   | 'open_logs_dir'
   | 'open_shortcuts'
+  | 'check_updates'
   | 'open_about'
 
 export interface DesktopMenuItem {
@@ -224,6 +225,7 @@ export function buildDesktopMenuBar(ctx: DesktopMenuBarContext): DesktopMenuGrou
         { type: 'item', id: 'open_logs_dir', label: t('menuBar.openLogsDir') },
         { type: 'item', id: 'open_shortcuts', label: t('menuBar.shortcuts') },
         sep('help-1'),
+        { type: 'item', id: 'check_updates', label: t('menuBar.checkUpdates') },
         { type: 'item', id: 'open_about', label: t('menuBar.about') },
       ],
     },

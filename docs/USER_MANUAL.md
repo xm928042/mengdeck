@@ -99,7 +99,18 @@
 | 撤销编辑、集合树、调试历史或抓包记录清空/删除操作（不抢占输入框/Monaco） | `⌘Z` | `Ctrl+Z` |
 | 重做编辑、集合树、调试历史或抓包记录清空/删除操作 | `⇧⌘Z` | `Ctrl+Shift+Z` / `Ctrl+Y` |
 
-## 7. 常见问题排查
+## 7. 版本控制与桌面端自动更新
+
+- **版本号与多端同步**：MengDeck 遵循 SemVer 语义化版本规范，所有版本清单（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`frontend/package.json`、`frontend/package-lock.json`）、`CHANGELOG.md` 以及中英文 README 的发布区块由 `scripts/release.mjs` 统一维护并在 CI 校验。
+- **应用内更新入口**：
+  - macOS 应用菜单栏 `MengDeck → 检查更新…` / Windows & Linux 帮助菜单 `帮助 → 检查更新…`；
+  - `关于 MengDeck` 弹窗内嵌「软件更新」面板（展示当前版本、上次检查时间、纯文本更新说明、下载进度条、「下载并重启更新」、「跳过此版本」及「打开发行页面」）；
+  - `设置 → 通用 → 版本与自动更新` 可开关「启动时自动检查更新」；
+  - 启动后台静默检测到未跳过的新版本时，状态栏右侧显示更新提示胶囊并写入统一通知中心。
+- **签名安全与优雅重启**：自动更新基于 Ed25519（minisign）签名清单 `latest.json` 校验，签名异常将拒绝安装；执行安装重启前宿主会自动优雅关闭抓包系统代理与本地 Mock 监听，避免重启期间遗留系统代理断网。
+- **离线 / 未签名环境降级**：若当前网络无法访问更新源、清单暂未发布或手动下载受阻，界面提供清晰中英双语提示并支持一键打开 GitHub Releases 手动下载安装包与 `SHA256SUMS.txt` 校验。
+
+## 8. 常见问题排查
 
 - **找不到 `simmock-cli` 压测引擎**：桌面端依次从 `SIMMOCK_CLI_PATH`、可执行文件同级目录、`resource_dir/binaries/`、开发工作区 `simmock-core/target/` 与系统 `PATH` 解析 `simmock-cli`；源码开发时先在 `simmock-core` 执行 `cargo build -p simmock-cli` 或设置 `SIMMOCK_CLI_PATH`。
 - **非本机压测目标拦截**：出于安全防护，针对非回环地址执行压测时需在弹窗中完成二次目标确认。

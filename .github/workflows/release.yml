@@ -22,10 +22,10 @@ on:
         options:
           - all
           - portable
-      publish_draft_release:
-        description: Create or update a GitHub Draft Release with built assets
+      publish_as_draft:
+        description: Create a Draft Release instead of publishing immediately (workflow_dispatch only)
         type: boolean
-        default: true
+        default: false
       release_tag:
         description: Override release tag (defaults to pushed tag or v<app_version>)
         type: string
@@ -39,12 +39,13 @@ env:
 
 jobs:
   prepare:
-    name: Resolve build metadata & matrix
+    name: Resolve & verify release metadata
     runs-on: ubuntu-latest
     outputs:
       core_rev: ${{ steps.meta.outputs.core_rev }}
       app_version: ${{ steps.meta.outputs.app_version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - name: Checkout repository
@@ -65,6 +66,7 @@ jobs:
         run: |
           node <<'EOF'
           const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
 
           const cargoToml = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
           const revMatch = cargoToml.match(/simmock-core\.git"[^}\n]*\brev\s*=\s*"([0-9a-f]{7,40})"/);
@@ -85,6 +87,16 @@ jobs:
             (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")
               ? process.env.REF_NAME
               : `v${appVersion}`);
+
+          if (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")) {
+            execFileSync("node", ["scripts/release.mjs", "--check", "--tag", releaseTag], {
+              stdio: "inherit",
+            });
+          } else {
+            execFileSync("node", ["scripts/release.mjs", "--check"], { stdio: "inherit" });
+          }
+
+          const isPrerelease = releaseTag.includes("-");
 
           const allTargets = [
             {
@@ -140,12 +152,14 @@ jobs:
           fs.appendFileSync(out, `core_rev=${coreRev}\n`);
           fs.appendFileSync(out, `app_version=${appVersion}\n`);
           fs.appendFileSync(out, `release_tag=${releaseTag}\n`);
+          fs.appendFileSync(out, `is_prerelease=${isPrerelease}\n`);
           fs.appendFileSync(out, `matrix=${JSON.stringify(filtered)}\n`);
 
           console.log("Resolved metadata:", {
             coreRev,
             appVersion,
             releaseTag,
+            isPrerelease,
             platform: selectedPlatform,
             targets: filtered.map((t) => t.target),
           });
@@ -159,6 +173,16 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # 可选 macOS 开发者签名与公证环境变量（未配置时优雅跳过，不阻塞构建）
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -239,7 +263,11 @@ jobs:
         run: |
           set -euo pipefail
           override="${{ runner.temp }}/tauri-ci-override.json"
-          printf '%s\n' '{"build":{"beforeBuildCommand":""}}' > "$override"
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            printf '%s\n' '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' > "$override"
+          else
+            printf '%s\n' '{"build":{"beforeBuildCommand":""}}' > "$override"
+          fi
           ./frontend/node_modules/.bin/tauri build \
             --ci \
             --target "${{ matrix.target }}" \
@@ -253,7 +281,11 @@ jobs:
           WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
         run: |
           $overridePath = Join-Path "${{ runner.temp }}" "tauri-ci-override.json"
-          '{"build":{"beforeBuildCommand":""}}' | Set-Content -Path $overridePath -Encoding UTF8
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Path $overridePath -Encoding UTF8
+          } else {
+            '{"build":{"beforeBuildCommand":""}}' | Set-Content -Path $overridePath -Encoding UTF8
+          }
           $tauriArgs = @(
             "build",
             "--ci",
@@ -316,10 +348,10 @@ jobs:
             $nsisDir = Join-Path $releaseDir "bundle/nsis"
             $msiDir = Join-Path $releaseDir "bundle/msi"
             if (Test-Path $nsisDir) {
-              Get-ChildItem -Path $nsisDir -Filter "*.exe" -File | Copy-Item -Destination "release-assets" -Force
+              Get-ChildItem -Path $nsisDir -File | Where-Object { $_.Name -like "*.exe" -or $_.Name -like "*.exe.sig" } | Copy-Item -Destination "release-assets" -Force
             }
             if (Test-Path $msiDir) {
-              Get-ChildItem -Path $msiDir -Filter "*.msi" -File | Copy-Item -Destination "release-assets" -Force
+              Get-ChildItem -Path $msiDir -File | Where-Object { $_.Name -like "*.msi" -or $_.Name -like "*.msi.sig" } | Copy-Item -Destination "release-assets" -Force
             }
           }
 
@@ -328,13 +360,37 @@ jobs:
       - name: Collect Unix release bundles
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          bundle_root="src-tauri/target/${{ matrix.target }}/release/bundle"
-          for dir in dmg macos appimage deb rpm; do
+          bundle_root="src-tauri/target/${TARGET}/release/bundle"
+
+          if [[ -d "$bundle_root/dmg" ]]; then
+            find "$bundle_root/dmg" -maxdepth 1 -type f -name "*.dmg" -exec cp -f {} release-assets/ \;
+          fi
+
+          # macOS updater archive names collide between arm64 and x64; normalize with architecture suffix.
+          if [[ -d "$bundle_root/macos" ]]; then
+            mac_arch="darwin-x86_64"
+            if [[ "$TARGET" == aarch64-* ]]; then
+              mac_arch="darwin-aarch64"
+            fi
+            for tar_file in "$bundle_root/macos"/*.app.tar.gz; do
+              [[ -f "$tar_file" ]] || continue
+              dest_name="MengDeck-${APP_VERSION}-${mac_arch}.app.tar.gz"
+              cp -f "$tar_file" "release-assets/${dest_name}"
+              if [[ -f "${tar_file}.sig" ]]; then
+                cp -f "${tar_file}.sig" "release-assets/${dest_name}.sig"
+              fi
+            done
+          fi
+
+          for dir in appimage deb rpm; do
             if [[ -d "$bundle_root/$dir" ]]; then
-              find "$bundle_root/$dir" -maxdepth 1 -type f \( -name "*.dmg" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" \) -exec cp -f {} release-assets/ \;
+              find "$bundle_root/$dir" -maxdepth 1 -type f \( -name "*.AppImage" -o -name "*.AppImage.sig" -o -name "*.deb" -o -name "*.rpm" \) -exec cp -f {} release-assets/ \;
             fi
           done
           ls -lh release-assets/
@@ -347,31 +403,58 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish Draft GitHub Release
+    name: Publish GitHub Release
     needs: [prepare, build-desktop]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_draft_release == true)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate Tauri updater manifest & release notes
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          node scripts/generate-updater-manifest.mjs \
+            --version "$APP_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --assets-dir release-assets \
+            --changelog CHANGELOG.md \
+            --out-manifest release-assets/latest.json \
+            --out-notes release-notes.md
+
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
           cd release-assets
+          rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create or update Draft GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_as_draft || false }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
           name: "MengDeck ${{ needs.prepare.outputs.release_tag }}"
-          generate_release_notes: true
+          body_path: release-notes.md
+          append_body: false
           files: release-assets/*

@@ -1,0 +1,57 @@
+name: Sync Release README
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (without leading v)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync-readme:
+    name: Sync README release links
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Update README release section
+        env:
+          EVENT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          clean_version="${EVENT_TAG#v}"
+          today="$(date -u +%Y-%m-%d)"
+          node scripts/release.mjs --sync-docs --version "$clean_version" --date "$today"
+
+      - name: Commit & push README if changed
+        env:
+          EVENT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- README.md README.en.md; then
+            echo "README.md and README.en.md are already up to date."
+            exit 0
+          fi
+          clean_version="${EVENT_TAG#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md README.en.md
+          git commit -m "docs(release): sync README for v${clean_version} [skip ci]"
+          git push origin main

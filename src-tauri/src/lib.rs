@@ -16,6 +16,7 @@ pub mod runtime_db;
 pub mod server_auth;
 pub mod storage_manager;
 pub mod tray;
+pub mod updater;
 pub mod watcher;
 pub mod workspace_store;
 
@@ -524,8 +525,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(tray_state.clone())
         .manage(shutdown_guard.clone())
+        .manage(updater::AppUpdaterState::new())
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let tray = window.state::<TrayState>();
@@ -701,6 +704,10 @@ pub fn run() {
             commands::set_close_behavior,
             commands::set_app_locale,
             commands::app_quit,
+            commands::app_get_version_info,
+            commands::app_update_settings,
+            commands::app_check_for_updates,
+            commands::app_install_update,
             // HTTP/HTTPS Traffic Capture Proxy
             commands::capture_get_status,
             commands::capture_start,

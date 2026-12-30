@@ -36,6 +36,11 @@ jobs:
         working-directory: frontend
         run: npm test
 
+      - name: Verify release version consistency & tooling
+        run: |
+          node scripts/release.mjs --check
+          node --test scripts/release-tools.test.mjs
+
       - name: Build production bundle
         working-directory: frontend
         run: npm run build

@@ -109,6 +109,7 @@ export const EVENT_CAPTURE_STATUS_CHANGED = 'capture://status-changed' as const
 export const EVENT_CAPTURE_INTERCEPT_PENDING = 'capture://intercept-pending' as const
 export const EVENT_CAPTURE_REPLAY_PROGRESS = 'capture://replay-progress' as const
 export const EVENT_STORAGE_ROOT_CHANGED = 'storage:root-changed' as const
+export const EVENT_APP_UPDATE_PROGRESS = 'app:update-progress' as const
 
 export interface MenuActionEvent {
   action: string
@@ -1719,4 +1720,51 @@ export interface PersonalRequestImportReport {
   diagnostics: ImportDiagnostic[]
   skipped_scripts: SkippedScriptReport[]
   skipped_items: number
+}
+
+// =============================================================================
+// App Version Metadata & Auto-Updater (`src-tauri/src/updater.rs`)
+// =============================================================================
+
+export interface UpdaterSettings {
+  auto_check_on_startup: boolean
+  skipped_version: string | null
+  last_checked_at: string | null
+}
+
+export interface UpdaterSettingsPatch {
+  auto_check_on_startup?: boolean | null
+  skipped_version?: string | null
+  clear_skipped_version?: boolean | null
+}
+
+export interface AppVersionInfo {
+  version: string
+  target_os: string
+  target_arch: string
+  repo_url: string
+  releases_url: string
+  updater_configured: boolean
+  auto_check_on_startup: boolean
+  skipped_version: string | null
+  last_checked_at: string | null
+}
+
+export type UpdateCheckStatus = 'up_to_date' | 'available' | 'available_skipped'
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus
+  current_version: string
+  latest_version: string | null
+  pub_date: string | null
+  release_notes: string | null
+  release_url: string | null
+  checked_at: string
+}
+
+export interface UpdateProgressEvent {
+  phase: 'downloading' | 'installing' | 'restarting'
+  downloaded_bytes: number
+  total_bytes: number | null
+  percent: number | null
 }

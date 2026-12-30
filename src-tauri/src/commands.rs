@@ -1521,6 +1521,46 @@ pub fn app_quit(app: AppHandle) {
     crate::request_graceful_exit(app);
 }
 
+#[tauri::command]
+pub async fn app_get_version_info(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<crate::updater::AppVersionInfo, DesktopHostError> {
+    Ok(crate::updater::get_version_info(&app, runtime.db()).await)
+}
+
+#[tauri::command]
+pub async fn app_update_settings(
+    runtime: State<'_, DesktopHostRuntime>,
+    patch: crate::updater::UpdaterSettingsPatch,
+) -> Result<crate::updater::UpdaterSettings, DesktopHostError> {
+    crate::updater::apply_settings_patch(runtime.db(), patch).await
+}
+
+#[tauri::command]
+pub async fn app_check_for_updates(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    updater: State<'_, crate::updater::AppUpdaterState>,
+    force_ignore_skipped: Option<bool>,
+) -> Result<crate::updater::UpdateCheckResult, DesktopHostError> {
+    crate::updater::check_for_updates(
+        &app,
+        &updater,
+        runtime.db(),
+        force_ignore_skipped.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn app_install_update(
+    app: AppHandle,
+    updater: State<'_, crate::updater::AppUpdaterState>,
+) -> Result<(), DesktopHostError> {
+    crate::updater::install_pending_update(&app, &updater).await
+}
+
 // =============================================================================
 // HTTP/HTTPS Traffic Capture Proxy Commands
 // =============================================================================

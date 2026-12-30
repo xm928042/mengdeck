@@ -32,6 +32,7 @@ import { useMockProjectsStore } from '../../stores/mockProjects.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useSyncStore } from '../../stores/sync.ts'
+import { useUpdaterStore } from '../../stores/updater.ts'
 import {
   useWorkbenchStore,
   type SettingsModalTab,
@@ -65,6 +66,7 @@ const notifications = useNotificationsStore()
 const requests = useRequestsStore()
 const bank = useBankStore()
 const sync = useSyncStore()
+const updater = useUpdaterStore()
 
 const platformInfo = ref<PlatformInfo | null>(null)
 const keyringStatus = ref<KeyringStatus | null>(null)
@@ -300,6 +302,7 @@ async function loadPlatformAndSecrets(): Promise<void> {
   errorMessage.value = ''
   cloudPasswordChangeRequired.value = false
   syncCaptureDraft()
+  void updater.loadVersionInfo()
   try {
     platformInfo.value = await hostClient.getPlatformInfo()
   } catch (err: unknown) {
@@ -1079,6 +1082,73 @@ onBeforeUnmount(() => {
                           : t('settings.keyringNative')
                       }}
                     </span>
+                  </div>
+                </section>
+
+                <!-- Version & Auto-Update Section -->
+                <section class="settings-section" data-testid="settings-updater-section">
+                  <div class="section-header">
+                    <h3 class="section-title">
+                      <RefreshCw :size="14" class="title-icon" aria-hidden="true" />
+                      <span>{{ t('about.updateSectionSettingsTitle') }}</span>
+                    </h3>
+                    <span class="platform-pill sm-mono">v{{ updater.currentVersion }}</span>
+                  </div>
+
+                  <div class="setting-row">
+                    <div>
+                      <div class="setting-label">{{ t('about.updateAutoCheckTitle') }}</div>
+                      <p class="field-hint">{{ t('about.updateAutoCheckDesc') }}</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      class="sm-checkbox"
+                      :checked="updater.autoCheckOnStartup"
+                      data-testid="settings-updater-autocheck"
+                      @change="updater.setAutoCheckOnStartup(($event.target as HTMLInputElement).checked)"
+                    />
+                  </div>
+
+                  <div class="setting-row">
+                    <span class="setting-label">
+                      {{ t('about.lastCheckedLabel') }}:
+                      <span class="sm-mono-num">
+                        {{
+                          updater.lastCheckedAt
+                            ? new Date(updater.lastCheckedAt).toLocaleString(workbench.locale)
+                            : t('about.neverChecked')
+                        }}
+                      </span>
+                    </span>
+                    <div class="platform-right">
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="updater.isBusy"
+                        data-testid="settings-updater-check-btn"
+                        @click="
+                          async () => {
+                            await updater.checkForUpdates({ silent: false, forceIgnoreSkipped: true })
+                            if (updater.hasAvailableUpdate) {
+                              workbench.setSettingsModalOpen(false)
+                              workbench.setAboutModalOpen(true)
+                            }
+                          }
+                        "
+                      >
+                        <RefreshCw :size="12" aria-hidden="true" />
+                        <span>{{ t('about.updateCheckBtn') }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--ghost sm-btn--sm"
+                        data-testid="settings-updater-releases-btn"
+                        @click="updater.openReleasesPage()"
+                      >
+                        <ExternalLink :size="12" aria-hidden="true" />
+                        <span>{{ t('about.updateOpenReleasesBtn') }}</span>
+                      </button>
+                    </div>
                   </div>
                 </section>
 

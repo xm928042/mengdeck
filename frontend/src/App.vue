@@ -53,6 +53,7 @@ import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
 import { useTrafficStore } from './stores/traffic.ts'
 import { useUndoHistoryStore } from './stores/undoHistory.ts'
+import { useUpdaterStore } from './stores/updater.ts'
 import { useWorkbenchStore } from './stores/workbench.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
 import type { ProtocolKind, SavedRequestSpec, UnlistenFn } from './types/host.ts'
@@ -106,6 +107,9 @@ const scenarios = useScenariosStore()
 const load = useLoadStore()
 const traffic = useTrafficStore()
 const undoHistory = useUndoHistoryStore()
+const updater = useUpdaterStore()
+
+let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null
 
 let activeInputEl: EventTarget | null = null
 let activeInputHasLocalEdits = false
@@ -1009,6 +1013,10 @@ async function handleDesktopMenuAction(action: DesktopMenuAction): Promise<void>
     case 'open_shortcuts':
       workbench.openSettingsModal('shortcuts')
       return
+    case 'check_updates':
+      workbench.setAboutModalOpen(true)
+      void updater.checkForUpdates({ silent: false, forceIgnoreSkipped: true })
+      return
     case 'open_about':
       workbench.setAboutModalOpen(true)
       return
@@ -1197,6 +1205,13 @@ onMounted(async () => {
   await registerHostListeners()
   void capture.hydrate()
   void capture.subscribeEvents()
+  void updater.bindProgressListener()
+  startupUpdateTimer = setTimeout(() => {
+    startupUpdateTimer = null
+    if (!unmounted) {
+      void updater.maybeAutoCheckOnStartup()
+    }
+  }, 3500)
 
   domainContext.enterPersonal()
   await storage.initialize()
@@ -1218,6 +1233,11 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  if (startupUpdateTimer !== null) {
+    clearTimeout(startupUpdateTimer)
+    startupUpdateTimer = null
+  }
+  updater.disposeProgressListener()
   clearSidebarAnimTimer()
   window.removeEventListener('keydown', handleGlobalKeyDown)
   document.removeEventListener('focusin', handleDocumentFocusIn, true)

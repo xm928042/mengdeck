@@ -22,6 +22,7 @@ import {
 import { classifyCaptureResourceType } from '../utils/captureHelpers.ts'
 import { parseDemoPostmanCollectionToRequests } from '../utils/postmanRequestImport.ts'
 import {
+  EVENT_APP_UPDATE_PROGRESS,
   EVENT_CAPTURE_ENTRY_BATCH,
   EVENT_CAPTURE_INTERCEPT_PENDING,
   EVENT_CAPTURE_REPLAY_PROGRESS,
@@ -99,6 +100,11 @@ import {
   type MockServerStatus,
   type PasswordLoginRequest,
   type PersonalRequestImportReport,
+  type AppVersionInfo,
+  type UpdaterSettings,
+  type UpdaterSettingsPatch,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
   type PersonalBankSetsSnapshot,
   type PersonalDatasourcesSnapshot,
   type PersonalEnvsSnapshot,
@@ -244,6 +250,10 @@ export const HOST_IPC_COMMANDS = {
   setCloseBehavior: 'set_close_behavior',
   setAppLocale: 'set_app_locale',
   appQuit: 'app_quit',
+  appGetVersionInfo: 'app_get_version_info',
+  appUpdateSettings: 'app_update_settings',
+  appCheckForUpdates: 'app_check_for_updates',
+  appInstallUpdate: 'app_install_update',
   // HTTP/HTTPS Traffic Capture Proxy (29)
   captureGetStatus: 'capture_get_status',
   captureStart: 'capture_start',
@@ -1909,6 +1919,12 @@ export function createBrowserDemoTransport(): HostTransport {
       }
     }
     return items
+  }
+
+  let demoUpdaterSettings: UpdaterSettings = {
+    auto_check_on_startup: true,
+    skipped_version: null,
+    last_checked_at: null,
   }
 
   async function dispatch(cmd: string, args: Record<string, unknown>): Promise<unknown> {
@@ -5015,6 +5031,57 @@ export function createBrowserDemoTransport(): HostTransport {
         } satisfies PersonalSyncPushOutcome
       }
 
+      case HOST_IPC_COMMANDS.appGetVersionInfo:
+        return {
+          version: '1.0.0',
+          target_os: 'macos',
+          target_arch: 'aarch64',
+          repo_url: 'https://github.com/xm928042/mengdeck',
+          releases_url: 'https://github.com/xm928042/mengdeck/releases',
+          updater_configured: true,
+          auto_check_on_startup: demoUpdaterSettings.auto_check_on_startup,
+          skipped_version: demoUpdaterSettings.skipped_version,
+          last_checked_at: demoUpdaterSettings.last_checked_at,
+        } satisfies AppVersionInfo
+      case HOST_IPC_COMMANDS.appUpdateSettings: {
+        const patch = (args.patch ?? {}) as UpdaterSettingsPatch
+        if (typeof patch.auto_check_on_startup === 'boolean') {
+          demoUpdaterSettings = {
+            ...demoUpdaterSettings,
+            auto_check_on_startup: patch.auto_check_on_startup,
+          }
+        }
+        if (patch.clear_skipped_version) {
+          demoUpdaterSettings = { ...demoUpdaterSettings, skipped_version: null }
+        } else if (typeof patch.skipped_version === 'string') {
+          const clean = patch.skipped_version.trim().replace(/^v/, '')
+          demoUpdaterSettings = {
+            ...demoUpdaterSettings,
+            skipped_version: clean || null,
+          }
+        }
+        return { ...demoUpdaterSettings } satisfies UpdaterSettings
+      }
+      case HOST_IPC_COMMANDS.appCheckForUpdates: {
+        const checkedAt = new Date().toISOString()
+        demoUpdaterSettings = { ...demoUpdaterSettings, last_checked_at: checkedAt }
+        return {
+          status: 'up_to_date',
+          current_version: '1.0.0',
+          latest_version: null,
+          pub_date: null,
+          release_notes: null,
+          release_url: null,
+          checked_at: checkedAt,
+        } satisfies UpdateCheckResult
+      }
+      case HOST_IPC_COMMANDS.appInstallUpdate:
+        throw hostError(
+          'updater.no_pending_update',
+          '浏览器预览模式不支持安装桌面更新',
+          'Browser preview mode does not support installing desktop updates',
+        )
+
       default:
         throw hostError(
           'desktop.not_found',
@@ -5733,6 +5800,34 @@ export class HostClient {
       return () => {}
     }
     return transport.listen<StorageStatus>(EVENT_STORAGE_ROOT_CHANGED, handler)
+  }
+
+  async onAppUpdateProgress(
+    handler: (event: UpdateProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<UpdateProgressEvent>(EVENT_APP_UPDATE_PROGRESS, handler)
+  }
+
+  appGetVersionInfo(): Promise<AppVersionInfo> {
+    return this.invoke<AppVersionInfo>(HOST_IPC_COMMANDS.appGetVersionInfo)
+  }
+
+  appUpdateSettings(patch: UpdaterSettingsPatch): Promise<UpdaterSettings> {
+    return this.invoke<UpdaterSettings>(HOST_IPC_COMMANDS.appUpdateSettings, { patch })
+  }
+
+  appCheckForUpdates(forceIgnoreSkipped = false): Promise<UpdateCheckResult> {
+    return this.invoke<UpdateCheckResult>(HOST_IPC_COMMANDS.appCheckForUpdates, {
+      forceIgnoreSkipped,
+    })
+  }
+
+  appInstallUpdate(): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.appInstallUpdate)
   }
 
   // ---------------------------------------------------------------------------

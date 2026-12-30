@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   Bell,
   ChevronDown,
   ChevronRight,
@@ -27,6 +28,7 @@ import { useNotificationsStore } from '../../stores/notifications.ts'
 import { PERSONAL_REQUEST_SCOPE, useRequestsStore } from '../../stores/requests.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
+import { useUpdaterStore } from '../../stores/updater.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
@@ -52,6 +54,7 @@ const notifications = useNotificationsStore()
 const requests = useRequestsStore()
 const debug = useDebugStore()
 const tabs = useTabsStore()
+const updater = useUpdaterStore()
 
 const unsavedTargets = computed<UnsavedTarget[]>(() =>
   collectUnsavedTargets({
@@ -548,6 +551,20 @@ onBeforeUnmount(() => {
 
       <div class="status-right">
         <button
+          v-if="updater.hasAvailableUpdate && updater.latestVersion"
+          type="button"
+          class="status-btn status-update-btn"
+          :title="t('about.updateAvailableTooltip', { version: `v${updater.latestVersion}` })"
+          data-testid="status-update-available-btn"
+          @click="workbench.setAboutModalOpen(true)"
+        >
+          <ArrowUpCircle :size="12" aria-hidden="true" />
+          <span class="sm-mono-num">
+            {{ t('about.updateBadgeAvailable', { version: `v${updater.latestVersion}` }) }}
+          </span>
+        </button>
+
+        <button
           v-if="load.activeRun"
           type="button"
           class="status-btn status-load-btn"
@@ -1029,6 +1046,16 @@ onBeforeUnmount(() => {
 .status-btn--danger:hover {
   background: var(--sm-wb-danger-border);
   color: var(--sm-wb-text);
+}
+
+.status-update-btn {
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+  border: 1px solid var(--sm-wb-accent-border, var(--sm-wb-border));
+}
+
+.status-update-btn:hover {
+  filter: brightness(1.06);
 }
 
 .status-load-btn {
