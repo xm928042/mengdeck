@@ -184,13 +184,13 @@ export function groupCommitsForReleaseNotes(commits) {
       sections.push(`### ${title}\n\n${items.map((item) => `- ${item}`).join('\n')}`)
     }
   }
-  push('新增功能 / Features', groups.feat)
-  push('问题修复 / Bug Fixes', groups.fix)
-  push('安全加固 / Security', groups.security)
-  push('性能优化 / Performance', groups.perf)
-  push('文档更新 / Documentation', groups.docs)
-  push('其他维护 / Maintenance', groups.other)
-  return sections.length > 0 ? sections.join('\n\n') : '### 其他维护 / Maintenance\n\n- 常规版本维护与依赖更新。'
+  push('新增功能', groups.feat)
+  push('问题修复', groups.fix)
+  push('安全加固', groups.security)
+  push('性能优化', groups.perf)
+  push('文档更新', groups.docs)
+  push('其他维护', groups.other)
+  return sections.length > 0 ? sections.join('\n\n') : '### 其他维护\n\n- 常规版本维护与依赖更新。'
 }
 
 export function checkConsistency(rootDir, expectedTag = null) {

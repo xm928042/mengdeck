@@ -92,20 +92,19 @@ MengDeck 是一款面向开发者的开源跨平台桌面工作台，原生支�
 
 # 下载与安装
 
-| 平台 | 架构 | 安装包 / 便携包 | 说明 |
+| 平台 | 架构 | 安装包 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (`arm64`) | [`MengDeck-macos-arm64.dmg`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-macos-arm64.dmg) | 适用于 M1 / M2 / M3 / M4 系列 Mac |
 | **macOS** | Intel (`x64`) | [`MengDeck-macos-x64.dmg`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-macos-x64.dmg) | 适用于 Intel 芯片 Mac |
-| **Windows** | `x64` | [`MengDeck-windows-x64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-x64-setup.exe) · [`MSI`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-x64.msi) · [`绿色便携包`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-x64-portable.zip) | NSIS 安装版支持应用内自动更新 |
-| **Windows** | `arm64` | [`MengDeck-windows-arm64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64-setup.exe) · [`MSI`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64.msi) · [`绿色便携包`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64-portable.zip) | 适用于 Windows 11 ARM 设备 |
-| **Linux** | `x64` | [`MengDeck-linux-x64.AppImage`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.AppImage) · [`DEB`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.deb) · [`RPM`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.rpm) | AppImage 支持应用内自动更新 |
+| **Windows** | `x64` | [`MengDeck-windows-x64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-x64-setup.exe) | NSIS 安装版，支持应用内自动更新 |
+| **Linux** | `x64` | [`MengDeck-linux-x64.AppImage`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.AppImage) · [`DEB`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.deb) | AppImage 支持应用内自动更新 |
 
 > 历史版本与完整更新说明请前往 [GitHub Releases](https://github.com/xm928042/mengdeck/releases) 查看；校验文件 `SHA256SUMS.txt` 与签名更新清单 `latest.json` 均随每次 Release 一并提供。
 
 ### 首次启动与自动更新提示
 
 - **macOS**：若系统提示未识别开发者，请右键 `MengDeck.app` 选择「打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/MengDeck.app`。
-- **Windows**：若出现 SmartScreen 提示，请点击「更多信息」→「仍要运行」；便携版请保持 `MengDeck.exe` 与 `simmock-cli.exe` 位于同一目录。
+- **Windows**：若出现 SmartScreen 提示，请点击「更多信息」→「仍要运行」。
 - **应用内自动更新**：可通过菜单栏「检查更新…」、「关于 MengDeck」或「设置 → 通用 → 版本与自动更新」检查并获取新版本。
 
 ---
