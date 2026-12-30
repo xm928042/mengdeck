@@ -4653,11 +4653,19 @@ mod tests {
         assert_eq!(ok_probe.error, None);
         drop(listener);
 
+        // Reserve an ephemeral port without listening so parallel tests on macOS
+        // cannot rebind it while we verify TCP connect failure.
+        let reserved_closed_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved_closed_socket
+            .bind("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let closed_port = reserved_closed_socket.local_addr().unwrap().port();
         let fail_probe = mgr
-            .probe_upstream_proxy(Some(format!("http://127.0.0.1:{open_port}")))
+            .probe_upstream_proxy(Some(format!("http://127.0.0.1:{closed_port}")))
             .await;
         assert!(!fail_probe.reachable);
         assert!(fail_probe.error.unwrap_or_default().contains("TCP connect"));
+        drop(reserved_closed_socket);
 
         mgr.shutdown().await;
     }
