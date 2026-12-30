@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 扫描多平台签名打包产物，生成 Tauri Updater 标准 `latest.json` 与 GitHub Release `release-notes.md`。
+ * 扫描无版本号命名的多平台签名打包产物，生成 Tauri Updater 标准 `latest.json` 与 GitHub Release `release-notes.md`。
  * 零外部依赖（Node 22+）。
  */
 
@@ -11,11 +11,11 @@ import { pathToFileURL } from 'node:url'
 import { extractChangelogSection, parseSemver } from './release.mjs'
 
 const PLATFORM_MATCHERS = [
-  { key: 'darwin-aarch64', match: (name) => /darwin-aarch64.*\.app\.tar\.gz$/i.test(name), label: 'macOS Apple Silicon (arm64)' },
-  { key: 'darwin-x86_64', match: (name) => /darwin-x86_64.*\.app\.tar\.gz$/i.test(name), label: 'macOS Intel (x64)' },
-  { key: 'windows-x86_64', match: (name) => /_x64-setup\.exe$/i.test(name), label: 'Windows x64 (NSIS)' },
-  { key: 'windows-aarch64', match: (name) => /_arm64-setup\.exe$/i.test(name), label: 'Windows ARM64 (NSIS)' },
-  { key: 'linux-x86_64', match: (name) => /\.AppImage$/i.test(name), label: 'Linux x64 (AppImage)' },
+  { key: 'darwin-aarch64', match: (name) => /^MengDeck-macos-arm64\.app\.tar\.gz$/i.test(name), label: 'macOS Apple Silicon (arm64)' },
+  { key: 'darwin-x86_64', match: (name) => /^MengDeck-macos-x64\.app\.tar\.gz$/i.test(name), label: 'macOS Intel (x64)' },
+  { key: 'windows-x86_64', match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name), label: 'Windows x64 (NSIS)' },
+  { key: 'windows-aarch64', match: (name) => /^MengDeck-windows-arm64-setup\.exe$/i.test(name), label: 'Windows ARM64 (NSIS)' },
+  { key: 'linux-x86_64', match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name), label: 'Linux x64 (AppImage)' },
 ]
 
 export function buildUpdaterManifest({ version, tag, repo, assetsDir, notes = '', pubDate = null }) {

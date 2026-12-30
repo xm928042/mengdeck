@@ -302,6 +302,7 @@ impl Drop for VaultState {
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 #[cfg(target_os = "macos")]
 const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+#[cfg(any(target_os = "macos", test))]
 const INTERACTION_NOT_ALLOWED_MSG: &str = "User interaction is not allowed";
 
 #[cfg(target_os = "macos")]

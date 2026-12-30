@@ -100,7 +100,7 @@ jobs:
 
           const allTargets = [
             {
-              os: "macos-14",
+              os: "macos-latest",
               platform: "macos",
               target: "aarch64-apple-darwin",
               ext: "",
@@ -176,7 +176,7 @@ jobs:
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      # 可选 macOS 开发者签名与公证环境变量（未配置时优雅跳过，不阻塞构建）
+      # 可选 macOS 开发者签名与公证环境变量（会在执行前 unset 空值，避免 Tauri 误触发 PKCS#12 签名）
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -262,6 +262,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Unset empty optional secrets so Tauri never tries to decode empty strings as PKCS#12 or signing keys.
+          for v in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!v:-}" ]]; then
+              unset "$v"
+            fi
+          done
           override="${{ runner.temp }}/tauri-ci-override.json"
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             printf '%s\n' '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' > "$override"
@@ -280,6 +286,12 @@ jobs:
         env:
           WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
         run: |
+          foreach ($v in @("TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")) {
+            $cur = [System.Environment]::GetEnvironmentVariable($v, "Process")
+            if ([string]::IsNullOrWhiteSpace($cur)) {
+              Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+            }
+          }
           $overridePath = Join-Path "${{ runner.temp }}" "tauri-ci-override.json"
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Path $overridePath -Encoding UTF8
@@ -302,11 +314,10 @@ jobs:
             exit $LASTEXITCODE
           }
 
-      - name: Package Windows portable archive & collect installers
+      - name: Package Windows versionless portable archive & collect installers
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -321,7 +332,7 @@ jobs:
           }
 
           $winArch = if ("${{ matrix.target }}" -like "aarch64-*") { "arm64" } else { "x64" }
-          $portableName = "MengDeck-$($env:APP_VERSION)-windows-$winArch-portable"
+          $portableName = "MengDeck-windows-$winArch-portable"
           $portableDir = Join-Path "dist" $portableName
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
@@ -330,7 +341,7 @@ jobs:
           Copy-Item -Path $cliExe -Destination (Join-Path $portableDir "simmock-cli.exe") -Force
 
           $readmeLines = @(
-            "MengDeck $($env:APP_VERSION) (Windows $winArch 绿色免安装版 / Portable)",
+            "MengDeck (Windows $winArch 绿色免安装版 / Portable)",
             "",
             "使用说明 / Usage:",
             "1. 解压整个压缩包到任意可写目录后，直接双击 MengDeck.exe 启动。",
@@ -348,51 +359,87 @@ jobs:
             $nsisDir = Join-Path $releaseDir "bundle/nsis"
             $msiDir = Join-Path $releaseDir "bundle/msi"
             if (Test-Path $nsisDir) {
-              Get-ChildItem -Path $nsisDir -File | Where-Object { $_.Name -like "*.exe" -or $_.Name -like "*.exe.sig" } | Copy-Item -Destination "release-assets" -Force
+              $setupExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Select-Object -First 1
+              if ($setupExe) {
+                $destExe = Join-Path "release-assets" "MengDeck-windows-$winArch-setup.exe"
+                Copy-Item -Path $setupExe.FullName -Destination $destExe -Force
+                $sigPath = "$($setupExe.FullName).sig"
+                if (Test-Path $sigPath) {
+                  Copy-Item -Path $sigPath -Destination "$destExe.sig" -Force
+                }
+              }
             }
             if (Test-Path $msiDir) {
-              Get-ChildItem -Path $msiDir -File | Where-Object { $_.Name -like "*.msi" -or $_.Name -like "*.msi.sig" } | Copy-Item -Destination "release-assets" -Force
+              $msiFile = Get-ChildItem -Path $msiDir -Filter "*.msi" -File | Select-Object -First 1
+              if ($msiFile) {
+                $destMsi = Join-Path "release-assets" "MengDeck-windows-$winArch.msi"
+                Copy-Item -Path $msiFile.FullName -Destination $destMsi -Force
+              }
             }
           }
 
           Get-ChildItem -Path "release-assets" | Format-Table Name, Length
 
-      - name: Collect Unix release bundles
+      - name: Collect Unix versionless release bundles
         if: runner.os != 'Windows'
         shell: bash
         env:
-          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
           bundle_root="src-tauri/target/${TARGET}/release/bundle"
 
-          if [[ -d "$bundle_root/dmg" ]]; then
-            find "$bundle_root/dmg" -maxdepth 1 -type f -name "*.dmg" -exec cp -f {} release-assets/ \;
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            mac_arch="x64"
+            if [[ "$TARGET" == aarch64-* ]]; then
+              mac_arch="arm64"
+            fi
+            if [[ -d "$bundle_root/dmg" ]]; then
+              for dmg_file in "$bundle_root/dmg"/*.dmg; do
+                [[ -f "$dmg_file" ]] || continue
+                cp -f "$dmg_file" "release-assets/MengDeck-macos-${mac_arch}.dmg"
+                break
+              done
+            fi
+            if [[ -d "$bundle_root/macos" ]]; then
+              for tar_file in "$bundle_root/macos"/*.app.tar.gz; do
+                [[ -f "$tar_file" ]] || continue
+                dest_name="MengDeck-macos-${mac_arch}.app.tar.gz"
+                cp -f "$tar_file" "release-assets/${dest_name}"
+                if [[ -f "${tar_file}.sig" ]]; then
+                  cp -f "${tar_file}.sig" "release-assets/${dest_name}.sig"
+                fi
+                break
+              done
+            fi
           fi
 
-          # macOS updater archive names collide between arm64 and x64; normalize with architecture suffix.
-          if [[ -d "$bundle_root/macos" ]]; then
-            mac_arch="darwin-x86_64"
-            if [[ "$TARGET" == aarch64-* ]]; then
-              mac_arch="darwin-aarch64"
-            fi
-            for tar_file in "$bundle_root/macos"/*.app.tar.gz; do
-              [[ -f "$tar_file" ]] || continue
-              dest_name="MengDeck-${APP_VERSION}-${mac_arch}.app.tar.gz"
-              cp -f "$tar_file" "release-assets/${dest_name}"
-              if [[ -f "${tar_file}.sig" ]]; then
-                cp -f "${tar_file}.sig" "release-assets/${dest_name}.sig"
+          if [[ -d "$bundle_root/appimage" ]]; then
+            for appimage_file in "$bundle_root/appimage"/*.AppImage; do
+              [[ -f "$appimage_file" ]] || continue
+              dest_name="MengDeck-linux-x64.AppImage"
+              cp -f "$appimage_file" "release-assets/${dest_name}"
+              if [[ -f "${appimage_file}.sig" ]]; then
+                cp -f "${appimage_file}.sig" "release-assets/${dest_name}.sig"
               fi
+              break
             done
           fi
-
-          for dir in appimage deb rpm; do
-            if [[ -d "$bundle_root/$dir" ]]; then
-              find "$bundle_root/$dir" -maxdepth 1 -type f \( -name "*.AppImage" -o -name "*.AppImage.sig" -o -name "*.deb" -o -name "*.rpm" \) -exec cp -f {} release-assets/ \;
-            fi
-          done
+          if [[ -d "$bundle_root/deb" ]]; then
+            for deb_file in "$bundle_root/deb"/*.deb; do
+              [[ -f "$deb_file" ]] || continue
+              cp -f "$deb_file" "release-assets/MengDeck-linux-x64.deb"
+              break
+            done
+          fi
+          if [[ -d "$bundle_root/rpm" ]]; then
+            for rpm_file in "$bundle_root/rpm"/*.rpm; do
+              [[ -f "$rpm_file" ]] || continue
+              cp -f "$rpm_file" "release-assets/MengDeck-linux-x64.rpm"
+              break
+            done
+          fi
           ls -lh release-assets/
 
       - name: Upload built artifacts

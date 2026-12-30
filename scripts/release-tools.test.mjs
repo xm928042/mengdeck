@@ -5,7 +5,6 @@ import path from 'node:path'
 import test from 'node:test'
 
 import {
-  buildReleaseMetaBlock,
   bumpVersion,
   checkConsistency,
   extractChangelogSection,
@@ -13,8 +12,6 @@ import {
   parseSemver,
   prependChangelogSection,
   readCargoLockMengdeckVersion,
-  readReleaseMetaVersion,
-  replaceReleaseMetaBlock,
   updateCargoLockMengdeckVersion,
   updateCargoTomlVersion,
   updatePackageLockVersion,
@@ -56,7 +53,7 @@ test('updateCargoTomlVersion and updateCargoLockMengdeckVersion only mutate meng
   assert.equal(JSON.parse(pkgLock).packages[''].version, '1.1.0')
 })
 
-test('CHANGELOG grouping, prepending, extraction, and README block sync are idempotent', () => {
+test('CHANGELOG grouping, prepending, and extraction are idempotent', () => {
   const grouped = groupCommitsForChangelog([
     'feat(updater): add signed auto-update',
     'fix(capture): prevent replay deadlock',
@@ -73,15 +70,9 @@ test('CHANGELOG grouping, prepending, extraction, and README block sync are idem
   assert.equal(prependChangelogSection(updated, '1.1.0', '2026-12-31', grouped), updated)
   assert.ok(extractChangelogSection(updated, '1.1.0').includes('add signed auto-update'))
   assert.equal(extractChangelogSection(updated, '1.0.0'), 'Initial release.')
-
-  const readme = 'Header\n<!-- RELEASE_META:START -->\nold\n<!-- RELEASE_META:END -->\nFooter\n'
-  const block = buildReleaseMetaBlock({ version: '1.1.0', date: '2026-12-31', locale: 'zh' })
-  const synced = replaceReleaseMetaBlock(readme, block)
-  assert.equal(readReleaseMetaVersion(synced), '1.1.0')
-  assert.equal(replaceReleaseMetaBlock(synced, block), synced)
 })
 
-test('checkConsistency catches drift and passes when aligned', () => {
+test('checkConsistency catches drift and passes when aligned without touching README', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mengdeck-release-check-'))
   try {
     const tauriDir = path.join(dir, 'src-tauri')
@@ -89,8 +80,6 @@ test('checkConsistency catches drift and passes when aligned', () => {
     mkdirSync(tauriDir, { recursive: true })
     mkdirSync(feDir, { recursive: true })
     writeFileSync(path.join(dir, 'CHANGELOG.md'), '# Changelog\n\n## [1.0.0] - 2026-12-30\n\nInit.\n')
-    writeFileSync(path.join(dir, 'README.md'), replaceReleaseMetaBlock('<!-- RELEASE_META:START --><!-- RELEASE_META:END -->', buildReleaseMetaBlock({ version: '1.0.0', date: '2026-12-30', locale: 'zh' })))
-    writeFileSync(path.join(dir, 'README.en.md'), replaceReleaseMetaBlock('<!-- RELEASE_META:START --><!-- RELEASE_META:END -->', buildReleaseMetaBlock({ version: '1.0.0', date: '2026-12-30', locale: 'en' })))
     writeFileSync(path.join(tauriDir, 'tauri.conf.json'), JSON.stringify({ version: '1.0.0' }))
     writeFileSync(path.join(tauriDir, 'Cargo.toml'), '[package]\nname = "mengdeck"\nversion = "1.0.0"\n')
     writeFileSync(path.join(tauriDir, 'Cargo.lock'), '[[package]]\nname = "mengdeck"\nversion = "1.0.0"\n')
@@ -109,15 +98,14 @@ test('checkConsistency catches drift and passes when aligned', () => {
   }
 })
 
-test('buildUpdaterManifest generates multi-platform entries and tolerates missing platforms', () => {
+test('buildUpdaterManifest maps versionless multi-platform signed assets and tolerates missing platforms', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mengdeck-manifest-'))
   try {
-    writeFileSync(path.join(dir, 'MengDeck-1.0.0-darwin-aarch64.app.tar.gz'), 'mac-arm')
-    writeFileSync(path.join(dir, 'MengDeck-1.0.0-darwin-aarch64.app.tar.gz.sig'), 'sig-mac-arm\n')
-    writeFileSync(path.join(dir, 'MengDeck_1.0.0_x64-setup.exe'), 'win-x64')
-    writeFileSync(path.join(dir, 'MengDeck_1.0.0_x64-setup.exe.sig'), 'sig-win-x64\n')
-    // Unsigned Linux asset should be skipped from latest.json
-    writeFileSync(path.join(dir, 'MengDeck_1.0.0_amd64.AppImage'), 'linux-unsigned')
+    writeFileSync(path.join(dir, 'MengDeck-macos-arm64.app.tar.gz'), 'mac-arm')
+    writeFileSync(path.join(dir, 'MengDeck-macos-arm64.app.tar.gz.sig'), 'sig-mac-arm\n')
+    writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe'), 'win-x64')
+    writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe.sig'), 'sig-win-x64\n')
+    writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage'), 'linux-unsigned')
 
     const manifest = buildUpdaterManifest({
       version: '1.0.0',
@@ -131,7 +119,7 @@ test('buildUpdaterManifest generates multi-platform entries and tolerates missin
     assert.equal(manifest.version, '1.0.0')
     assert.deepEqual(Object.keys(manifest.platforms).sort(), ['darwin-aarch64', 'windows-x86_64'])
     assert.equal(manifest.platforms['darwin-aarch64'].signature, 'sig-mac-arm')
-    assert.ok(manifest.platforms['windows-x86_64'].url.endsWith('/v1.0.0/MengDeck_1.0.0_x64-setup.exe'))
+    assert.ok(manifest.platforms['windows-x86_64'].url.endsWith('/v1.0.0/MengDeck-windows-x64-setup.exe'))
 
     const notes = buildReleaseNotes({
       version: '1.0.0',

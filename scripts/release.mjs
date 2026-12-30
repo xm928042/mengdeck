@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * MengDeck 统一版本控制、CHANGELOG 生成与 README 发布区块同步工具（零外部依赖，Node 22+）。
+ * MengDeck 统一版本控制与 CHANGELOG 生成工具（零外部依赖，Node 22+）。
+ *
+ * 约定：
+ * - 版本号只维护在清单文件与 CHANGELOG.md 中；README 保持极简且使用无版本号 `releases/latest/download/...` 永久链接。
  *
  * 用法：
  *   node scripts/release.mjs --check [--tag vX.Y.Z]
- *   node scripts/release.mjs --sync-docs [--version X.Y.Z] [--date YYYY-MM-DD]
  *   node scripts/release.mjs <patch|minor|major|X.Y.Z> [--dry-run] [--push] [--no-tag] [--no-commit]
  */
 
@@ -12,10 +14,6 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-
-export const DEFAULT_REPO = 'xm928042/mengdeck'
-export const RELEASE_META_START = '<!-- RELEASE_META:START -->'
-export const RELEASE_META_END = '<!-- RELEASE_META:END -->'
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
 
@@ -111,64 +109,6 @@ export function updatePackageLockVersion(content, nextVersion) {
     data.packages[''].version = nextVersion
   }
   return `${JSON.stringify(data, null, 2)}\n`
-}
-
-export function buildReleaseMetaBlock({ version, date, repo = DEFAULT_REPO, locale = 'zh' }) {
-  const v = parseSemver(version).raw
-  const tag = `v${v}`
-  const base = `https://github.com/${repo}/releases/download/${tag}`
-  const releasePage = `https://github.com/${repo}/releases/tag/${tag}`
-  const latestPage = `https://github.com/${repo}/releases/latest`
-
-  if (locale === 'en') {
-    return [
-      RELEASE_META_START,
-      `> **Latest Release**: [\`${tag}\`](${releasePage}) · **Released**: \`${date}\` · [All Releases](https://github.com/${repo}/releases) · [Latest Redirect](${latestPage})`,
-      '',
-      '| Platform | Architecture | Installer / Archive | Notes |',
-      '| :--- | :--- | :--- | :--- |',
-      `| **macOS** | Apple Silicon (\`arm64\`) | [\`MengDeck_${v}_aarch64.dmg\`](${base}/MengDeck_${v}_aarch64.dmg) | For M1 / M2 / M3 / M4 Macs |`,
-      `| **macOS** | Intel (\`x64\`) | [\`MengDeck_${v}_x64.dmg\`](${base}/MengDeck_${v}_x64.dmg) | For Intel-based Macs |`,
-      `| **Windows** | \`x64\` | [\`MengDeck_${v}_x64-setup.exe\`](${base}/MengDeck_${v}_x64-setup.exe) · [\`MSI\`](${base}/MengDeck_${v}_x64_en-US.msi) · [\`Portable ZIP\`](${base}/MengDeck-${v}-windows-x64-portable.zip) | NSIS supports in-app auto-update |`,
-      `| **Windows** | \`arm64\` | [\`MengDeck_${v}_arm64-setup.exe\`](${base}/MengDeck_${v}_arm64-setup.exe) · [\`MSI\`](${base}/MengDeck_${v}_arm64_en-US.msi) · [\`Portable ZIP\`](${base}/MengDeck-${v}-windows-arm64-portable.zip) | Windows 11 on ARM |`,
-      `| **Linux** | \`x64\` | [\`MengDeck_${v}_amd64.AppImage\`](${base}/MengDeck_${v}_amd64.AppImage) · [\`DEB\`](${base}/MengDeck_${v}_amd64.deb) · [\`RPM\`](${base}/MengDeck_${v}_x86_64.rpm) | AppImage supports in-app auto-update |`,
-      `| **Checksums & Manifest** | All | [\`SHA256SUMS.txt\`](${base}/SHA256SUMS.txt) · [\`latest.json\`](${base}/latest.json) | Verify file integrity and signed update metadata |`,
-      RELEASE_META_END,
-    ].join('\n')
-  }
-
-  return [
-    RELEASE_META_START,
-    `> **当前最新版本**：[\`${tag}\`](${releasePage}) · **发布日期**：\`${date}\` · [全部发行版本](https://github.com/${repo}/releases) · [最新直达](${latestPage})`,
-    '',
-    '| 平台 | 架构 | 安装包 / 便携包 | 说明 |',
-    '| :--- | :--- | :--- | :--- |',
-    `| **macOS** | Apple Silicon (\`arm64\`) | [\`MengDeck_${v}_aarch64.dmg\`](${base}/MengDeck_${v}_aarch64.dmg) | 适用于 M1 / M2 / M3 / M4 系列 Mac |`,
-    `| **macOS** | Intel (\`x64\`) | [\`MengDeck_${v}_x64.dmg\`](${base}/MengDeck_${v}_x64.dmg) | 适用于 Intel 芯片 Mac |`,
-    `| **Windows** | \`x64\` | [\`MengDeck_${v}_x64-setup.exe\`](${base}/MengDeck_${v}_x64-setup.exe) · [\`MSI\`](${base}/MengDeck_${v}_x64_en-US.msi) · [\`绿色便携包\`](${base}/MengDeck-${v}-windows-x64-portable.zip) | NSIS 安装版支持应用内自动更新 |`,
-    `| **Windows** | \`arm64\` | [\`MengDeck_${v}_arm64-setup.exe\`](${base}/MengDeck_${v}_arm64-setup.exe) · [\`MSI\`](${base}/MengDeck_${v}_arm64_en-US.msi) · [\`绿色便携包\`](${base}/MengDeck-${v}-windows-arm64-portable.zip) | 适用于 Windows 11 ARM 设备 |`,
-    `| **Linux** | \`x64\` | [\`MengDeck_${v}_amd64.AppImage\`](${base}/MengDeck_${v}_amd64.AppImage) · [\`DEB\`](${base}/MengDeck_${v}_amd64.deb) · [\`RPM\`](${base}/MengDeck_${v}_x86_64.rpm) | AppImage 支持应用内自动更新 |`,
-    `| **校验与更新清单** | 全部平台 | [\`SHA256SUMS.txt\`](${base}/SHA256SUMS.txt) · [\`latest.json\`](${base}/latest.json) | 用于完整性校验与 Ed25519 签名更新检查 |`,
-    RELEASE_META_END,
-  ].join('\n')
-}
-
-export function replaceReleaseMetaBlock(markdown, block) {
-  const startIdx = markdown.indexOf(RELEASE_META_START)
-  const endIdx = markdown.indexOf(RELEASE_META_END)
-  if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
-    throw new Error(`README 中未找到成对的 ${RELEASE_META_START} / ${RELEASE_META_END} 标记`)
-  }
-  return markdown.slice(0, startIdx) + block + markdown.slice(endIdx + RELEASE_META_END.length)
-}
-
-export function readReleaseMetaVersion(markdown) {
-  const startIdx = markdown.indexOf(RELEASE_META_START)
-  const endIdx = markdown.indexOf(RELEASE_META_END)
-  if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) return null
-  const section = markdown.slice(startIdx, endIdx)
-  const m = /\[`v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`\]/.exec(section)
-  return m ? m[1] : null
 }
 
 export function hasChangelogSection(changelog, version) {
@@ -274,8 +214,6 @@ export function checkConsistency(rootDir, expectedTag = null) {
   const pkgJsonPath = path.join(rootDir, 'frontend/package.json')
   const pkgLockPath = path.join(rootDir, 'frontend/package-lock.json')
   const changelogPath = path.join(rootDir, 'CHANGELOG.md')
-  const readmeZhPath = path.join(rootDir, 'README.md')
-  const readmeEnPath = path.join(rootDir, 'README.en.md')
 
   const versions = {
     'src-tauri/tauri.conf.json': String(JSON.parse(readFileSync(tauriConfPath, 'utf8')).version ?? ''),
@@ -283,8 +221,6 @@ export function checkConsistency(rootDir, expectedTag = null) {
     'src-tauri/Cargo.lock': readCargoLockMengdeckVersion(readFileSync(cargoLockPath, 'utf8')) ?? '',
     'frontend/package.json': String(JSON.parse(readFileSync(pkgJsonPath, 'utf8')).version ?? ''),
     'frontend/package-lock.json': String(JSON.parse(readFileSync(pkgLockPath, 'utf8')).version ?? ''),
-    'README.md': readReleaseMetaVersion(readFileSync(readmeZhPath, 'utf8')) ?? '',
-    'README.en.md': readReleaseMetaVersion(readFileSync(readmeEnPath, 'utf8')) ?? '',
   }
 
   const baseVersion = versions['src-tauri/tauri.conf.json']
@@ -320,40 +256,25 @@ export function checkConsistency(rootDir, expectedTag = null) {
   return { ok: errors.length === 0, version: baseVersion, versions, errors }
 }
 
-function syncReadmes(rootDir, version, date) {
-  const readmeZhPath = path.join(rootDir, 'README.md')
-  const readmeEnPath = path.join(rootDir, 'README.en.md')
-  const zhBlock = buildReleaseMetaBlock({ version, date, locale: 'zh' })
-  const enBlock = buildReleaseMetaBlock({ version, date, locale: 'en' })
-  const zhNext = replaceReleaseMetaBlock(readFileSync(readmeZhPath, 'utf8'), zhBlock)
-  const enNext = replaceReleaseMetaBlock(readFileSync(readmeEnPath, 'utf8'), enBlock)
-  writeFileSync(readmeZhPath, zhNext, 'utf8')
-  writeFileSync(readmeEnPath, enNext, 'utf8')
-}
-
 function parseArgs(argv) {
   const opts = {
     check: false,
-    syncDocs: false,
     dryRun: false,
     push: false,
     noTag: false,
     noCommit: false,
     tag: null,
-    version: null,
     date: null,
     target: null,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--check') opts.check = true
-    else if (arg === '--sync-docs') opts.syncDocs = true
     else if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--push') opts.push = true
     else if (arg === '--no-tag') opts.noTag = true
     else if (arg === '--no-commit') opts.noCommit = true
     else if (arg === '--tag') opts.tag = argv[++i] ?? ''
-    else if (arg === '--version') opts.version = argv[++i] ?? ''
     else if (arg === '--date') opts.date = argv[++i] ?? ''
     else if (!arg.startsWith('-') && !opts.target) opts.target = arg
     else throw new Error(`未知参数: ${arg}`)
@@ -373,21 +294,12 @@ function main() {
       for (const e of res.errors) console.error(`  - ${e}`)
       process.exit(1)
     }
-    console.log(`OK: 所有清单、README 与 CHANGELOG 均已锁定至 ${res.version}`)
-    return
-  }
-
-  if (opts.syncDocs) {
-    const tauriConf = JSON.parse(readFileSync(path.join(rootDir, 'src-tauri/tauri.conf.json'), 'utf8'))
-    const version = parseSemver(opts.version || tauriConf.version).raw
-    const date = opts.date || todayIsoDate()
-    syncReadmes(rootDir, version, date)
-    console.log(`OK: 已同步 README.md / README.en.md 发布区块至 v${version} (${date})`)
+    console.log(`OK: 所有清单与 CHANGELOG 均已锁定至 ${res.version}`)
     return
   }
 
   if (!opts.target) {
-    console.error('请提供 --check、--sync-docs 或目标版本（patch | minor | major | X.Y.Z）')
+    console.error('请提供 --check 或目标版本（patch | minor | major | X.Y.Z）')
     process.exit(1)
   }
 
@@ -432,8 +344,6 @@ function main() {
   const curChangelog = existsSync(changelogPath) ? readFileSync(changelogPath, 'utf8') : '# Changelog\n'
   writeFileSync(changelogPath, prependChangelogSection(curChangelog, nextVersion, date, changelogBody), 'utf8')
 
-  syncReadmes(rootDir, nextVersion, date)
-
   const check = checkConsistency(rootDir, `v${nextVersion}`)
   if (!check.ok) {
     console.error('写入后校验失败：')
@@ -453,8 +363,6 @@ function main() {
         'frontend/package.json',
         'frontend/package-lock.json',
         'CHANGELOG.md',
-        'README.md',
-        'README.en.md',
       ],
       { cwd: rootDir, stdio: 'inherit' },
     )

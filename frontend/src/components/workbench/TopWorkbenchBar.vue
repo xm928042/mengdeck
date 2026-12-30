@@ -410,8 +410,8 @@ function handleOpenPersonalSync(): void {
     <!-- Right Zone: Domain Badge + Runtime Environment Switcher + Server Account / Sync Pill -->
     <div class="bar-section bar-section--right">
       <span
-        class="sm-pill-badge"
-        :class="isPersonalDomain ? 'sm-env-pill--local' : 'sm-env-pill--server'"
+        v-if="!isPersonalDomain"
+        class="sm-pill-badge sm-env-pill--server"
         data-testid="topbar-domain-badge"
       >
         {{ domainBadgeText }}
