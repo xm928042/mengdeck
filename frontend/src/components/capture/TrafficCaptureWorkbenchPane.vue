@@ -115,6 +115,7 @@ import {
   formatHexDump,
   normalizeCaptureAppKey,
   normalizeCaptureHostKey,
+  parseCapturePortInput,
   parsePendingUrlParts,
   redactCaptureHeaders,
   resolveAppIconCategory,
@@ -157,7 +158,7 @@ const respBodyView = ref<BodyView>('pretty')
 const showingBreakpointView = ref(false)
 
 const portPopoverOpen = ref(false)
-const portInput = ref(String(capture.settings.port))
+const portInput = ref<string | number>(String(capture.settings.port))
 const portError = ref('')
 const clientToolsMenuOpen = ref(false)
 const harMenuOpen = ref(false)
@@ -1080,8 +1081,8 @@ async function handleToggleProxy(): Promise<void> {
 
 async function handleApplyQuickPort(): Promise<void> {
   portError.value = ''
-  const parsed = Number(portInput.value.trim())
-  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+  const parsed = parseCapturePortInput(portInput.value)
+  if (parsed === null) {
     portError.value = t('capture.toast.invalidPort')
     return
   }
@@ -2057,6 +2058,10 @@ function toggleToolbarPopover(
   hiddenAppsMenuOpen.value = name === 'hiddenApps' && nextOpen
   colorFilterMenuOpen.value = name === 'colorFilter' && nextOpen
   if (nextOpen) {
+    if (name === 'port') {
+      portInput.value = String(capture.settings.port)
+      portError.value = ''
+    }
     contextMenu.value = null
     replayMenuOpen.value = false
     interceptMenuOpen.value = false

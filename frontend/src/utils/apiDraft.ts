@@ -578,6 +578,13 @@ export function isValidMockPort(port: number): boolean {
   return Number.isInteger(port) && (port === 0 || (port >= 1024 && port <= 65535))
 }
 
+export function parseMockPortInput(raw: string | number | null | undefined): number | null {
+  const trimmed = String(raw ?? '').trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  return isValidMockPort(parsed) ? parsed : null
+}
+
 const COMPACT_SCHEMA_KEYWORDS = new Set<string>([
   'any',
   'string',

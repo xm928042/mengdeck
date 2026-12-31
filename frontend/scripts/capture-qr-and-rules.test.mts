@@ -8,6 +8,7 @@ import { encodeQrSvg } from '../src/utils/qrSvg.ts'
 import {
   formatCustomThrottleCompactSummary,
   formatCustomThrottleSummary,
+  parseCapturePortInput,
   parseCustomThrottleDraft,
 } from '../src/utils/captureHelpers.ts'
 import {
@@ -480,10 +481,47 @@ test('TrafficCaptureWorkbenchPane merges contiguous selected domain tree nodes w
   )
 })
 
+test('parseCapturePortInput accepts numbers and numeric strings within 1024..65535', () => {
+  assert.equal(parseCapturePortInput(8889), 8889)
+  assert.equal(parseCapturePortInput(1024), 1024)
+  assert.equal(parseCapturePortInput(65535), 65535)
+  assert.equal(parseCapturePortInput('8888'), 8888)
+  assert.equal(parseCapturePortInput(' 9090 '), 9090)
+
+  assert.equal(parseCapturePortInput(''), null)
+  assert.equal(parseCapturePortInput('  '), null)
+  assert.equal(parseCapturePortInput(null), null)
+  assert.equal(parseCapturePortInput(undefined), null)
+  assert.equal(parseCapturePortInput(0), null)
+  assert.equal(parseCapturePortInput(80), null)
+  assert.equal(parseCapturePortInput(1023), null)
+  assert.equal(parseCapturePortInput(65536), null)
+  assert.equal(parseCapturePortInput(8888.5), null)
+  assert.equal(parseCapturePortInput(-1), null)
+  assert.equal(parseCapturePortInput(Number.NaN), null)
+  assert.equal(parseCapturePortInput('1e4'), null)
+})
+
 test('parseCustomThrottleDraft and formatCustomThrottleSummary validate bounds and format summaries', () => {
   assert.deepEqual(
     parseCustomThrottleDraft({ latencyMs: '', downloadKbps: '  ', uploadKbps: '0' }),
     { ok: true, value: { latencyMs: 0, downloadKbps: 0, uploadKbps: 0 } },
+  )
+  assert.deepEqual(
+    parseCustomThrottleDraft({ latencyMs: 120, downloadKbps: 1024, uploadKbps: 512 }),
+    { ok: true, value: { latencyMs: 120, downloadKbps: 1024, uploadKbps: 512 } },
+  )
+  assert.deepEqual(
+    parseCustomThrottleDraft({ latencyMs: 10001, downloadKbps: 0, uploadKbps: 0 }),
+    { ok: false, error: 'invalid_latency' },
+  )
+  assert.deepEqual(
+    parseCustomThrottleDraft({ latencyMs: 12.5, downloadKbps: 0, uploadKbps: 0 }),
+    { ok: false, error: 'invalid_latency' },
+  )
+  assert.deepEqual(
+    parseCustomThrottleDraft({ latencyMs: -1, downloadKbps: 0, uploadKbps: 0 }),
+    { ok: false, error: 'invalid_latency' },
   )
   assert.deepEqual(
     parseCustomThrottleDraft({ latencyMs: '10000', downloadKbps: '100000', uploadKbps: '500' }),

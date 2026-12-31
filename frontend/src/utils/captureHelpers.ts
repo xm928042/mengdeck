@@ -1486,8 +1486,16 @@ export const CAPTURE_THROTTLE_PRESET_SPECS = {
   high_latency: { latencyMs: 600, downloadKbps: 0, uploadKbps: 0 },
 } as const satisfies Record<string, CustomThrottleValues>
 
-function parseNonNegativeIntField(raw: string, max: number): number | null {
-  const trimmed = raw.trim()
+export function parseCapturePortInput(raw: string | number | null | undefined): number | null {
+  const trimmed = String(raw ?? '').trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) return null
+  return parsed
+}
+
+function parseNonNegativeIntField(raw: string | number | null | undefined, max: number): number | null {
+  const trimmed = String(raw ?? '').trim()
   if (trimmed === '') return 0
   if (!/^\d+$/.test(trimmed)) return null
   const num = Number(trimmed)
@@ -1496,9 +1504,9 @@ function parseNonNegativeIntField(raw: string, max: number): number | null {
 }
 
 export function parseCustomThrottleDraft(draft: {
-  latencyMs: string
-  downloadKbps: string
-  uploadKbps: string
+  latencyMs: string | number
+  downloadKbps: string | number
+  uploadKbps: string | number
 }): { ok: true; value: CustomThrottleValues } | { ok: false; error: CustomThrottleValidationError } {
   const latencyMs = parseNonNegativeIntField(draft.latencyMs, THROTTLE_MAX_LATENCY_MS)
   if (latencyMs === null) {

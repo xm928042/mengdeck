@@ -55,6 +55,7 @@ import { formatHostError, parseHostError } from '../../utils/hostError.ts'
 import { useNotificationsStore } from '../../stores/notifications.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
+import { formatDisplayPath } from '../../utils/workspacePath.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -320,7 +321,7 @@ async function loadPlatformAndSecrets(): Promise<void> {
     storage.refreshServerProfiles(),
   ])
   if (!storageTargetPath.value && storage.root) {
-    storageTargetPath.value = storage.root
+    storageTargetPath.value = formatDisplayPath(storage.root)
   }
 
   if (workspace.activeEnvSlug) {
@@ -424,8 +425,8 @@ async function handleApplyStorageChange(): Promise<void> {
     }
     return
   }
-  storageTargetPath.value = next.root
-  statusMessage.value = t('settings.storageChangedMsg', { path: next.root })
+  storageTargetPath.value = formatDisplayPath(next.root)
+  statusMessage.value = t('settings.storageChangedMsg', { path: formatDisplayPath(next.root) })
   sync.resetForStorageRootChange()
   storage.setActivePersonalEnvSlug(null)
   await Promise.all([
@@ -1171,7 +1172,7 @@ onBeforeUnmount(() => {
                   <div class="form-field">
                     <span class="field-label">{{ t('settings.storageCurrentPath') }}</span>
                     <code class="storage-current-path sm-mono" data-testid="storage-root-path">
-                      {{ storage.root || '—' }}
+                      {{ formatDisplayPath(storage.root) || '—' }}
                     </code>
                   </div>
 

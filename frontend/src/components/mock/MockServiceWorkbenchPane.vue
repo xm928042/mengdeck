@@ -41,7 +41,7 @@ import {
   cloneValue,
   computeApiKey,
   createDefaultApiSpec,
-  isValidMockPort,
+  parseMockPortInput,
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
@@ -121,7 +121,7 @@ function handleBackToHub(): void {
 
 const busyMock = ref(false)
 const portPopoverOpen = ref(false)
-const portInput = ref('')
+const portInput = ref<string | number>('')
 const portError = ref('')
 const showGlobalProxy = ref(false)
 const showRouteSteps = ref(false)
@@ -322,7 +322,7 @@ async function handleToggleMock(): Promise<void> {
 async function handleSuggestFreePort(): Promise<void> {
   portError.value = ''
   try {
-    const preferred = Number(portInput.value.trim()) || displayPort.value || 9001
+    const preferred = parseMockPortInput(portInput.value) || displayPort.value || 9001
     const freePort = await hostClient.suggestAvailablePort(preferred)
     portInput.value = String(freePort)
     showToast('success', t('mockHub.suggestedPortMsg', { port: freePort }))
@@ -343,8 +343,8 @@ function togglePortPopover(): void {
 
 async function handleSavePortOverride(): Promise<void> {
   portError.value = ''
-  const parsed = Number(portInput.value.trim())
-  if (!isValidMockPort(parsed)) {
+  const parsed = parseMockPortInput(portInput.value)
+  if (parsed === null) {
     portError.value = t('mock.portInvalid')
     return
   }
