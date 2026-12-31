@@ -1,6 +1,6 @@
 [package]
 name = "mengdeck"
-version = "1.0.0"
+version = "1.0.1"
 default-run = "MengDeck"
 description = "MengDeck - Local-first API Debugger, Multi-Protocol Mock, Scenario & Load Workbench"
 authors = ["SimMock Contributors"]
