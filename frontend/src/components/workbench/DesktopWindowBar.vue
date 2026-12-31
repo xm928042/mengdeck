@@ -4,7 +4,6 @@ import { useI18n } from 'vue-i18n'
 import { Check, Copy, Minus, Square, X } from 'lucide-vue-next'
 import { isTauriRuntime } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
-import { useDomainContextStore } from '../../stores/domainContext.ts'
 import { useStorageStore } from '../../stores/storage.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -28,7 +27,6 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
-const domainContext = useDomainContextStore()
 const storage = useStorageStore()
 const capture = useCaptureStore()
 
@@ -38,10 +36,7 @@ const focusedItemIndex = ref(-1)
 const isMaximized = ref(false)
 let unlistenResize: (() => void) | null = null
 
-const windowTitle = computed(() => {
-  const badge = domainContext.formatBadgeLabel(workbench.locale === 'en-US' ? 'en-US' : 'zh-CN')
-  return `MengDeck — ${badge}`
-})
+const windowTitle = computed(() => 'MengDeck')
 
 const menuGroups = computed<DesktopMenuGroup[]>(() =>
   buildDesktopMenuBar({
