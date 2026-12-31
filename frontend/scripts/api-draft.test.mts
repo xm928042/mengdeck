@@ -18,6 +18,7 @@ import {
   isApiSpecEqual,
   isValidMockPort,
   normalizeMethodForProtocol,
+  parseMockPortInput,
   parseQueryParamsFromUrl,
   protocolDisplayBadge,
   reconcileHeaderKvRows,
@@ -307,6 +308,25 @@ test('isValidMockPort enforces 0 (auto-assign) or unprivileged range 1024..65535
   assert.equal(isValidMockPort(65536), false)
   assert.equal(isValidMockPort(9000.5), false)
   assert.equal(isValidMockPort(Number.NaN), false)
+})
+
+test('parseMockPortInput handles numbers and strings without treating empty input as 0', () => {
+  assert.equal(parseMockPortInput(0), 0)
+  assert.equal(parseMockPortInput('0'), 0)
+  assert.equal(parseMockPortInput(9001), 9001)
+  assert.equal(parseMockPortInput(' 9001 '), 9001)
+  assert.equal(parseMockPortInput(65535), 65535)
+
+  assert.equal(parseMockPortInput(''), null)
+  assert.equal(parseMockPortInput('  '), null)
+  assert.equal(parseMockPortInput(null), null)
+  assert.equal(parseMockPortInput(undefined), null)
+  assert.equal(parseMockPortInput(80), null)
+  assert.equal(parseMockPortInput(1023), null)
+  assert.equal(parseMockPortInput(65536), null)
+  assert.equal(parseMockPortInput(9000.5), null)
+  assert.equal(parseMockPortInput(-1), null)
+  assert.equal(parseMockPortInput(Number.NaN), null)
 })
 
 test('zh-CN and en-US i18n dictionaries have 100% symmetrical keys and non-empty translations', () => {

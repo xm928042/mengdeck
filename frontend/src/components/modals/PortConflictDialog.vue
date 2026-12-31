@@ -5,7 +5,7 @@ import { AlertTriangle, RefreshCw, Shuffle, X } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore, type PortConflictState } from '../../stores/workspace.ts'
-import { isValidMockPort } from '../../utils/apiDraft.ts'
+import { parseMockPortInput } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 
 const { t } = useI18n()
@@ -13,7 +13,7 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 
 const activeSession = ref<PortConflictState | null>(null)
-const newPortInput = ref('')
+const newPortInput = ref<string | number>('')
 const localError = ref('')
 const retrying = ref(false)
 
@@ -59,9 +59,8 @@ async function handleRetryWithNewPort(): Promise<void> {
   const session = activeSession.value
   if (!session || retrying.value) return
   localError.value = ''
-  const trimmed = newPortInput.value.trim()
-  const parsed = Number(trimmed)
-  if (!trimmed || !isValidMockPort(parsed)) {
+  const parsed = parseMockPortInput(newPortInput.value)
+  if (parsed === null) {
     localError.value = t('modals.portInvalid')
     return
   }

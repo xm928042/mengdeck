@@ -50,9 +50,9 @@ const popoverRef = ref<HTMLElement | null>(null)
 const latencyInputRef = ref<HTMLInputElement | null>(null)
 
 const customExpanded = ref(false)
-const draftLatency = ref('0')
-const draftDown = ref('0')
-const draftUp = ref('0')
+const draftLatency = ref<string | number>('0')
+const draftDown = ref<string | number>('0')
+const draftUp = ref<string | number>('0')
 const validationError = ref<CustomThrottleValidationError | null>(null)
 
 const popoverPos = ref<{
