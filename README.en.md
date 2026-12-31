@@ -97,6 +97,7 @@ Built-in HTTP/HTTPS debugging proxy ready for desktop apps, browsers, and mobile
 | **macOS** | Apple Silicon (`arm64`) | [`MengDeck-macos-arm64.dmg`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-macos-arm64.dmg) | For M1 / M2 / M3 / M4 Macs |
 | **macOS** | Intel (`x64`) | [`MengDeck-macos-x64.dmg`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-macos-x64.dmg) | For Intel-based Macs |
 | **Windows** | `x64` | [`MengDeck-windows-x64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-x64-setup.exe) | NSIS installer, supports in-app auto-update |
+| **Windows** | `arm64` | [`MengDeck-windows-arm64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64-setup.exe) | NSIS installer (Windows on ARM), supports in-app auto-update |
 | **Linux** | `x64` | [`MengDeck-linux-x64.AppImage`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.AppImage) · [`DEB`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.deb) | AppImage supports in-app auto-update |
 
 > See [GitHub Releases](https://github.com/xm928042/mengdeck/releases) for release history and notes. Integrity checksums (`SHA256SUMS.txt`) and signed update metadata (`latest.json`) accompany every release.

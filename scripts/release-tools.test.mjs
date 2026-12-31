@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   bumpVersion,
@@ -104,6 +105,8 @@ test('buildUpdaterManifest maps versionless assets and builds release notes from
     writeFileSync(path.join(dir, 'MengDeck-macos-x64.app.tar.gz.sig'), 'sig-mac-x64\n')
     writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe'), 'win-x64')
     writeFileSync(path.join(dir, 'MengDeck-windows-x64-setup.exe.sig'), 'sig-win-x64\n')
+    writeFileSync(path.join(dir, 'MengDeck-windows-arm64-setup.exe'), 'win-arm64')
+    writeFileSync(path.join(dir, 'MengDeck-windows-arm64-setup.exe.sig'), 'sig-win-arm64\n')
     writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage'), 'linux-appimage')
     writeFileSync(path.join(dir, 'MengDeck-linux-x64.AppImage.sig'), 'sig-linux-x64\n')
     writeFileSync(path.join(dir, 'MengDeck-linux-x64.deb'), 'linux-deb')
@@ -124,10 +127,13 @@ test('buildUpdaterManifest maps versionless assets and builds release notes from
       'darwin-aarch64',
       'darwin-x86_64',
       'linux-x86_64',
+      'windows-aarch64',
       'windows-x86_64',
     ])
     assert.equal(manifest.platforms['darwin-aarch64'].signature, 'sig-mac-arm')
     assert.ok(manifest.platforms['windows-x86_64'].url.endsWith('/v1.0.0/MengDeck-windows-x64-setup.exe'))
+    assert.equal(manifest.platforms['windows-aarch64'].signature, 'sig-win-arm64')
+    assert.ok(manifest.platforms['windows-aarch64'].url.endsWith('/v1.0.0/MengDeck-windows-arm64-setup.exe'))
 
     const notes = buildReleaseNotes({
       version: '1.0.0',
@@ -142,6 +148,7 @@ test('buildUpdaterManifest maps versionless assets and builds release notes from
     assert.ok(notes.includes('compare/v0.9.0...v1.0.0'))
     assert.ok(notes.includes('MengDeck-macos-arm64.dmg'))
     assert.ok(notes.includes('MengDeck-windows-x64-setup.exe'))
+    assert.ok(notes.includes('MengDeck-windows-arm64-setup.exe'))
     assert.ok(notes.includes('MengDeck-linux-x64.AppImage'))
     assert.ok(notes.includes('MengDeck-linux-x64.deb'))
     assert.equal(notes.includes('.app.tar.gz'), false)
@@ -151,5 +158,34 @@ test('buildUpdaterManifest maps versionless assets and builds release notes from
     assert.ok(notes.includes('SHA256SUMS.txt'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('NSIS installer BMP assets use strict 24-bit BI_RGB BITMAPINFOHEADER and expected sizes', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const tauriDir = path.join(repoRoot, 'src-tauri')
+  const conf = JSON.parse(readFileSync(path.join(tauriDir, 'tauri.conf.json'), 'utf8'))
+  const nsis = conf?.bundle?.windows?.nsis
+  assert.ok(nsis, 'bundle.windows.nsis must be configured')
+
+  const checks = [
+    [nsis.sidebarImage, 164, 314],
+    [nsis.headerImage, 150, 57],
+    [nsis.uninstallerHeaderImage, 150, 57],
+  ]
+  for (const [relPath, expectedW, expectedH] of checks) {
+    assert.equal(typeof relPath, 'string', 'NSIS image path must be a string')
+    const fullPath = path.join(tauriDir, relPath)
+    const buf = readFileSync(fullPath)
+    assert.equal(buf.toString('ascii', 0, 2), 'BM', `${relPath} must start with BM signature`)
+    assert.equal(buf.readUInt32LE(10), 54, `${relPath} pixel data offset must be 54`)
+    assert.equal(buf.readUInt32LE(14), 40, `${relPath} DIB header must be 40-byte BITMAPINFOHEADER`)
+    assert.equal(buf.readInt32LE(18), expectedW, `${relPath} width mismatch`)
+    assert.equal(buf.readInt32LE(22), expectedH, `${relPath} height mismatch`)
+    assert.equal(buf.readUInt16LE(26), 1, `${relPath} biPlanes must be 1`)
+    assert.equal(buf.readUInt16LE(28), 24, `${relPath} biBitCount must be 24-bit`)
+    assert.equal(buf.readUInt32LE(30), 0, `${relPath} biCompression must be BI_RGB (0)`)
+    const stride = Math.ceil((expectedW * 3) / 4) * 4
+    assert.equal(buf.length, 54 + stride * expectedH, `${relPath} total file size mismatch`)
   }
 })
