@@ -268,6 +268,14 @@ test('Cross-platform font stacks include Noto Sans SC Variable and JetBrains Mon
   assert.equal(/class="cap-table-head sm-mono"/.test(captureVue), false)
   assert.equal(/class="filter-count sm-mono"/.test(captureVue), false)
   assert.equal(/class="timing-leg-item sm-mono"/.test(captureVue), false)
+
+  const windowBarVue = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'workbench', 'DesktopWindowBar.vue'),
+    'utf8',
+  )
+  assert.equal(windowBarVue.includes('useDomainContextStore'), false)
+  assert.equal(windowBarVue.includes('formatBadgeLabel'), false)
+  assert.equal(windowBarVue.includes('个人空间'), false)
 })
 
 function rgbToHue([r, g, b]: RGB): number {
