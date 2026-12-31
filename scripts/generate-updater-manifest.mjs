@@ -18,6 +18,7 @@ const PLATFORM_MATCHERS = [
   { key: 'darwin-aarch64', match: (name) => /^MengDeck-macos-arm64\.app\.tar\.gz$/i.test(name) },
   { key: 'darwin-x86_64', match: (name) => /^MengDeck-macos-x64\.app\.tar\.gz$/i.test(name) },
   { key: 'windows-x86_64', match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name) },
+  { key: 'windows-aarch64', match: (name) => /^MengDeck-windows-arm64-setup\.exe$/i.test(name) },
   { key: 'linux-x86_64', match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name) },
 ]
 
@@ -25,6 +26,7 @@ const INSTALLER_LABELS = [
   { match: (name) => /^MengDeck-macos-arm64\.dmg$/i.test(name), zh: 'macOS Apple Silicon（M1 / M2 / M3 / M4）', en: 'macOS Apple Silicon (M1 / M2 / M3 / M4)' },
   { match: (name) => /^MengDeck-macos-x64\.dmg$/i.test(name), zh: 'macOS Intel 芯片', en: 'macOS Intel' },
   { match: (name) => /^MengDeck-windows-x64-setup\.exe$/i.test(name), zh: 'Windows x64 安装版（支持应用内自动更新）', en: 'Windows x64 installer (supports in-app auto-update)' },
+  { match: (name) => /^MengDeck-windows-arm64-setup\.exe$/i.test(name), zh: 'Windows ARM64 安装版（支持应用内自动更新）', en: 'Windows ARM64 installer (supports in-app auto-update)' },
   { match: (name) => /^MengDeck-linux-x64\.AppImage$/i.test(name), zh: 'Linux x64 AppImage（支持应用内自动更新）', en: 'Linux x64 AppImage (supports in-app auto-update)' },
   { match: (name) => /^MengDeck-linux-x64\.deb$/i.test(name), zh: 'Linux x64 DEB（Debian / Ubuntu）', en: 'Linux x64 DEB (Debian / Ubuntu)' },
 ]

@@ -115,6 +115,14 @@ jobs:
               run_tests: true,
             },
             {
+              os: "windows-11-arm",
+              platform: "windows",
+              target: "aarch64-pc-windows-msvc",
+              arch: "arm64",
+              ext: ".exe",
+              run_tests: true,
+            },
+            {
               os: "ubuntu-22.04",
               platform: "linux",
               target: "x86_64-unknown-linux-gnu",
@@ -313,7 +321,7 @@ jobs:
           if (-not $setupExe) {
             throw "Built Windows NSIS installer not found in $nsisDir"
           }
-          $destExe = Join-Path "release-assets" "MengDeck-windows-x64-setup.exe"
+          $destExe = Join-Path "release-assets" "MengDeck-windows-${{ matrix.arch }}-setup.exe"
           Copy-Item -Path $setupExe.FullName -Destination $destExe -Force
           $sigPath = "$($setupExe.FullName).sig"
           if (Test-Path $sigPath) {

@@ -97,6 +97,7 @@ MengDeck 是一款面向开发者的开源跨平台桌面工作台，原生支�
 | **macOS** | Apple Silicon (`arm64`) | [`MengDeck-macos-arm64.dmg`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-macos-arm64.dmg) | 适用于 M1 / M2 / M3 / M4 系列 Mac |
 | **macOS** | Intel (`x64`) | [`MengDeck-macos-x64.dmg`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-macos-x64.dmg) | 适用于 Intel 芯片 Mac |
 | **Windows** | `x64` | [`MengDeck-windows-x64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-x64-setup.exe) | NSIS 安装版，支持应用内自动更新 |
+| **Windows** | `arm64` | [`MengDeck-windows-arm64-setup.exe`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-windows-arm64-setup.exe) | NSIS 安装版（Windows on ARM），支持应用内自动更新 |
 | **Linux** | `x64` | [`MengDeck-linux-x64.AppImage`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.AppImage) · [`DEB`](https://github.com/xm928042/mengdeck/releases/latest/download/MengDeck-linux-x64.deb) | AppImage 支持应用内自动更新 |
 
 > 历史版本与完整更新说明请前往 [GitHub Releases](https://github.com/xm928042/mengdeck/releases) 查看；校验文件 `SHA256SUMS.txt` 与签名更新清单 `latest.json` 均随每次 Release 一并提供。
