@@ -1449,6 +1449,7 @@ export const useCaptureStore = defineStore('capture', () => {
     try {
       const info = await client.captureGetCaInfo()
       caInfo.value = info
+      status.value = { ...status.value, ca_trust_state: info.trust_state }
       return info
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
@@ -1490,6 +1491,7 @@ export const useCaptureStore = defineStore('capture', () => {
     try {
       const info = await client.captureExportCa(destPath)
       caInfo.value = info
+      status.value = { ...status.value, ca_trust_state: info.trust_state }
       return info
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
