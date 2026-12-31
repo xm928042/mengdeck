@@ -921,194 +921,20 @@ fn sha1_hex(data: &[u8]) -> String {
     format!("{h0:08X}{h1:08X}{h2:08X}{h3:08X}{h4:08X}")
 }
 
-#[cfg(target_os = "windows")]
-mod win_cert_store {
-    use std::ffi::c_void;
-    use std::ptr;
-    use std::slice;
-
-    use crate::capture::types::CaTrustState;
-
-    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
-    const X509_ASN_ENCODING: u32 = 1;
-    const PKCS_7_ASN_ENCODING: u32 = 65_536;
-    const ENCODING_TYPE: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
-    const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 16_384;
-    const CERT_STORE_READONLY_FLAG: u32 = 32_768;
-    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1u32 << 16;
-    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 2u32 << 16;
-    const CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY: u32 = 7u32 << 16;
-    const CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY: u32 = 8u32 << 16;
-    const CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE: u32 = 9u32 << 16;
-    const CERT_FIND_EXISTING: u32 = 851_968;
-
-    #[repr(C)]
-    struct CertContext {
-        dw_cert_encoding_type: u32,
-        pb_cert_encoded: *const u8,
-        cb_cert_encoded: u32,
-        p_cert_info: *const c_void,
-        h_cert_store: *mut c_void,
+/// Checks whether `certutil` stdout contains the expected 40-char uppercase SHA-1 thumbprint,
+/// tolerating both compact (`A9993E...`) and space/colon-separated (`a9 99 3e ...`) formats
+/// across Windows 10/11 locales.
+#[cfg(any(target_os = "windows", test))]
+fn certutil_output_contains_thumbprint(stdout: &[u8], thumbprint_sha1_upper: &str) -> bool {
+    if thumbprint_sha1_upper.is_empty() {
+        return false;
     }
-
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CertOpenStore(
-            lpsz_store_provider: *const c_void,
-            dw_encoding_type: u32,
-            h_crypt_prov: usize,
-            dw_flags: u32,
-            pv_para: *const c_void,
-        ) -> *mut c_void;
-        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
-        fn CertCreateCertificateContext(
-            dw_cert_encoding_type: u32,
-            pb_cert_encoded: *const u8,
-            cb_cert_encoded: u32,
-        ) -> *const CertContext;
-        fn CertFindCertificateInStore(
-            h_cert_store: *mut c_void,
-            dw_cert_encoding_type: u32,
-            dw_find_flags: u32,
-            dw_find_type: u32,
-            pv_find_para: *const c_void,
-            p_prev_cert_context: *const CertContext,
-        ) -> *const CertContext;
-        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
-        fn CertVerifyTimeValidity(
-            p_time_to_verify: *const c_void,
-            p_cert_info: *const c_void,
-        ) -> i32;
-    }
-
-    struct StoreHandle(*mut c_void);
-
-    impl Drop for StoreHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = CertCloseStore(self.0, 0);
-                }
-            }
-        }
-    }
-
-    struct CertContextHandle(*const CertContext);
-
-    impl Drop for CertContextHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = CertFreeCertificateContext(self.0);
-                }
-            }
-        }
-    }
-
-    fn open_system_store(store_name_utf16: &[u16], location_flag: u32) -> Option<StoreHandle> {
-        let flags = location_flag | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
-        let handle = unsafe {
-            CertOpenStore(
-                CERT_STORE_PROV_SYSTEM_W,
-                0,
-                0,
-                flags,
-                store_name_utf16.as_ptr() as *const c_void,
-            )
-        };
-        if handle.is_null() {
-            None
-        } else {
-            Some(StoreHandle(handle))
-        }
-    }
-
-    fn find_exact_cert(
-        store: &StoreHandle,
-        target_ctx: &CertContextHandle,
-        expected_der: &[u8],
-    ) -> Option<CertContextHandle> {
-        let mut prev: *const CertContext = ptr::null();
-        loop {
-            let found = unsafe {
-                CertFindCertificateInStore(
-                    store.0,
-                    ENCODING_TYPE,
-                    0,
-                    CERT_FIND_EXISTING,
-                    target_ctx.0 as *const c_void,
-                    prev,
-                )
-            };
-            if found.is_null() {
-                return None;
-            }
-            let handle = CertContextHandle(found);
-            let encoded_matches = unsafe {
-                let ctx = &*found;
-                !ctx.pb_cert_encoded.is_null()
-                    && slice::from_raw_parts(ctx.pb_cert_encoded, ctx.cb_cert_encoded as usize)
-                        == expected_der
-            };
-            if encoded_matches {
-                return Some(handle);
-            }
-            prev = found;
-            std::mem::forget(handle);
-        }
-    }
-
-    pub fn probe_trust_native(cert_der: &[u8]) -> Option<CaTrustState> {
-        let Ok(der_len) = u32::try_from(cert_der.len()) else {
-            return None;
-        };
-        let target_raw =
-            unsafe { CertCreateCertificateContext(ENCODING_TYPE, cert_der.as_ptr(), der_len) };
-        if target_raw.is_null() {
-            return None;
-        }
-        let target_ctx = CertContextHandle(target_raw);
-
-        let disallowed_name: Vec<u16> = "Disallowed\0".encode_utf16().collect();
-        for location in [CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE] {
-            if let Some(store) = open_system_store(&disallowed_name, location) {
-                if find_exact_cert(&store, &target_ctx, cert_der).is_some() {
-                    return Some(CaTrustState::Untrusted);
-                }
-            }
-        }
-
-        let root_name: Vec<u16> = "Root\0".encode_utf16().collect();
-        let root_locations = [
-            CERT_SYSTEM_STORE_CURRENT_USER,
-            CERT_SYSTEM_STORE_LOCAL_MACHINE,
-            CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY,
-            CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY,
-            CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE,
-        ];
-        let mut opened_any_root = false;
-        for location in root_locations {
-            let Some(store) = open_system_store(&root_name, location) else {
-                continue;
-            };
-            opened_any_root = true;
-            if let Some(found) = find_exact_cert(&store, &target_ctx, cert_der) {
-                let time_valid = unsafe {
-                    let info = (*found.0).p_cert_info;
-                    !info.is_null() && CertVerifyTimeValidity(ptr::null(), info) == 0
-                };
-                if time_valid {
-                    return Some(CaTrustState::Trusted);
-                }
-            }
-        }
-
-        if opened_any_root {
-            Some(CaTrustState::Untrusted)
-        } else {
-            None
-        }
-    }
+    let normalized: String = String::from_utf8_lossy(stdout)
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    normalized.contains(thumbprint_sha1_upper)
 }
 
 fn probe_os_trust_readonly(cert_path: &Path, cert_der: Option<&[u8]>) -> CaTrustState {
@@ -1143,27 +969,55 @@ fn probe_os_trust_readonly(cert_path: &Path, cert_der: Option<&[u8]>) -> CaTrust
             return CaTrustState::Unknown;
         };
 
-        if let Some(state) = win_cert_store::probe_trust_native(der) {
-            return state;
+        let thumbprint_sha1 = sha1_hex(der);
+        let mut saw_exec = false;
+        let mut run_certutil = |args: &[&str]| -> Option<std::process::Output> {
+            match crate::process_util::background_std_command("certutil")
+                .args(args)
+                .output()
+            {
+                Ok(out) => {
+                    saw_exec = true;
+                    Some(out)
+                }
+                Err(_) => None,
+            }
+        };
+
+        // Check Disallowed stores first so explicitly untrusted certificates never report Trusted.
+        for args in [
+            ["-user", "-store", "Disallowed", thumbprint_sha1.as_str()].as_slice(),
+            ["-store", "Disallowed", thumbprint_sha1.as_str()].as_slice(),
+        ] {
+            if let Some(out) = run_certutil(args) {
+                if out.status.success()
+                    && certutil_output_contains_thumbprint(&out.stdout, &thumbprint_sha1)
+                {
+                    return CaTrustState::Untrusted;
+                }
+            }
         }
 
-        let thumbprint_sha1 = sha1_hex(der);
-        let user_out = crate::process_util::background_std_command("certutil")
-            .args(["-user", "-verifystore", "Root", &thumbprint_sha1])
-            .output();
-        if matches!(user_out, Ok(ref out) if out.status.success()) {
-            return CaTrustState::Trusted;
+        // Probe Root stores using 40-char SHA-1 thumbprint (required by Windows certutil CertId).
+        for args in [
+            ["-user", "-verifystore", "Root", thumbprint_sha1.as_str()].as_slice(),
+            ["-verifystore", "Root", thumbprint_sha1.as_str()].as_slice(),
+            ["-user", "-store", "Root", thumbprint_sha1.as_str()].as_slice(),
+            ["-store", "Root", thumbprint_sha1.as_str()].as_slice(),
+        ] {
+            if let Some(out) = run_certutil(args) {
+                if out.status.success()
+                    && certutil_output_contains_thumbprint(&out.stdout, &thumbprint_sha1)
+                {
+                    return CaTrustState::Trusted;
+                }
+            }
         }
-        let machine_out = crate::process_util::background_std_command("certutil")
-            .args(["-verifystore", "Root", &thumbprint_sha1])
-            .output();
-        match machine_out {
-            Ok(out) if out.status.success() => CaTrustState::Trusted,
-            Ok(_) => CaTrustState::Untrusted,
-            Err(_) => match user_out {
-                Ok(_) => CaTrustState::Untrusted,
-                Err(_) => CaTrustState::Unknown,
-            },
+
+        if saw_exec {
+            CaTrustState::Untrusted
+        } else {
+            CaTrustState::Unknown
         }
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -1367,5 +1221,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn certutil_output_matcher_handles_compact_spaced_and_localized_windows_output() {
+        let fp = "A9993E364706816ABA3E25717850C26C9CD0D89D";
+        assert!(certutil_output_contains_thumbprint(
+            b"Cert Hash(sha1): a9993e364706816aba3e25717850c26c9cd0d89d\r\n",
+            fp,
+        ));
+        assert!(certutil_output_contains_thumbprint(
+            "证书哈希(sha1): a9 99 3e 36 47 06 81 6a ba 3e 25 71 78 50 c2 6c 9c d0 d8 9d\r\n".as_bytes(),
+            fp,
+        ));
+        assert!(certutil_output_contains_thumbprint(
+            b"Cert Hash(sha1): a9:99:3e:36:47:06:81:6a:ba:3e:25:71:78:50:c2:6c:9c:d0:d8:9d\n",
+            fp,
+        ));
+        assert!(!certutil_output_contains_thumbprint(b"", fp));
+        assert!(!certutil_output_contains_thumbprint(
+            b"Cert Hash(sha1): 0000000000000000000000000000000000000000\r\n",
+            fp,
+        ));
+        assert!(!certutil_output_contains_thumbprint(b"Cert Hash(sha1): A999", ""));
     }
 }
