@@ -209,41 +209,45 @@ impl MitmCaManager {
 
     /// Regenerates a brand new root CA, clears the leaf certificate LRU cache, and persists it.
     pub fn regenerate(&self) -> Result<CaInfo, DesktopHostError> {
-        let (meta, spki) = {
+        let (meta, spki, cert_der) = {
             let mut guard = self.material.lock().map_err(|_| {
                 DesktopHostError::internal("CA 锁状态异常", "MITM CA mutex poisoned")
             })?;
             let generated = self.generate_and_persist(false)?;
             let meta = generated.meta.clone();
             let spki = generated.spki_sha256_base64.clone();
+            let cert_der = generated.cert_der.as_ref().to_vec();
             self.ca_generation.fetch_add(1, Ordering::SeqCst);
             *guard = Some(generated);
-            (meta, spki)
+            (meta, spki, cert_der)
         };
 
         if let Ok(mut cache) = self.leaf_cache.lock() {
             cache.clear();
         }
         let cert_path = self.cert_path();
-        let fingerprint_hex = meta.fingerprint_sha256.replace(':', "");
-        let trust = probe_os_trust_readonly(&cert_path, &fingerprint_hex);
+        let trust = probe_os_trust_readonly(&cert_path, Some(&cert_der));
         Ok(build_ca_info(&cert_path, &meta, trust, spki))
     }
 
     /// Returns public CA metadata (never includes private key material).
     pub fn ca_info(&self) -> Result<CaInfo, DesktopHostError> {
         self.ensure_loaded()?;
-        let (meta, cert_path, spki) = {
+        let (meta, cert_path, spki, cert_der) = {
             let guard = self.material.lock().map_err(|_| {
                 DesktopHostError::internal("CA 锁状态异常", "MITM CA mutex poisoned")
             })?;
             let mat = guard.as_ref().ok_or_else(|| {
                 DesktopHostError::internal("CA 未初始化", "MITM CA not initialized")
             })?;
-            (mat.meta.clone(), self.cert_path(), mat.spki_sha256_base64.clone())
+            (
+                mat.meta.clone(),
+                self.cert_path(),
+                mat.spki_sha256_base64.clone(),
+                mat.cert_der.as_ref().to_vec(),
+            )
         };
-        let fingerprint_hex = meta.fingerprint_sha256.replace(':', "");
-        let trust = probe_os_trust_readonly(&cert_path, &fingerprint_hex);
+        let trust = probe_os_trust_readonly(&cert_path, Some(&cert_der));
         Ok(build_ca_info(&cert_path, &meta, trust, spki))
     }
 
@@ -301,10 +305,10 @@ impl MitmCaManager {
         let _ = write_meta(&self.meta_path(), &mat.meta);
         let meta = mat.meta.clone();
         let spki = mat.spki_sha256_base64.clone();
+        let cert_der = mat.cert_der.as_ref().to_vec();
         drop(guard);
         let cert_path = self.cert_path();
-        let fingerprint_hex = meta.fingerprint_sha256.replace(':', "");
-        let trust = probe_os_trust_readonly(&cert_path, &fingerprint_hex);
+        let trust = probe_os_trust_readonly(&cert_path, Some(&cert_der));
         Ok(build_ca_info(&cert_path, &meta, trust, spki))
     }
 
@@ -377,20 +381,18 @@ impl MitmCaManager {
         if !cert_path.is_file() {
             return CaTrustState::NotExported;
         }
-        let fingerprint_hex = self
+        let cert_der = self
             .material
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|m| m.meta.fingerprint_sha256.replace(':', "")))
-            .filter(|fp| !fp.is_empty())
+            .and_then(|g| g.as_ref().map(|m| m.cert_der.as_ref().to_vec()))
             .or_else(|| {
                 fs::read_to_string(&cert_path)
                     .ok()
-                    .and_then(|pem| cert_pem_sha256_fingerprint(&pem).ok())
-                    .map(|fp| fp.replace(':', ""))
-            })
-            .unwrap_or_default();
-        probe_os_trust_readonly(&cert_path, &fingerprint_hex)
+                    .and_then(|pem| CertificateDer::from_pem_slice(pem.as_bytes()).ok())
+                    .map(|der| der.as_ref().to_vec())
+            });
+        probe_os_trust_readonly(&cert_path, cert_der.as_deref())
     }
 
     /// Returns the public CA PEM bytes if already loaded/initialized.
@@ -860,10 +862,259 @@ fn enforce_ca_dir_permissions(dir: &Path) {
     }
 }
 
-fn probe_os_trust_readonly(cert_path: &Path, fingerprint_hex: &str) -> CaTrustState {
+/// Pure Rust FIPS 180-4 SHA-1 hex digest used for Windows `certutil` thumbprint fallback.
+#[cfg(any(target_os = "windows", test))]
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0x00);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08X}{h1:08X}{h2:08X}{h3:08X}{h4:08X}")
+}
+
+#[cfg(target_os = "windows")]
+mod win_cert_store {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::slice;
+
+    use crate::capture::types::CaTrustState;
+
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
+    const X509_ASN_ENCODING: u32 = 1;
+    const PKCS_7_ASN_ENCODING: u32 = 65_536;
+    const ENCODING_TYPE: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 16_384;
+    const CERT_STORE_READONLY_FLAG: u32 = 32_768;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1u32 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 2u32 << 16;
+    const CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY: u32 = 7u32 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY: u32 = 8u32 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE: u32 = 9u32 << 16;
+    const CERT_FIND_EXISTING: u32 = 851_968;
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *const c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        fn CertCreateCertificateContext(
+            dw_cert_encoding_type: u32,
+            pb_cert_encoded: *const u8,
+            cb_cert_encoded: u32,
+        ) -> *const CertContext;
+        fn CertFindCertificateInStore(
+            h_cert_store: *mut c_void,
+            dw_cert_encoding_type: u32,
+            dw_find_flags: u32,
+            dw_find_type: u32,
+            pv_find_para: *const c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
+        fn CertVerifyTimeValidity(
+            p_time_to_verify: *const c_void,
+            p_cert_info: *const c_void,
+        ) -> i32;
+    }
+
+    struct StoreHandle(*mut c_void);
+
+    impl Drop for StoreHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    struct CertContextHandle(*const CertContext);
+
+    impl Drop for CertContextHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CertFreeCertificateContext(self.0);
+                }
+            }
+        }
+    }
+
+    fn open_system_store(store_name_utf16: &[u16], location_flag: u32) -> Option<StoreHandle> {
+        let flags = location_flag | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
+        let handle = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                flags,
+                store_name_utf16.as_ptr() as *const c_void,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(StoreHandle(handle))
+        }
+    }
+
+    fn find_exact_cert(
+        store: &StoreHandle,
+        target_ctx: &CertContextHandle,
+        expected_der: &[u8],
+    ) -> Option<CertContextHandle> {
+        let mut prev: *const CertContext = ptr::null();
+        loop {
+            let found = unsafe {
+                CertFindCertificateInStore(
+                    store.0,
+                    ENCODING_TYPE,
+                    0,
+                    CERT_FIND_EXISTING,
+                    target_ctx.0 as *const c_void,
+                    prev,
+                )
+            };
+            if found.is_null() {
+                return None;
+            }
+            let handle = CertContextHandle(found);
+            let encoded_matches = unsafe {
+                let ctx = &*found;
+                !ctx.pb_cert_encoded.is_null()
+                    && slice::from_raw_parts(ctx.pb_cert_encoded, ctx.cb_cert_encoded as usize)
+                        == expected_der
+            };
+            if encoded_matches {
+                return Some(handle);
+            }
+            prev = found;
+            std::mem::forget(handle);
+        }
+    }
+
+    pub fn probe_trust_native(cert_der: &[u8]) -> Option<CaTrustState> {
+        let Ok(der_len) = u32::try_from(cert_der.len()) else {
+            return None;
+        };
+        let target_raw =
+            unsafe { CertCreateCertificateContext(ENCODING_TYPE, cert_der.as_ptr(), der_len) };
+        if target_raw.is_null() {
+            return None;
+        }
+        let target_ctx = CertContextHandle(target_raw);
+
+        let disallowed_name: Vec<u16> = "Disallowed\0".encode_utf16().collect();
+        for location in [CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE] {
+            if let Some(store) = open_system_store(&disallowed_name, location) {
+                if find_exact_cert(&store, &target_ctx, cert_der).is_some() {
+                    return Some(CaTrustState::Untrusted);
+                }
+            }
+        }
+
+        let root_name: Vec<u16> = "Root\0".encode_utf16().collect();
+        let root_locations = [
+            CERT_SYSTEM_STORE_CURRENT_USER,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE,
+        ];
+        let mut opened_any_root = false;
+        for location in root_locations {
+            let Some(store) = open_system_store(&root_name, location) else {
+                continue;
+            };
+            opened_any_root = true;
+            if let Some(found) = find_exact_cert(&store, &target_ctx, cert_der) {
+                let time_valid = unsafe {
+                    let info = (*found.0).p_cert_info;
+                    !info.is_null() && CertVerifyTimeValidity(ptr::null(), info) == 0
+                };
+                if time_valid {
+                    return Some(CaTrustState::Trusted);
+                }
+            }
+        }
+
+        if opened_any_root {
+            Some(CaTrustState::Untrusted)
+        } else {
+            None
+        }
+    }
+}
+
+fn probe_os_trust_readonly(cert_path: &Path, cert_der: Option<&[u8]>) -> CaTrustState {
     #[cfg(target_os = "macos")]
     {
-        let _ = fingerprint_hex;
+        let _ = cert_der;
         let output = crate::process_util::background_std_command("security")
             .args(["verify-cert", "-L", "-c"])
             .arg(cert_path)
@@ -877,18 +1128,34 @@ fn probe_os_trust_readonly(cert_path: &Path, fingerprint_hex: &str) -> CaTrustSt
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = cert_path;
-        if fingerprint_hex.is_empty() {
+        let owned_der;
+        let der_bytes = match cert_der {
+            Some(bytes) => Some(bytes),
+            None => {
+                owned_der = fs::read_to_string(cert_path)
+                    .ok()
+                    .and_then(|pem| CertificateDer::from_pem_slice(pem.as_bytes()).ok())
+                    .map(|der| der.as_ref().to_vec());
+                owned_der.as_deref()
+            }
+        };
+        let Some(der) = der_bytes else {
             return CaTrustState::Unknown;
+        };
+
+        if let Some(state) = win_cert_store::probe_trust_native(der) {
+            return state;
         }
+
+        let thumbprint_sha1 = sha1_hex(der);
         let user_out = crate::process_util::background_std_command("certutil")
-            .args(["-user", "-verifystore", "Root", fingerprint_hex])
+            .args(["-user", "-verifystore", "Root", &thumbprint_sha1])
             .output();
         if matches!(user_out, Ok(ref out) if out.status.success()) {
             return CaTrustState::Trusted;
         }
         let machine_out = crate::process_util::background_std_command("certutil")
-            .args(["-verifystore", "Root", fingerprint_hex])
+            .args(["-verifystore", "Root", &thumbprint_sha1])
             .output();
         match machine_out {
             Ok(out) if out.status.success() => CaTrustState::Trusted,
@@ -901,7 +1168,7 @@ fn probe_os_trust_readonly(cert_path: &Path, fingerprint_hex: &str) -> CaTrustSt
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        let _ = fingerprint_hex;
+        let _ = cert_der;
         let output = crate::process_util::background_std_command("openssl")
             .args(["verify"])
             .arg(cert_path)
@@ -1056,6 +1323,47 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sha1_hex_matches_fips_180_4_vectors_and_openssl() {
+        assert_eq!(sha1_hex(b""), "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709");
+        assert_eq!(sha1_hex(b"abc"), "A9993E364706816ABA3E25717850C26C9CD0D89D");
+        assert_eq!(
+            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983E441C3BD26EBAAE4AA1F95129E5E54670F1"
+        );
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(sha1_hex(&million_a), "34AA973CD4C4DAA4F61EEB2BDBAD27316534016F");
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mgr = MitmCaManager::with_dir_and_capacity(dir.path().join("ca"), 2);
+            mgr.ensure_loaded().expect("ensure_loaded");
+            let cert_pem = fs::read_to_string(mgr.cert_path()).expect("read pem");
+            let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).expect("parse der");
+            let got = sha1_hex(cert_der.as_ref());
+
+            if let Ok(out) = std::process::Command::new("openssl")
+                .args(["x509", "-in"])
+                .arg(mgr.cert_path())
+                .args(["-fingerprint", "-sha1", "-noout"])
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let expected = stdout
+                        .trim()
+                        .split('=')
+                        .nth(1)
+                        .expect("openssl sha1 fingerprint format")
+                        .replace(':', "")
+                        .to_ascii_uppercase();
+                    assert_eq!(got, expected);
                 }
             }
         }
