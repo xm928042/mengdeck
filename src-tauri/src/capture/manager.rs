@@ -27,7 +27,7 @@ use crate::capture::mihomo::{
     switch_controller_group, MihomoControllerProbeResult, MihomoMergeRequest, MihomoMergeResult,
 };
 use crate::capture::replay::{
-    get_or_build_replay_client, replay_advanced as run_replay_advanced,
+    get_or_build_replay_client, is_socks5_upstream_url, replay_advanced as run_replay_advanced,
     replay_single_entry_with_options, ReplayAdvancedOptions, ReplayClientCacheKey,
     UpstreamErrorCallback,
 };
@@ -37,8 +37,8 @@ use crate::capture::sys_proxy::{
     OsProxyBackend, SystemProxyState,
 };
 use crate::capture::types::{
-    effective_bypass_domains, extract_pac_proxy_candidates, normalize_host, BreakpointScope, CaInfo,
-    CaTrustState,
+    effective_bypass_domains, extract_pac_proxy_candidates, normalize_host,
+    normalize_host_port_pattern, BreakpointScope, CaInfo, CaTrustState,
     CaptureBreakpointRule, CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary,
     CaptureLanInfo, CaptureListFilter, CaptureRewriteRule, CaptureSettings, CaptureStatus,
     CaptureUndoActionKind, CaptureUndoMeta, CaptureUndoResult, DetectedLocalProxyCandidate,
@@ -831,8 +831,8 @@ impl CaptureManager {
                         .read()
                         .ok()
                         .and_then(|g| g.clone());
-                    if let Some(snap) = active_snap {
-                        if let Ok(os_state) =
+                    if let Some(mut snap) = active_snap {
+                        if let Ok(mut os_state) =
                             serde_json::from_str::<SystemProxyState>(&snap.original_state_json)
                         {
                             let backend = Arc::clone(&self.inner.os_backend);
@@ -840,6 +840,22 @@ impl CaptureManager {
                             let port = new_server.port();
                             let bypass = effective_bypass_domains(&new_settings);
                             let include_socks = new_settings.takeover_system_socks_proxy;
+                            if include_socks && !os_state.took_over_socks {
+                                os_state.took_over_socks = true;
+                                if let Ok(updated_json) = serde_json::to_string(&os_state) {
+                                    self.inner
+                                        .store
+                                        .update_active_snapshot_original_state(
+                                            &snap.id,
+                                            &updated_json,
+                                        )
+                                        .await?;
+                                    snap.original_state_json = updated_json;
+                                    if let Ok(mut w) = self.inner.active_snapshot.write() {
+                                        *w = Some(snap.clone());
+                                    }
+                                }
+                            }
                             let os_state_apply = os_state.clone();
                             let apply_res = tokio::task::spawn_blocking(move || {
                                 backend.apply_proxy(
@@ -1403,19 +1419,31 @@ impl CaptureManager {
                     format!("PAC fetch returned HTTP {}", resp.status().as_u16()),
                 ));
             }
-            let bytes = resp.bytes().await.map_err(|err| {
-                DesktopHostError::new(
-                    "capture.pac_fetch_failed",
-                    format!("读取 PAC 响应失败：{err}"),
-                    format!("Failed to read PAC response body: {err}"),
-                )
-            })?;
-            if bytes.len() > 256 * 1024 {
+            const MAX_PAC_BYTES: usize = 256 * 1024;
+            if resp.content_length().is_some_and(|n| n > MAX_PAC_BYTES as u64) {
                 return Err(DesktopHostError::new(
                     "capture.pac_too_large",
                     "PAC 文件超过 256 KiB 上限",
                     "PAC file exceeds the 256 KiB limit",
                 ));
+            }
+            let mut resp = resp;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|err| {
+                DesktopHostError::new(
+                    "capture.pac_fetch_failed",
+                    format!("读取 PAC 响应失败：{err}"),
+                    format!("Failed to read PAC response body: {err}"),
+                )
+            })? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_PAC_BYTES {
+                    return Err(DesktopHostError::new(
+                        "capture.pac_too_large",
+                        "PAC 文件超过 256 KiB 上限",
+                        "PAC file exceeds the 256 KiB limit",
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
             }
             String::from_utf8_lossy(&bytes).to_string()
         } else {
@@ -1597,10 +1625,10 @@ impl CaptureManager {
             .read()
             .ok()
             .and_then(|g| g.clone());
-        let Some(snap) = active_snap else {
+        let Some(mut snap) = active_snap else {
             return Ok(());
         };
-        let Ok(os_state) = serde_json::from_str::<SystemProxyState>(&snap.original_state_json)
+        let Ok(mut os_state) = serde_json::from_str::<SystemProxyState>(&snap.original_state_json)
         else {
             return Ok(());
         };
@@ -1610,9 +1638,23 @@ impl CaptureManager {
         let port = if bound > 0 { bound } else { settings.port };
         let bypass = effective_bypass_domains(settings);
         let include_socks = settings.takeover_system_socks_proxy;
+        if include_socks && !os_state.took_over_socks {
+            os_state.took_over_socks = true;
+            if let Ok(updated_json) = serde_json::to_string(&os_state) {
+                self.inner
+                    .store
+                    .update_active_snapshot_original_state(&snap.id, &updated_json)
+                    .await?;
+                snap.original_state_json = updated_json;
+                if let Ok(mut w) = self.inner.active_snapshot.write() {
+                    *w = Some(snap);
+                }
+            }
+        }
         let backend_check = Arc::clone(&backend);
+        let os_state_apply = os_state.clone();
         tokio::task::spawn_blocking(move || {
-            backend.apply_proxy(&os_state, &bind, port, &bypass, include_socks)
+            backend.apply_proxy(&os_state_apply, &bind, port, &bypass, include_socks)
         })
             .await
             .map_err(|e| {
@@ -1641,7 +1683,12 @@ impl CaptureManager {
         list_kind: &str,
         pattern: &str,
     ) -> Result<CaptureSettings, DesktopHostError> {
-        let normalized = normalize_host(pattern);
+        let use_host_port = matches!(list_kind, "whitelist" | "blacklist");
+        let normalized = if use_host_port {
+            normalize_host_port_pattern(pattern)
+        } else {
+            normalize_host(pattern)
+        };
         if normalized.is_empty() {
             return Err(DesktopHostError::invalid_input(
                 "域名规则不能为空",
@@ -1660,7 +1707,15 @@ impl CaptureManager {
                 ));
             }
         };
-        if !target.iter().any(|existing| normalize_host(existing) == normalized) {
+        let already_exists = target.iter().any(|existing| {
+            let ex = if use_host_port {
+                normalize_host_port_pattern(existing)
+            } else {
+                normalize_host(existing)
+            };
+            ex == normalized
+        });
+        if !already_exists {
             target.push(pattern.trim().to_string());
         }
         settings.validate()?;
@@ -1680,7 +1735,12 @@ impl CaptureManager {
         list_kind: &str,
         pattern: &str,
     ) -> Result<CaptureSettings, DesktopHostError> {
-        let normalized = normalize_host(pattern);
+        let use_host_port = matches!(list_kind, "whitelist" | "blacklist");
+        let normalized = if use_host_port {
+            normalize_host_port_pattern(pattern)
+        } else {
+            normalize_host(pattern)
+        };
         let mut settings = self.get_settings();
         let target = match list_kind {
             "whitelist" => &mut settings.decrypt_whitelist,
@@ -1693,7 +1753,14 @@ impl CaptureManager {
                 ));
             }
         };
-        target.retain(|existing| normalize_host(existing) != normalized);
+        target.retain(|existing| {
+            let ex = if use_host_port {
+                normalize_host_port_pattern(existing)
+            } else {
+                normalize_host(existing)
+            };
+            ex != normalized
+        });
         settings.validate()?;
         if list_kind == "bypass" && self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
             let _sys_guard = self.inner.sys_proxy_lock.lock().await;
@@ -2175,13 +2242,15 @@ impl CaptureManager {
         })
     }
 
-    async fn prepare_proxy_for_replay_breakpoints(
+    async fn ensure_proxy_listener_for_replay(
         &self,
+        enable_rule_breakpoints: bool,
     ) -> Result<Option<String>, DesktopHostError> {
         let settings = self.get_settings();
         let mut status_changed = false;
 
-        if self.inner.shared.breakpoints.scope() == BreakpointScope::RulesOnly
+        if enable_rule_breakpoints
+            && self.inner.shared.breakpoints.scope() == BreakpointScope::RulesOnly
             && !self.inner.shared.breakpoints.is_enabled()
         {
             let (has_req, has_resp) = self.inner.shared.breakpoints.enabled_rule_phases();
@@ -2228,12 +2297,25 @@ impl CaptureManager {
         skip_breakpoints: bool,
     ) -> Result<CaptureEntryDetail, DesktopHostError> {
         let settings = self.get_settings();
-        let capture_proxy_url = if skip_breakpoints {
-            None
+        let source = self
+            .inner
+            .store
+            .get_entry_record(entry_id)
+            .await?
+            .ok_or_else(|| DesktopHostError::not_found("抓包记录", "Capture entry"))?;
+        let upstream_proxy_url = self
+            .inner
+            .shared
+            .effective_upstream_proxy_for_host(&source.detail.summary.host);
+        let is_socks_upstream = upstream_proxy_url
+            .as_deref()
+            .is_some_and(is_socks5_upstream_url);
+        let capture_proxy_url = if !skip_breakpoints || is_socks_upstream {
+            self.ensure_proxy_listener_for_replay(!skip_breakpoints)
+                .await?
         } else {
-            self.prepare_proxy_for_replay_breakpoints().await?
+            None
         };
-        let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
         let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
         let client_override = get_or_build_replay_client(
             &self.inner.replay_client_cache,
@@ -2330,12 +2412,25 @@ impl CaptureManager {
         };
 
         let settings = self.get_settings();
-        let capture_proxy_url = if req.skip_breakpoints {
-            None
-        } else {
-            self.prepare_proxy_for_replay_breakpoints().await?
+        let upstream_proxy_url = match self
+            .inner
+            .store
+            .get_entry_record(&req.entry_id)
+            .await?
+            .map(|r| r.detail.summary.host)
+        {
+            Some(host) => self.inner.shared.effective_upstream_proxy_for_host(&host),
+            None => self.inner.shared.active_upstream_proxy(),
         };
-        let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
+        let is_socks_upstream = upstream_proxy_url
+            .as_deref()
+            .is_some_and(is_socks5_upstream_url);
+        let capture_proxy_url = if !req.skip_breakpoints || is_socks_upstream {
+            self.ensure_proxy_listener_for_replay(!req.skip_breakpoints)
+                .await?
+        } else {
+            None
+        };
         let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
         let vault = Some(self.inner.shared.vault.clone());
         let client_override = get_or_build_replay_client(
@@ -3337,7 +3432,7 @@ mod tests {
         }
         fn apply_proxy(
             &self,
-            _snapshot: &SystemProxyState,
+            snapshot: &SystemProxyState,
             bind_host: &str,
             port: u16,
             bypass: &[String],
@@ -3361,9 +3456,19 @@ mod tests {
                 st.services[0].socks_enabled = true;
                 st.services[0].socks_host = bind_host.to_string();
                 st.services[0].socks_port = port;
+            } else if snapshot.took_over_socks {
+                if let Some(orig) = snapshot.services.first() {
+                    st.services[0].socks_enabled = orig.socks_enabled;
+                    st.services[0].socks_host = orig.socks_host.clone();
+                    st.services[0].socks_port = orig.socks_port;
+                } else {
+                    st.services[0].socks_enabled = false;
+                    st.services[0].socks_host.clear();
+                    st.services[0].socks_port = 0;
+                }
             }
             st.services[0].bypass_domains = bypass.to_vec();
-            st.took_over_socks = include_socks;
+            st.took_over_socks = snapshot.took_over_socks || include_socks;
             Ok(())
         }
         fn restore_snapshot(&self, snapshot: &SystemProxyState) -> Result<(), DesktopHostError> {
@@ -5637,6 +5742,7 @@ mod tests {
         let mut s = mgr.get_settings();
         s.upstream_proxy_mode = UpstreamProxyMode::Manual;
         s.manual_upstream_proxy = Some(format!("http://127.0.0.1:{dead_port}"));
+        s.always_bypass_upstream_for_local = false;
         mgr.update_settings(s).await.unwrap();
 
         let failed = mgr.replay_entry(&entry.id, true).await.unwrap();
@@ -6076,6 +6182,280 @@ mod tests {
             "expected loopback stripped from NO_PROXY: {cmd_with_loop}"
         );
 
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deep_live_socks_takeover_toggle_off_to_on_and_on_to_off_restores_cleanly() {
+        let (_dir, mgr, os, _ca) = build_test_manager().await;
+        let orig = os.state.lock().unwrap().clone();
+        assert!(!orig.services[0].socks_enabled);
+
+        // (a) Start with SOCKS takeover OFF -> toggle ON live -> SQLite persists took_over_socks=true -> stop turns SOCKS OFF.
+        let mut s = mgr.get_settings();
+        s.port = 18914;
+        s.takeover_system_socks_proxy = false;
+        mgr.update_settings(s.clone()).await.unwrap();
+        mgr.start().await.unwrap();
+        mgr.set_system_proxy(true).await.unwrap();
+        {
+            let snap = mgr.inner.store.get_active_proxy_snapshot().await.unwrap().unwrap();
+            let parsed: SystemProxyState = serde_json::from_str(&snap.original_state_json).unwrap();
+            assert!(!parsed.took_over_socks);
+            assert!(!os.state.lock().unwrap().services[0].socks_enabled);
+        }
+        s.takeover_system_socks_proxy = true;
+        mgr.update_settings(s.clone()).await.unwrap();
+        {
+            let snap = mgr.inner.store.get_active_proxy_snapshot().await.unwrap().unwrap();
+            let parsed: SystemProxyState = serde_json::from_str(&snap.original_state_json).unwrap();
+            assert!(parsed.took_over_socks);
+            assert!(os.state.lock().unwrap().services[0].socks_enabled);
+        }
+        mgr.stop().await.unwrap();
+        assert!(!os.state.lock().unwrap().services[0].socks_enabled);
+        assert_eq!(os.state.lock().unwrap().services, orig.services);
+
+        // (b) Start with SOCKS takeover ON -> toggle OFF live -> SOCKS immediately disabled while HTTP/HTTPS remains active -> stop restores cleanly.
+        s.takeover_system_socks_proxy = true;
+        mgr.update_settings(s.clone()).await.unwrap();
+        mgr.start().await.unwrap();
+        mgr.set_system_proxy(true).await.unwrap();
+        assert!(os.state.lock().unwrap().services[0].socks_enabled);
+
+        s.takeover_system_socks_proxy = false;
+        mgr.update_settings(s).await.unwrap();
+        {
+            let cur = os.state.lock().unwrap();
+            assert!(!cur.services[0].socks_enabled);
+            assert!(cur.services[0].http_enabled);
+            assert_eq!(cur.services[0].http_port, 18914);
+        }
+        mgr.stop().await.unwrap();
+        assert_eq!(os.state.lock().unwrap().services, orig.services);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deep_extract_pac_candidates_streams_and_aborts_oversized_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or_default();
+                    if line.starts_with("GET /chunked-big.pac ") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let chunk = "A".repeat(64 * 1024);
+                        for _ in 0..6 {
+                            let hdr = format!("{:x}\r\n", chunk.len());
+                            if s.write_all(hdr.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if s.write_all(chunk.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if s.write_all(b"\r\n").await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = s.write_all(b"0\r\n\r\n").await;
+                    } else if line.starts_with("GET /cl-big.pac ") {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            256 * 1024 + 5
+                        );
+                        let _ = s.write_all(header.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            mgr.extract_pac_candidates(format!("http://127.0.0.1:{port}/cl-big.pac"))
+                .await
+                .unwrap_err()
+                .code,
+            "capture.pac_too_large"
+        );
+        assert_eq!(
+            mgr.extract_pac_candidates(format!("http://127.0.0.1:{port}/chunked-big.pac"))
+                .await
+                .unwrap_err()
+                .code,
+            "capture.pac_too_large"
+        );
+
+        srv.abort();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deep_domain_rules_preserve_host_port_on_add_and_remove() {
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        mgr.add_domain_rule("whitelist", "api.example.com:443").await.unwrap();
+        mgr.add_domain_rule("whitelist", "api.example.com:8443").await.unwrap();
+        mgr.add_domain_rule("whitelist", "API.EXAMPLE.COM:443").await.unwrap();
+        let s = mgr.get_settings();
+        assert_eq!(
+            s.decrypt_whitelist,
+            vec!["api.example.com:443", "api.example.com:8443"]
+        );
+        mgr.remove_domain_rule("whitelist", "api.example.com:443").await.unwrap();
+        assert_eq!(
+            mgr.get_settings().decrypt_whitelist,
+            vec!["api.example.com:8443"]
+        );
+
+        mgr.add_domain_rule("blacklist", "[::1]:443").await.unwrap();
+        mgr.add_domain_rule("blacklist", "[::1]:8443").await.unwrap();
+        assert_eq!(mgr.get_settings().decrypt_blacklist.len(), 2);
+        mgr.remove_domain_rule("blacklist", "[::1]:443").await.unwrap();
+        assert_eq!(mgr.get_settings().decrypt_blacklist, vec!["[::1]:8443"]);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deep_replay_respects_domain_routing_local_bypass_and_socks5_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        let origin_port = spawn_http_upstream().await;
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+
+        let seed_entry = |id: &str, seq: i64| {
+            let mut rec = make_manager_test_record(id, seq, "127.0.0.1", b"ping");
+            rec.detail.summary.scheme = "http".to_string();
+            rec.detail.summary.port = origin_port;
+            rec.detail.summary.method = "POST".to_string();
+            rec.detail.summary.path = "/echo".to_string();
+            rec.detail.request_headers.insert("content-type".to_string(), "text/plain".to_string());
+            rec
+        };
+        let seeded = seed_entry("deep-r1", 1);
+        mgr.inner.store.insert_entries_batch(&[seeded], 100).await.unwrap();
+
+        // (a) always_bypass_upstream_for_local = true bypasses dead global upstream.
+        let mut s = mgr.get_settings();
+        s.port = 18915;
+        s.upstream_proxy_mode = UpstreamProxyMode::Manual;
+        s.manual_upstream_proxy = Some(format!("http://127.0.0.1:{dead_port}"));
+        s.always_bypass_upstream_for_local = true;
+        mgr.update_settings(s.clone()).await.unwrap();
+        let d1 = mgr.replay_entry("deep-r1", true).await.unwrap();
+        assert_eq!(d1.summary.status_code, Some(200));
+        assert!(d1.upstream_proxy_used.is_none());
+
+        // (b) always_bypass_upstream_for_local = false + explicit DIRECT upstream_routing_rules overrides dead global upstream.
+        s.always_bypass_upstream_for_local = false;
+        s.upstream_routing_rules = vec![crate::capture::types::UpstreamRouteRule {
+            id: "direct-local".to_string(),
+            name: "Direct Local".to_string(),
+            enabled: true,
+            domains: vec!["127.0.0.1".to_string()],
+            proxy_url: None,
+        }];
+        mgr.update_settings(s.clone()).await.unwrap();
+        let d2 = mgr.replay_entry("deep-r1", true).await.unwrap();
+        assert_eq!(d2.summary.status_code, Some(200));
+        assert!(d2.upstream_proxy_used.is_none());
+
+        // (c) socks5:// upstream routes replay cleanly via MengDeck proxy with skip_breakpoints=true (no BP hang, no duplicate entry).
+        let socks_hits = Arc::new(AtomicU64::new(0));
+        let socks_hits_srv = Arc::clone(&socks_hits);
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let socks_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = socks_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&socks_hits_srv);
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if client.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    let _ = client.write_all(&[0x05, 0x00]).await;
+                    let mut req = [0u8; 4];
+                    if client.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let mut ip = [0u8; 4];
+                    if req[3] != 0x01 || client.read_exact(&mut ip).await.is_err() {
+                        return;
+                    }
+                    let mut pb = [0u8; 2];
+                    if client.read_exact(&mut pb).await.is_err() {
+                        return;
+                    }
+                    let tport = u16::from_be_bytes(pb);
+                    let target = std::net::SocketAddr::from((std::net::Ipv4Addr::from(ip), tport));
+                    let Ok(mut up) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                });
+            }
+        });
+
+        s.upstream_routing_rules.clear();
+        s.manual_upstream_proxy = Some(format!("socks5://127.0.0.1:{socks_port}"));
+        mgr.update_settings(s).await.unwrap();
+        mgr.save_breakpoint(CaptureBreakpointRule {
+            id: "bp-must-skip".to_string(),
+            name: "Must Skip".to_string(),
+            enabled: true,
+            url_pattern: "*".to_string(),
+            is_regex: false,
+            methods: vec![],
+            break_request: true,
+            break_response: false,
+            status_filter: None,
+            sort_order: 0,
+        })
+        .await
+        .unwrap();
+        let before_count = mgr.inner.store.count_entries().await.unwrap();
+        let d3 = tokio::time::timeout(Duration::from_secs(5), mgr.replay_entry("deep-r1", true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d3.summary.status_code, Some(200));
+        assert_eq!(
+            d3.upstream_proxy_used.as_deref(),
+            Some(format!("socks5://127.0.0.1:{socks_port}").as_str())
+        );
+        assert!(socks_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(mgr.inner.shared.breakpoints.pending_count(), 0);
+        // Exactly 1 new entry (the replay record), no duplicate proxy record.
+        mgr.flush_ingest(false).await;
+        assert_eq!(mgr.inner.store.count_entries().await.unwrap(), before_count + 1);
+
+        socks_task.abort();
         mgr.shutdown().await;
     }
 }

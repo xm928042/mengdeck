@@ -133,6 +133,13 @@ pub fn validate_controller_url(raw: &str) -> Result<Url, DesktopHostError> {
             "Mihomo controller URL must not embed credentials or secrets; store them in OS Keychain",
         ));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(DesktopHostError::new(
+            "capture.invalid_mihomo_controller",
+            "Mihomo Controller 地址不能包含查询参数（?）或锚点（#）",
+            "Mihomo controller URL must not contain query parameters (?) or fragments (#)",
+        ));
+    }
     let Some(host_raw) = parsed.host_str() else {
         return Err(DesktopHostError::new(
             "capture.invalid_mihomo_controller",
@@ -936,5 +943,18 @@ mod tests {
         assert!(!dead_probe.reachable);
         assert!(!dead_probe.group_found);
         assert!(dead_probe.error.is_some());
+    }
+
+    #[test]
+    fn deep_validate_controller_url_rejects_query_and_fragment() {
+        for bad in [
+            "http://127.0.0.1:9097?foo=1",
+            "http://127.0.0.1:9097/api#section",
+            "https://localhost:9097/?a=b#c",
+        ] {
+            let err = validate_controller_url(bad).unwrap_err();
+            assert_eq!(err.code, "capture.invalid_mihomo_controller", "for {bad}");
+        }
+        assert!(validate_controller_url("http://127.0.0.1:9097/").is_ok());
     }
 }

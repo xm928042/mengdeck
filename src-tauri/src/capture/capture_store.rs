@@ -1119,6 +1119,27 @@ impl CaptureStore {
         Ok(())
     }
 
+    /// Updates the serialized original OS proxy state JSON on the active snapshot
+    /// (e.g. when live-enabling SOCKS takeover after initial system proxy activation).
+    pub async fn update_active_snapshot_original_state(
+        &self,
+        id: &str,
+        original_state_json: &str,
+    ) -> Result<(), DesktopHostError> {
+        sqlx::query(
+            "UPDATE sys_proxy_snapshots SET original_state_json = ? WHERE id = ? AND active = 1",
+        )
+        .bind(original_state_json)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err(
+            "更新代理快照原始状态失败",
+            "Failed to update active proxy snapshot state",
+        ))?;
+        Ok(())
+    }
+
     /// Marks the specified (or all) proxy snapshots as restored/inactive.
     pub async fn mark_proxy_snapshot_inactive(
         &self,

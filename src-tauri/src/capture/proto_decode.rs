@@ -266,6 +266,35 @@ fn lookup_header_ci(headers: &BTreeMap<String, String>, key: &str) -> Option<Str
         .map(|(_, v)| v.clone())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes an RFC 3986 `grpc-message` trailer/header value while preserving
+/// invalid or incomplete `%` sequences verbatim.
+fn percent_decode_grpc_message(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn decode_frames_list<F>(
     raw: &[u8],
     content_type: &str,
@@ -324,7 +353,8 @@ pub fn decode_grpc_entry_payload(
     let req_enc = lookup_header_ci(request_headers, "grpc-encoding");
     let resp_enc = lookup_header_ci(response_headers, "grpc-encoding");
     let grpc_status = lookup_header_ci(response_headers, "grpc-status");
-    let grpc_message = lookup_header_ci(response_headers, "grpc-message");
+    let grpc_message = lookup_header_ci(response_headers, "grpc-message")
+        .map(|raw| percent_decode_grpc_message(&raw));
 
     let mut notice: Option<String> = None;
     let mut service_name = None;
@@ -656,5 +686,32 @@ service Greeter {
         );
         assert_eq!(bad_frame.mode, "schema");
         assert!(bad_frame.request_frames[0].decode_error.is_some());
+    }
+
+    #[test]
+    fn deep_decodes_percent_encoded_utf8_grpc_message() {
+        assert_eq!(
+            percent_decode_grpc_message("user%20not%20found%20%E6%9C%AA%E6%89%BE%E5%88%B0"),
+            "user not found 未找到"
+        );
+        assert_eq!(percent_decode_grpc_message("bad%ZZand%2"), "bad%ZZand%2");
+        let mut req_h = BTreeMap::new();
+        req_h.insert("content-type".to_string(), "application/grpc".to_string());
+        let mut resp_h = req_h.clone();
+        resp_h.insert("grpc-status".to_string(), "5".to_string());
+        resp_h.insert(
+            "grpc-message".to_string(),
+            "user%20not%20found%20%E6%9C%AA%E6%89%BE%E5%88%B0".to_string(),
+        );
+        let decoded = decode_grpc_entry_payload(
+            "e-pct".to_string(),
+            "/pkg.Svc/Get",
+            &req_h,
+            &resp_h,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(decoded.grpc_message.as_deref(), Some("user not found 未找到"));
     }
 }

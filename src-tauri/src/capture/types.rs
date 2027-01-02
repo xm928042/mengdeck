@@ -1327,6 +1327,42 @@ pub fn normalize_host(raw: &str) -> String {
     trimmed.trim_end_matches('.').to_string()
 }
 
+/// Normalizes a `host` or `host:port` decrypt pattern while preserving an explicit `:port` suffix
+/// (including bracketed IPv6 literals such as `[::1]:8443`).
+#[must_use]
+pub fn normalize_host_port_pattern(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip_part, tail)) = rest.split_once(']') {
+            if let Some(port_str) = tail.strip_prefix(':') {
+                let port_trimmed = port_str.trim();
+                if let Ok(pat_port) = port_trimmed.parse::<u16>() {
+                    let ip_norm = normalize_host(ip_part);
+                    if !ip_norm.is_empty() {
+                        return format!("[{ip_norm}]:{pat_port}");
+                    }
+                }
+            }
+            return normalize_host(ip_part);
+        }
+    }
+    if let Some((host_part, port_str)) = trimmed.rsplit_once(':') {
+        if !host_part.contains(':') {
+            let port_trimmed = port_str.trim();
+            if let Ok(pat_port) = port_trimmed.parse::<u16>() {
+                let host_norm = normalize_host(host_part);
+                if !host_norm.is_empty() {
+                    return format!("{host_norm}:{pat_port}");
+                }
+            }
+        }
+    }
+    normalize_host(&trimmed)
+}
+
 /// Matches a hostname against an exact domain or leading wildcard pattern (e.g. `*.example.com`).
 #[must_use]
 pub fn matches_domain_pattern(host: &str, pattern: &str) -> bool {

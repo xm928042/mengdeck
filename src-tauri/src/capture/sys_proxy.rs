@@ -473,6 +473,21 @@ mod macos {
                             .and_then(|_| {
                                 run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"])
                             })
+                    } else if snapshot.took_over_socks {
+                        if svc.socks_enabled && !svc.socks_host.is_empty() && svc.socks_port > 0 {
+                            let p = svc.socks_port.to_string();
+                            run_networksetup(&[
+                                "-setsocksfirewallproxy",
+                                &svc.name,
+                                &svc.socks_host,
+                                &p,
+                            ])
+                            .and_then(|_| {
+                                run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"])
+                            })
+                        } else {
+                            run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "off"])
+                        }
                     } else {
                         Ok(String::new())
                     }
@@ -488,7 +503,7 @@ mod macos {
                     raw_proxy_override: None,
                     linux_mode: None,
                     linux_ignore_hosts: None,
-                    took_over_socks: include_socks,
+                    took_over_socks: snapshot.took_over_socks || include_socks,
                 };
                 let _ = restore_snapshot(&partial);
                 return Err(err);
@@ -937,7 +952,7 @@ mod linux {
     }
 
     pub fn apply_proxy(
-        _snapshot: &SystemProxyState,
+        snapshot: &SystemProxyState,
         bind_host: &str,
         port: u16,
         bypass_domains: &[String],
@@ -951,6 +966,22 @@ mod linux {
         if include_socks {
             gsettings_set("org.gnome.system.proxy.socks", "host", bind_host)?;
             gsettings_set("org.gnome.system.proxy.socks", "port", &port_str)?;
+        } else if snapshot.took_over_socks {
+            if let Some(svc) = snapshot
+                .services
+                .first()
+                .filter(|s| !s.socks_host.is_empty() && s.socks_port > 0)
+            {
+                gsettings_set("org.gnome.system.proxy.socks", "host", &svc.socks_host)?;
+                gsettings_set(
+                    "org.gnome.system.proxy.socks",
+                    "port",
+                    &svc.socks_port.to_string(),
+                )?;
+            } else {
+                gsettings_set("org.gnome.system.proxy.socks", "host", "")?;
+                gsettings_set("org.gnome.system.proxy.socks", "port", "0")?;
+            }
         }
         let ignore_val = if bypass_domains.is_empty() {
             "@as []".to_string()

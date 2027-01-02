@@ -30,6 +30,7 @@ use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
+#[cfg(test)]
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -313,7 +314,14 @@ impl ProxyServerHandle {
                                         let req_app = conn_app.clone();
                                         async move {
                                             Ok::<_, Infallible>(
-                                                handle_proxy_request(req, client_addr, req_ctx, req_app).await,
+                                                handle_proxy_request(
+                                                    req,
+                                                    client_addr,
+                                                    local_addr,
+                                                    req_ctx,
+                                                    req_app,
+                                                )
+                                                .await,
                                             )
                                         }
                                     });
@@ -818,6 +826,7 @@ fn build_proxy_error_response(
 async fn handle_proxy_request(
     req: Request<Incoming>,
     client_addr: SocketAddr,
+    local_addr: SocketAddr,
     ctx: Arc<ProxySharedContext>,
     conn_app: ConnectionAppHandle,
 ) -> Response<ProxyBoxBody> {
@@ -825,7 +834,7 @@ async fn handle_proxy_request(
         return handle_connect_tunnel(req, client_addr, ctx, conn_app).await;
     }
 
-    if let Some(resp) = try_serve_mobile_cert_endpoint(&req, &ctx) {
+    if let Some(resp) = try_serve_mobile_cert_endpoint(&req, local_addr, &ctx) {
         return resp;
     }
 
@@ -844,6 +853,7 @@ async fn handle_proxy_request(
 
 fn try_serve_mobile_cert_endpoint(
     req: &Request<Incoming>,
+    local_addr: SocketAddr,
     ctx: &ProxySharedContext,
 ) -> Option<Response<ProxyBoxBody>> {
     if req.method() != Method::GET {
@@ -863,11 +873,16 @@ fn try_serve_mobile_cert_endpoint(
         })
         .unwrap_or_default();
     let (host, port) = parse_authority_host_port(&authority, 80);
+    let req_host_clean = host.trim().trim_matches(|c| c == '[' || c == ']');
     let path = req.uri().path();
+    let is_local_interface_ip = req_host_clean
+        .parse::<IpAddr>()
+        .ok()
+        .is_some_and(|ip| ip == local_addr.ip() && !ip.is_unspecified());
     let is_proxy_self = !has_uri_authority
         || host.eq_ignore_ascii_case("mengdeck.local")
         || host.eq_ignore_ascii_case("simmock.local")
-        || (is_loopback_str(&host) && port == own_port);
+        || (port == own_port && (is_loopback_str(&host) || is_local_interface_ip));
     if !is_proxy_self {
         return None;
     }
@@ -875,9 +890,22 @@ fn try_serve_mobile_cert_endpoint(
     match path {
         "/proxy.pac" | "/mengdeck.pac" => {
             let settings = ctx.snapshot_settings();
-            let pac_host = match settings.bind_host.trim() {
+            let is_usable_req_host = !req_host_clean.is_empty()
+                && !matches!(req_host_clean, "0.0.0.0" | "::")
+                && !req_host_clean.eq_ignore_ascii_case("mengdeck.local")
+                && !req_host_clean.eq_ignore_ascii_case("simmock.local");
+            let local_ip_str =
+                (!local_addr.ip().is_unspecified()).then(|| local_addr.ip().to_string());
+            let bind_fallback = match settings.bind_host.trim() {
                 "0.0.0.0" | "::" | "[::]" | "" => "127.0.0.1",
                 other => other,
+            };
+            let pac_host = if is_usable_req_host {
+                req_host_clean
+            } else if let Some(ref ip_s) = local_ip_str {
+                ip_s.as_str()
+            } else {
+                bind_fallback
             };
             let pac_body = generate_pac_script(
                 pac_host,
@@ -1086,6 +1114,12 @@ async fn handle_socks5_connection(
             0x03 => {
                 let mut len_buf = [0u8; 1];
                 stream.read_exact(&mut len_buf).await?;
+                if len_buf[0] == 0 {
+                    let _ = stream
+                        .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return Ok(None);
+                }
                 let mut dom = vec![0u8; len_buf[0] as usize];
                 stream.read_exact(&mut dom).await?;
                 String::from_utf8_lossy(&dom).to_string()
@@ -1105,6 +1139,12 @@ async fn handle_socks5_connection(
         let mut port_buf = [0u8; 2];
         stream.read_exact(&mut port_buf).await?;
         let port = u16::from_be_bytes(port_buf);
+        if port == 0 {
+            let _ = stream
+                .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Ok(None);
+        }
         Ok::<_, std::io::Error>(Some((host, port)))
     })
     .await;
@@ -1255,11 +1295,13 @@ async fn handle_tunnel_stream<S>(
                         )
                     }
                 });
-                let _ = server_http1::Builder::new()
+                let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+                builder
+                    .http1()
                     .preserve_header_case(true)
-                    .title_case_headers(true)
-                    .serve_connection(TokioIo::new(prefixed), svc)
-                    .with_upgrades()
+                    .title_case_headers(true);
+                let _ = builder
+                    .serve_connection_with_upgrades(TokioIo::new(prefixed), svc)
                     .await;
                 return;
             }
@@ -2648,6 +2690,14 @@ async fn handle_http_forward(
         }
     };
 
+    let req_has_te_trailers = orig_req_headers
+        .get("te")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("trailers"));
+    let is_grpc_req = lookup_header_ci(&req_headers_final, "content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/grpc"));
+    let include_h2_te_trailers = req_has_te_trailers || is_grpc_req;
+
     // Build outbound HTTP/1.1 request
     let req_uri_str = if use_proxy_absolute_uri {
         full_url.clone()
@@ -2852,7 +2902,14 @@ async fn handle_http_forward(
         let tls_elapsed = tls_start.elapsed().as_secs_f64() * 1000.0;
         let upstream_is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
         let (send_res, proto_label) = if upstream_is_h2 {
-            match convert_request_to_h2(out_req, &scheme, &host, port, default_port) {
+            match convert_request_to_h2(
+                out_req,
+                &scheme,
+                &host,
+                port,
+                default_port,
+                include_h2_te_trailers,
+            ) {
                 Ok(h2_req) => (send_hyper_http2(TokioIo::new(tls_stream), h2_req).await, "HTTP/2"),
                 Err(msg) => (Err(msg), "HTTP/2"),
             }
@@ -2890,7 +2947,14 @@ async fn handle_http_forward(
         }
     } else {
         let (send_res, proto_label) = if inbound_is_h2 && upstream_proxy.is_none() {
-            match convert_request_to_h2(out_req, &scheme, &host, port, default_port) {
+            match convert_request_to_h2(
+                out_req,
+                &scheme,
+                &host,
+                port,
+                default_port,
+                include_h2_te_trailers,
+            ) {
                 Ok(h2_req) => (send_hyper_http2(TokioIo::new(tcp_stream), h2_req).await, "HTTP/2 (h2c)"),
                 Err(msg) => (Err(msg), "HTTP/2 (h2c)"),
             }
@@ -4126,6 +4190,8 @@ const HTTP_METHOD_PREFIXES: [&[u8]; 8] = [
     b"TRACE ",
 ];
 
+const H2_CLIENT_PREFACE_PREFIX: &[u8] = b"PRI * HTTP/2.0\r\n";
+
 fn classify_connect_prefix(buf: &[u8]) -> Option<ConnectPayloadKind> {
     if buf.is_empty() {
         return None;
@@ -4139,6 +4205,14 @@ fn classify_connect_prefix(buf: &[u8]) -> Option<ConnectPayloadKind> {
         } else {
             Some(ConnectPayloadKind::RawTcp)
         };
+    }
+    if buf.starts_with(H2_CLIENT_PREFACE_PREFIX) {
+        return Some(ConnectPayloadKind::PlainHttp);
+    }
+    let could_be_h2 =
+        buf.len() < H2_CLIENT_PREFACE_PREFIX.len() && H2_CLIENT_PREFACE_PREFIX.starts_with(buf);
+    if could_be_h2 {
+        return None;
     }
     if HTTP_METHOD_PREFIXES.iter().any(|m| buf.starts_with(m)) {
         return Some(ConnectPayloadKind::PlainHttp);
@@ -4277,6 +4351,7 @@ fn convert_request_to_h2(
     host: &str,
     port: u16,
     default_port: u16,
+    include_te_trailers: bool,
 ) -> Result<Request<ProxyBoxBody>, String> {
     let (mut parts, body) = req.into_parts();
     let pq = parts
@@ -4291,8 +4366,13 @@ fn convert_request_to_h2(
     parts.uri = full_uri;
     parts.version = Version::HTTP_2;
     parts.headers.remove(HOST);
-    for hdr in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+    for hdr in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te"] {
         parts.headers.remove(hdr);
+    }
+    if include_te_trailers {
+        parts
+            .headers
+            .insert(HeaderName::from_static("te"), HeaderValue::from_static("trailers"));
     }
     Ok(Request::from_parts(parts, body))
 }
@@ -7666,5 +7746,413 @@ mod tests {
         assert!(!resp.contains("PROXY 0.0.0.0:"));
 
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn deep_h2c_and_https_h2_grpc_preserve_te_trailers_header() {
+        let saw_h2c_te = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_h2c_te_srv = Arc::clone(&saw_h2c_te);
+        let h2c_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2c_port = h2c_listener.local_addr().unwrap().port();
+        let h2c_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = h2c_listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&saw_h2c_te_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let flag_req = Arc::clone(&flag);
+                        async move {
+                            let ok = req
+                                .headers()
+                                .get("te")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.eq_ignore_ascii_case("trailers"));
+                            if ok {
+                                flag_req.store(true, Ordering::SeqCst);
+                            }
+                            let status = if ok {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::BAD_REQUEST
+                            };
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                            let body = Full::new(Bytes::new())
+                                .with_trailers(async move { Some(Ok::<_, Infallible>(trailers)) })
+                                .map_err(|never| match never {})
+                                .boxed();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        *ctx.ca_trust_state.write().unwrap() = CaTrustState::Trusted;
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.https_decrypt_mode = HttpsDecryptMode::All;
+            s.always_bypass_upstream_for_local = true;
+            s.allow_insecure_upstream = true;
+        }
+        let proxy = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = proxy.port();
+
+        // 1. Direct h2c gRPC request WITHOUT explicit `te` header still synthesizes `te: trailers`.
+        let c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req1 = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{h2c_port}/svc.Api/Direct"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp1 = send_hyper_http2(TokioIo::new(c1), req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let col1 = resp1.into_body().collect().await.unwrap();
+        assert_eq!(
+            col1.trailers()
+                .and_then(|t| t.get("grpc-status"))
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert!(saw_h2c_te.load(Ordering::SeqCst));
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. CONNECT + h2c prior knowledge inside tunnel works via AutoServerBuilder and preserves `te: trailers`.
+        saw_h2c_te.store(false, Ordering::SeqCst);
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c2.write_all(
+            format!("CONNECT 127.0.0.1:{h2c_port} HTTP/1.1\r\nHost: 127.0.0.1:{h2c_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (head2, _) = read_http_response_head(&mut c2).await.unwrap();
+        assert_eq!(parse_raw_response_head(&head2).0, StatusCode::OK);
+        let req2 = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{h2c_port}/svc.Api/Tunneled"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp2 = send_hyper_http2(TokioIo::new(c2), req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let _ = resp2.into_body().collect().await.unwrap();
+        assert!(saw_h2c_te.load(Ordering::SeqCst));
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 3. HTTPS H2 MITM preserves `te: trailers`.
+        let saw_tls_te = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_tls_te_srv = Arc::clone(&saw_tls_te);
+        let h2_base = ctx.ca.issue_leaf_config("127.0.0.1").unwrap();
+        let mut h2_cfg = (*h2_base).clone();
+        h2_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let h2_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_cfg));
+        let h2_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_tls_port = h2_tls_listener.local_addr().unwrap().port();
+        let h2_tls_task = tokio::spawn(async move {
+            let (tcp, _) = h2_tls_listener.accept().await.unwrap();
+            let tls = h2_acceptor.accept(tcp).await.unwrap();
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let flag_req = Arc::clone(&saw_tls_te_srv);
+                async move {
+                    let ok = req
+                        .headers()
+                        .get("te")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("trailers"));
+                    if ok {
+                        flag_req.store(true, Ordering::SeqCst);
+                    }
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                    let body = Full::new(Bytes::new())
+                        .with_trailers(async move { Some(Ok::<_, Infallible>(trailers)) })
+                        .map_err(|never| match never {})
+                        .boxed();
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST })
+                            .header("content-type", "application/grpc")
+                            .body(body)
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c3.write_all(
+            format!("CONNECT 127.0.0.1:{h2_tls_port} HTTP/1.1\r\nHost: 127.0.0.1:{h2_tls_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (head3, _) = read_http_response_head(&mut c3).await.unwrap();
+        assert_eq!(parse_raw_response_head(&head3).0, StatusCode::OK);
+        let tls_c3 = build_tls_client_connector(true, vec![b"h2".to_vec()])
+            .connect(parse_server_name("127.0.0.1").unwrap(), c3)
+            .await
+            .unwrap();
+        let req3 = Request::builder()
+            .method("POST")
+            .uri(format!("https://127.0.0.1:{h2_tls_port}/svc.Api/Tls"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp3 = send_hyper_http2(TokioIo::new(tls_c3), req3).await.unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let _ = resp3.into_body().collect().await.unwrap();
+        assert!(saw_tls_te.load(Ordering::SeqCst));
+
+        proxy.stop().await;
+        h2c_task.abort();
+        h2_tls_task.abort();
+    }
+
+    #[tokio::test]
+    async fn deep_lan_proxy_pac_uses_request_host_and_allows_proxy_form() {
+        let (ctx, _rx) = make_test_shared_context();
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.bind_host = "0.0.0.0".to_string();
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. Direct request with LAN Host returns that LAN IP instead of 127.0.0.1.
+        let mut s1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s1.write_all(
+            format!("GET /proxy.pac HTTP/1.1\r\nHost: 192.168.1.50:{proxy_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut b1 = Vec::new();
+        s1.read_to_end(&mut b1).await.unwrap();
+        let r1 = String::from_utf8_lossy(&b1);
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "got: {r1}");
+        assert!(r1.contains(&format!("PROXY 192.168.1.50:{proxy_port}; DIRECT")), "got: {r1}");
+        assert!(!r1.contains(&format!("PROXY 127.0.0.1:{proxy_port}")), "got: {r1}");
+
+        // 2. Synthetic host `mengdeck.local` falls back to socket local_addr IP.
+        let mut s2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s2.write_all(
+            b"GET /proxy.pac HTTP/1.1\r\nHost: mengdeck.local\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut b2 = Vec::new();
+        s2.read_to_end(&mut b2).await.unwrap();
+        let r2 = String::from_utf8_lossy(&b2);
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "got: {r2}");
+        assert!(r2.contains(&format!("PROXY 127.0.0.1:{proxy_port}; DIRECT")), "got: {r2}");
+
+        // 3. Proxy-form request targeting own loopback port still serves PAC.
+        let mut s3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s3.write_all(
+            format!("GET http://127.0.0.1:{proxy_port}/proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut b3 = Vec::new();
+        s3.read_to_end(&mut b3).await.unwrap();
+        let r3 = String::from_utf8_lossy(&b3);
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "got: {r3}");
+        assert!(r3.contains(&format!("PROXY 127.0.0.1:{proxy_port}; DIRECT")), "got: {r3}");
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn deep_socks5_inbound_rejects_empty_domain_and_zero_port() {
+        let (ctx, _rx) = make_test_shared_context();
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. ATYP=0x03 with len=0.
+        let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c1.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g1 = [0u8; 2];
+        c1.read_exact(&mut g1).await.unwrap();
+        assert_eq!(g1, [0x05, 0x00]);
+        c1.write_all(&[0x05, 0x01, 0x00, 0x03, 0x00, 0x01, 0xBB]).await.unwrap();
+        let mut r1 = [0u8; 10];
+        c1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(r1[0..2], [0x05, 0x04]);
+
+        // 2. ATYP=0x01 with port=0.
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g2 = [0u8; 2];
+        c2.read_exact(&mut g2).await.unwrap();
+        assert_eq!(g2, [0x05, 0x00]);
+        c2.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
+        let mut r2 = [0u8; 10];
+        c2.read_exact(&mut r2).await.unwrap();
+        assert_eq!(r2[0..2], [0x05, 0x04]);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn deep_concurrent_mixed_http1_h2c_and_socks5_burst_same_port() {
+        let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_port = h1_listener.local_addr().unwrap().port();
+        let h1_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = h1_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let body = req.uri().path().to_string();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", body.len().to_string())
+                                .body(full_box_body(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let h2c_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2c_port = h2c_listener.local_addr().unwrap().port();
+        let h2c_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = h2c_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let body = format!("h2c:{}", req.uri().path());
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(full_box_body(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let (ctx, mut rx) = make_test_shared_context();
+        let proxy = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = proxy.port();
+
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            handles.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+                let req = format!(
+                    "GET http://127.0.0.1:{h1_port}/h1-{i} HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nConnection: close\r\n\r\n"
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                let txt = String::from_utf8_lossy(&out);
+                assert!(txt.starts_with("HTTP/1.1 200 OK"), "h1-{i}: {txt}");
+                assert!(txt.ends_with(&format!("/h1-{i}")), "h1-{i}: {txt}");
+            }));
+            handles.push(tokio::spawn(async move {
+                let s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(format!("http://127.0.0.1:{h2c_port}/m-{i}"))
+                    .version(Version::HTTP_2)
+                    .body(full_box_body(Bytes::new()))
+                    .unwrap();
+                let resp = send_hyper_http2(TokioIo::new(s), req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.as_ref(), format!("h2c:/m-{i}").as_bytes());
+            }));
+            handles.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+                s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+                let mut g = [0u8; 2];
+                s.read_exact(&mut g).await.unwrap();
+                assert_eq!(g, [0x05, 0x00]);
+                let mut conn = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+                conn.extend_from_slice(&h1_port.to_be_bytes());
+                s.write_all(&conn).await.unwrap();
+                let mut rep = [0u8; 10];
+                s.read_exact(&mut rep).await.unwrap();
+                assert_eq!(rep[0..2], [0x05, 0x00]);
+                let req = format!(
+                    "GET /socks-{i} HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nConnection: close\r\n\r\n"
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                let txt = String::from_utf8_lossy(&out);
+                assert!(txt.starts_with("HTTP/1.1 200 OK"), "socks-{i}: {txt}");
+                assert!(txt.ends_with(&format!("/socks-{i}")), "socks-{i}: {txt}");
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let mut seqs = std::collections::BTreeSet::new();
+        for _ in 0..18 {
+            let rec = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(seqs.insert(rec.detail.summary.seq_no));
+        }
+        assert_eq!(seqs.len(), 18);
+
+        proxy.stop().await;
+        h1_task.abort();
+        h2c_task.abort();
     }
 }
