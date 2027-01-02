@@ -2,7 +2,7 @@
 //! OS system proxy snapshots, declarative breakpoints, replay engine, SQLite WAL batch writer,
 //! and throttled Tauri IPC/tray/menu updates.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,7 +20,7 @@ use crate::capture::breakpoints::BreakpointEngine;
 use crate::capture::capture_store::CaptureStore;
 use crate::capture::mitm_ca::MitmCaManager;
 use crate::capture::proxy_server::{
-    ProxyServerHandle, ProxySharedContext, CAPTURE_CHANNEL_CAPACITY,
+    ProxyServerHandle, ProxySharedContext, ReverseProxyServerHandle, CAPTURE_CHANNEL_CAPACITY,
 };
 use crate::capture::replay::{
     get_or_build_replay_client, replay_advanced as run_replay_advanced,
@@ -259,6 +259,8 @@ struct CaptureManagerInner {
     app: Option<AppHandle>,
     shared: Arc<ProxySharedContext>,
     server: AsyncMutex<Option<ProxyServerHandle>>,
+    reverse_proxies: AsyncMutex<Vec<ReverseProxyServerHandle>>,
+    reverse_proxy_errors: RwLock<BTreeMap<String, String>>,
     sys_proxy_lock: AsyncMutex<()>,
     sys_proxy_enabled: AtomicBool,
     sys_proxy_taken_over_by_session: AtomicBool,
@@ -432,6 +434,8 @@ impl CaptureManager {
             app: app.clone(),
             shared: Arc::clone(&shared),
             server: AsyncMutex::new(None),
+            reverse_proxies: AsyncMutex::new(Vec::new()),
+            reverse_proxy_errors: RwLock::new(BTreeMap::new()),
             sys_proxy_lock: AsyncMutex::new(()),
             sys_proxy_enabled: AtomicBool::new(false),
             sys_proxy_taken_over_by_session: AtomicBool::new(false),
@@ -558,6 +562,18 @@ impl CaptureManager {
                 .read()
                 .ok()
                 .and_then(|g| g.clone()),
+            active_reverse_proxy_ports: self
+                .inner
+                .reverse_proxies
+                .try_lock()
+                .map(|g| g.iter().map(ReverseProxyServerHandle::port).collect())
+                .unwrap_or_default(),
+            reverse_proxy_errors: self
+                .inner
+                .reverse_proxy_errors
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
             can_undo: undo_cache.can_undo,
             can_redo: undo_cache.can_redo,
             next_undo: undo_cache.next_undo,
@@ -631,9 +647,37 @@ impl CaptureManager {
             let _ = self.set_system_proxy(true).await;
         }
 
+        self.reconcile_reverse_proxies(true).await;
         self.spawn_active_upstream_probe();
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
+    }
+
+    async fn reconcile_reverse_proxies(&self, running: bool) {
+        let old_handles = {
+            let mut guard = self.inner.reverse_proxies.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for handle in old_handles {
+            handle.stop().await;
+        }
+        let mut next_errors = BTreeMap::new();
+        let mut next_handles = Vec::new();
+        if running {
+            let settings = self.get_settings();
+            for rule in settings.reverse_proxy_rules.iter().filter(|r| r.enabled) {
+                match ReverseProxyServerHandle::start(rule, Arc::clone(&self.inner.shared)).await {
+                    Ok(handle) => next_handles.push(handle),
+                    Err(err) => {
+                        next_errors.insert(rule.id.clone(), err.message_en);
+                    }
+                }
+            }
+        }
+        *self.inner.reverse_proxies.lock().await = next_handles;
+        if let Ok(mut w) = self.inner.reverse_proxy_errors.write() {
+            *w = next_errors;
+        }
     }
 
     /// Starts the capture proxy on an explicit port (primarily for isolated tests with `port = 0`).
@@ -664,6 +708,7 @@ impl CaptureManager {
         if let Some(server) = maybe_server {
             server.stop().await;
         }
+        self.reconcile_reverse_proxies(false).await;
         self.inner.shared.bound_port.store(0, Ordering::SeqCst);
         self.inner
             .shared
@@ -874,6 +919,12 @@ impl CaptureManager {
             if self.inner.shared.bound_port.load(Ordering::Relaxed) > 0 {
                 self.spawn_active_upstream_probe();
             }
+        }
+
+        let is_running = self.inner.shared.bound_port.load(Ordering::Relaxed) > 0;
+        let rev_changed = old_settings.reverse_proxy_rules != new_settings.reverse_proxy_rules;
+        if rev_changed || (bind_changed && is_running) {
+            self.reconcile_reverse_proxies(is_running).await;
         }
 
         self.broadcast_status_and_sync_shell();
@@ -2354,6 +2405,7 @@ impl CaptureManager {
         if let Some(server) = self.inner.server.lock().await.take() {
             server.stop().await;
         }
+        self.reconcile_reverse_proxies(false).await;
         self.inner.shared.bound_port.store(0, Ordering::SeqCst);
         self.inner
             .shared

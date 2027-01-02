@@ -128,7 +128,9 @@ function selectMaxRedirectsPreset(hops: number): void {
   update({ max_redirects: hops })
 }
 
-function toggleBoolean(field: 'follow_redirects' | 'auto_decompress' | 'insecure_tls'): void {
+function toggleBoolean(
+  field: 'follow_redirects' | 'auto_decompress' | 'insecure_tls' | 'via_capture_proxy',
+): void {
   if (field === 'follow_redirects') {
     clampedFieldHint.value.maxRedirects = ''
   }
@@ -513,6 +515,34 @@ function handleReset(): void {
           >
             <AlertTriangle :size="14" class="note-icon" aria-hidden="true" />
             <span>{{ t('api.settingsInsecureTlsWarn') }}</span>
+          </div>
+
+          <div class="setting-row--switch">
+            <div class="setting-meta">
+              <div class="setting-label-line">
+                <span id="sm-set-via-capture-label" class="setting-label">
+                  {{ t('api.settingsViaCaptureProxy') }}
+                </span>
+                <span v-if="normalized.via_capture_proxy" class="status-pill status-pill--accent">
+                  {{ t('api.settingsViaCaptureProxyBadge') }}
+                </span>
+              </div>
+              <p id="sm-set-via-capture-desc" class="setting-desc">
+                {{ t('api.settingsViaCaptureProxyDesc') }}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              class="sm-switch"
+              :class="{ 'is-checked': normalized.via_capture_proxy }"
+              :aria-checked="normalized.via_capture_proxy"
+              aria-labelledby="sm-set-via-capture-label"
+              aria-describedby="sm-set-via-capture-desc"
+              @click="toggleBoolean('via_capture_proxy')"
+            >
+              <span class="sm-switch-thumb" aria-hidden="true" />
+            </button>
           </div>
         </div>
       </section>

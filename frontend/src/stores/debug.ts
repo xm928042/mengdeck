@@ -1,6 +1,7 @@
 import { markRaw, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
+import { useCaptureStore } from './capture.ts'
 import type {
   ApiSpec,
   AssertionSpec,
@@ -726,6 +727,36 @@ export const useDebugStore = defineStore('debug', () => {
           const body = isTextBody ? state.bodyText : null
           const resolvedDomain =
             options?.domain ?? (workspaceId ? 'project' : 'personal')
+          let proxyUrlOverride: string | null = null
+          let effectiveInsecureTls = state.settings.insecure_tls
+          if (state.settings.via_capture_proxy) {
+            const captureStore = useCaptureStore()
+            if (!captureStore.status.running) {
+              const started = await captureStore.toggleProxy()
+              if (!started || !captureStore.status.running) {
+                state.lastError = captureStore.lastError ?? {
+                  code: 'capture.start_failed',
+                  message_zh: '启动本地抓包代理失败',
+                  message_en: 'Failed to start local capture proxy',
+                }
+                return []
+              }
+            }
+            const rawHost = captureStore.status.bind_host?.trim() || '127.0.0.1'
+            const loopbackHost =
+              rawHost === '0.0.0.0' || rawHost === '::' ? '127.0.0.1' : rawHost
+            const formattedHost =
+              loopbackHost.includes(':') && !loopbackHost.startsWith('[')
+                ? `[${loopbackHost}]`
+                : loopbackHost
+            proxyUrlOverride = `http://${formattedHost}:${captureStore.status.port}`
+            if (
+              effectiveUrl.trim().toLowerCase().startsWith('https://') &&
+              captureStore.status.https_mitm_active
+            ) {
+              effectiveInsecureTls = true
+            }
+          }
           const result = await client.debugExecuteHttp({
             request_id: requestId,
             workspace_id: workspaceId,
@@ -748,8 +779,9 @@ export const useDebugStore = defineStore('debug', () => {
             follow_redirects: state.settings.follow_redirects,
             max_redirects: state.settings.max_redirects,
             max_response_bytes: state.settings.max_response_bytes,
-            insecure_tls: state.settings.insecure_tls,
+            insecure_tls: effectiveInsecureTls,
             auto_decompress: state.settings.auto_decompress,
+            ...(proxyUrlOverride ? { proxy_url: proxyUrlOverride } : {}),
             assertions: assertions ?? [],
             extract_rules: cloneValue(state.extractRules),
             ...(options?.preSteps && options.preSteps.length > 0

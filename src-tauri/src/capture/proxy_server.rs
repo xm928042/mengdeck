@@ -51,11 +51,11 @@ use crate::capture::breakpoints::{
 use crate::capture::mitm_ca::MitmCaManager;
 use crate::capture::rewrite::{infer_content_type_for_path, RewriteEngine, MAX_MAP_LOCAL_FILE_BYTES};
 use crate::capture::types::{
-    classify_resource_type_with_context, effective_throttle_params, normalize_host,
-    should_bypass_upstream_proxy, should_decrypt_host_port, CaTrustState, CaptureEntryDetail,
-    CaptureEntryRecord, CaptureEntrySummary, CaptureSettings, CaptureTiming, CapturedWsFrame,
-    HttpsDecryptMode, InterceptAction, InterceptPhase, PendingIntercept, RewriteRuleKind,
-    TlsCaptureState, UpstreamProxyMode,
+    classify_resource_type_with_context, effective_throttle_params, generate_pac_script,
+    normalize_host, should_bypass_upstream_proxy, should_decrypt_host_port, CaTrustState,
+    CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary, CaptureSettings, CaptureTiming,
+    CapturedWsFrame, HttpsDecryptMode, InterceptAction, InterceptPhase, PendingIntercept,
+    ReverseProxyRule, RewriteRuleKind, TlsCaptureState, UpstreamProxyMode,
 };
 use crate::capture::ws_frames::{WsFrameParser, MAX_CAPTURED_WS_FRAMES};
 use crate::error::DesktopHostError;
@@ -356,6 +356,180 @@ impl ProxyServerHandle {
     }
 }
 
+/// Target origin descriptor attached by a local [`ReverseProxyServerHandle`] listener.
+#[derive(Debug, Clone)]
+pub struct ReverseProxyTarget {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+    pub rule_name: String,
+}
+
+/// Independent loopback HTTP listener forwarding requests straight to a fixed target origin.
+pub struct ReverseProxyServerHandle {
+    rule_id: String,
+    bound_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: AsyncMutex<Option<JoinHandle<()>>>,
+}
+
+impl ReverseProxyServerHandle {
+    /// Starts a reverse-proxy capture listener for `rule`.
+    pub async fn start(
+        rule: &ReverseProxyRule,
+        ctx: Arc<ProxySharedContext>,
+    ) -> Result<Self, DesktopHostError> {
+        let parsed = Url::parse(rule.target_base_url.trim()).map_err(|err| {
+            DesktopHostError::new(
+                "capture.invalid_reverse_proxy",
+                format!("反向代理目标地址无效：{err}"),
+                format!("Invalid reverse proxy target URL: {err}"),
+            )
+        })?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| {
+                DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    "反向代理目标地址缺少主机名",
+                    "Reverse proxy target URL is missing host",
+                )
+            })?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let port = parsed.port_or_known_default().unwrap_or(default_port);
+        let base_path = parsed.path().trim_end_matches('/').to_string();
+        let target = ReverseProxyTarget {
+            scheme,
+            host,
+            port,
+            base_path,
+            rule_name: rule.name.clone(),
+        };
+
+        let addr_str = format_host_port(&rule.listen_host, rule.listen_port);
+        let listener = TcpListener::bind(&addr_str).await.map_err(|err| {
+            DesktopHostError::new(
+                "capture.reverse_proxy_bind_failed",
+                format!("反向代理端口 {addr_str} 绑定失败：{err}"),
+                format!("Failed to bind reverse proxy listener {addr_str}: {err}"),
+            )
+        })?;
+        let bound_addr = listener.local_addr().map_err(|err| {
+            DesktopHostError::io(
+                "读取反向代理监听端口失败",
+                "Failed to read bound reverse proxy port",
+                err,
+            )
+        })?;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNECTIONS));
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, client_addr)) => {
+                                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let conn_ctx = Arc::clone(&ctx);
+                                let conn_target = target.clone();
+                                let local_addr = stream.local_addr().unwrap_or(bound_addr);
+                                let conn_app = conn_ctx.app_resolver.resolve_connection_async(
+                                    client_addr,
+                                    local_addr,
+                                    conn_ctx.snapshot_settings().identify_client_app,
+                                );
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let svc = service_fn(move |req: Request<Incoming>| {
+                                        let req_ctx = Arc::clone(&conn_ctx);
+                                        let req_target = conn_target.clone();
+                                        let req_app = conn_app.clone();
+                                        async move {
+                                            if req.method() == Method::CONNECT {
+                                                return Ok::<_, Infallible>(build_error_response(
+                                                    StatusCode::METHOD_NOT_ALLOWED,
+                                                    "capture.reverse_proxy_connect_unsupported",
+                                                    "CONNECT is not supported on a reverse proxy capture listener",
+                                                ));
+                                            }
+                                            Ok::<_, Infallible>(
+                                                handle_http_forward(
+                                                    req,
+                                                    client_addr,
+                                                    req_ctx,
+                                                    req_app,
+                                                    "http",
+                                                    None,
+                                                    TlsCaptureState::PlainHttp,
+                                                    Some(req_target),
+                                                )
+                                                .await,
+                                            )
+                                        }
+                                    });
+                                    let _ = server_http1::Builder::new()
+                                        .preserve_header_case(true)
+                                        .title_case_headers(true)
+                                        .serve_connection(TokioIo::new(stream), svc)
+                                        .with_upgrades()
+                                        .await;
+                                });
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            rule_id: rule.id.clone(),
+            bound_addr,
+            shutdown_tx,
+            accept_task: AsyncMutex::new(Some(accept_task)),
+        })
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.bound_addr.port()
+    }
+
+    #[must_use]
+    pub fn rule_id(&self) -> &str {
+        &self.rule_id
+    }
+
+    pub async fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let maybe_task = self.accept_task.lock().await.take();
+        if let Some(mut task) = maybe_task {
+            if tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+    }
+}
+
 struct StreamingBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
 }
@@ -583,6 +757,7 @@ async fn handle_proxy_request(
         "http",
         None,
         TlsCaptureState::PlainHttp,
+        None,
     )
     .await
 }
@@ -618,6 +793,28 @@ fn try_serve_mobile_cert_endpoint(
     }
 
     match path {
+        "/proxy.pac" | "/mengdeck.pac" => {
+            let settings = ctx.snapshot_settings();
+            let pac_host = match settings.bind_host.trim() {
+                "0.0.0.0" | "::" | "[::]" | "" => "127.0.0.1",
+                other => other,
+            };
+            let pac_body = generate_pac_script(
+                pac_host,
+                own_port,
+                &settings,
+                ctx.active_upstream_proxy().as_deref(),
+            );
+            Some(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+                    .header("cache-control", "no-store")
+                    .header("content-length", pac_body.len().to_string())
+                    .body(full_box_body(Bytes::from(pac_body)))
+                    .unwrap_or_else(|_| Response::new(full_box_body(Bytes::new()))),
+            )
+        }
         "/ca.crt" | "/mengdeck-ca.crt" | "/simmock-ca.crt" => {
             let pem = match ctx.ca.root_cert_pem() {
                 Ok(p) => p,
@@ -972,6 +1169,7 @@ async fn handle_tunnel_stream<S>(
                                 "http",
                                 Some(inner_auth),
                                 TlsCaptureState::PlainHttp,
+                                None,
                             )
                             .await,
                         )
@@ -1269,6 +1467,7 @@ async fn handle_tunnel_stream<S>(
                         "https",
                         Some(inner_auth),
                         TlsCaptureState::MitmDecrypted,
+                        None,
                     )
                     .await,
                 )
@@ -1394,6 +1593,7 @@ async fn handle_tunnel_stream<S>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_http_forward(
     req: Request<Incoming>,
     client_addr: SocketAddr,
@@ -1402,11 +1602,13 @@ async fn handle_http_forward(
     scheme: &str,
     default_authority: Option<String>,
     tls_state: TlsCaptureState,
+    reverse_target: Option<ReverseProxyTarget>,
 ) -> Response<ProxyBoxBody> {
     let started = Instant::now();
     let started_at_ms = Utc::now().timestamp_millis();
     let settings = ctx.snapshot_settings();
     let own_port = ctx.bound_port.load(Ordering::Relaxed) as u16;
+    let is_reverse_proxy = reverse_target.is_some();
 
     let mut method = req.method().clone();
     let orig_req_headers = req.headers().clone();
@@ -1415,26 +1617,48 @@ async fn handle_http_forward(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let req_headers_map = header_map_to_btree(&orig_req_headers);
-    let mut default_port = if scheme == "https" { 443 } else { 80 };
 
-    let authority = req
-        .uri()
-        .authority()
-        .map(|a| a.to_string())
-        .or(default_authority)
-        .or_else(|| {
-            req.headers()
-                .get(HOST)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    let (mut host, mut port) = parse_authority_host_port(&authority, default_port);
-    let mut path_and_query = req
+    let raw_pq = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
+    let (effective_scheme, mut host, mut port, mut default_port, mut path_and_query, reverse_rule_label) =
+        if let Some(rt) = reverse_target {
+            let dp = if rt.scheme == "https" { 443 } else { 80 };
+            let joined_pq = if rt.base_path.is_empty() {
+                raw_pq
+            } else if raw_pq.starts_with('/') {
+                format!("{}{}", rt.base_path, raw_pq)
+            } else {
+                format!("{}/{}", rt.base_path, raw_pq)
+            };
+            (
+                rt.scheme,
+                rt.host,
+                rt.port,
+                dp,
+                joined_pq,
+                Some(format!("ReverseProxy: {}", rt.rule_name)),
+            )
+        } else {
+            let dp = if scheme == "https" { 443 } else { 80 };
+            let authority = req
+                .uri()
+                .authority()
+                .map(|a| a.to_string())
+                .or(default_authority)
+                .or_else(|| {
+                    req.headers()
+                        .get(HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let (h, p) = parse_authority_host_port(&authority, dp);
+            (scheme.to_string(), h, p, dp, raw_pq, None)
+        };
+    let scheme = effective_scheme.as_str();
     let mut full_url = build_url(scheme, &host, port, &path_and_query);
     let (mut path, mut query_string) = split_path_and_query(&path_and_query);
 
@@ -1505,7 +1729,7 @@ async fn handle_http_forward(
 
     let mut scheme = scheme.to_string();
     let mut intercepted_phase: Option<InterceptPhase> = None;
-    let mut matched_rule_label: Option<String> = None;
+    let mut matched_rule_label: Option<String> = reverse_rule_label;
     let (throttle_latency_ms, throttle_down_kbps, throttle_up_kbps) =
         effective_throttle_params(&settings);
 
@@ -2247,6 +2471,8 @@ async fn handle_http_forward(
     };
     let outbound_route = if is_local_mock_map {
         "map_local_mock".to_string()
+    } else if is_reverse_proxy {
+        "reverse_proxy".to_string()
     } else if upstream_proxy.is_some() {
         "upstream".to_string()
     } else {
@@ -2331,6 +2557,7 @@ async fn handle_http_forward(
                 || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
                 || lower == CAPTURE_REPLAY_INTERNAL_MITM_HEADER
                 || lower == "x-simmock-skip-breakpoints"
+                || (is_reverse_proxy && lower == "host")
                 || (!is_streamed_req && lower == "content-length")
             {
                 continue;
@@ -2345,6 +2572,7 @@ async fn handle_http_forward(
                 || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
                 || lower == CAPTURE_REPLAY_INTERNAL_MITM_HEADER
                 || lower == "x-simmock-skip-breakpoints"
+                || (is_reverse_proxy && lower == "host")
                 || (!is_streamed_req && lower == "content-length")
             {
                 continue;
@@ -2363,7 +2591,9 @@ async fn handle_http_forward(
     {
         out_builder = out_builder.header("content-length", req_body_bytes.len().to_string());
     }
-    let has_host_header = if !req_headers_edited {
+    let has_host_header = if is_reverse_proxy {
+        false
+    } else if !req_headers_edited {
         orig_req_headers.contains_key(HOST)
     } else {
         req_headers_final
@@ -6328,5 +6558,108 @@ mod tests {
         assert_eq!(rec_bridge.detail.protocol, "HTTP/1.1");
 
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_pac_endpoints_serve_valid_pac_script() {
+        let (ctx, _rx) = make_test_shared_context();
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.pac_whitelist_domains = vec!["api.example.com".to_string()];
+            s.upstream_proxy_mode = UpstreamProxyMode::Manual;
+            s.manual_upstream_proxy = Some("http://127.0.0.1:7897".to_string());
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        for path in ["/proxy.pac", "/mengdeck.pac"] {
+            let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{path} failed: {resp}");
+            let lower = resp.to_ascii_lowercase();
+            assert!(
+                lower.contains("content-type: application/x-ns-proxy-autoconfig"),
+                "{path} missing PAC content-type: {resp}"
+            );
+            assert!(resp.contains("function FindProxyForURL(url, host)"));
+            assert!(resp.contains(&format!("PROXY 127.0.0.1:{proxy_port}; PROXY 127.0.0.1:7897; DIRECT")));
+            assert!(resp.contains("\"api.example.com\""));
+        }
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_capture_forwards_with_base_path_and_records_route() {
+        let (origin_port, origin_task) = spawn_echo_upstream().await;
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.bound_port.store(8888, Ordering::Relaxed);
+        let rule = ReverseProxyRule {
+            id: "rp-e2e".to_string(),
+            name: "OrdersService".to_string(),
+            enabled: true,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: 0,
+            target_base_url: format!("http://127.0.0.1:{origin_port}/api"),
+        };
+        let rp = ReverseProxyServerHandle::start(&rule, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let rp_port = rp.port();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", rp_port)).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /orders?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{rp_port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {resp}");
+        assert!(resp.contains("/api/orders?x=1"), "origin did not receive joined path: {resp}");
+
+        let rec = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.detail.summary.outbound_route.as_deref(),
+            Some("reverse_proxy")
+        );
+        assert_eq!(
+            rec.detail.summary.matched_rule.as_deref(),
+            Some("ReverseProxy: OrdersService")
+        );
+        assert_eq!(rec.detail.summary.path, "/api/orders");
+
+        // CONNECT must be rejected on a reverse proxy listener.
+        let mut conn_stream = TcpStream::connect(("127.0.0.1", rp_port)).await.unwrap();
+        conn_stream
+            .write_all(
+                format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (head, _) = read_http_response_head(&mut conn_stream).await.unwrap();
+        let (status, _, _) = parse_raw_response_head(&head);
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        rp.stop().await;
+        origin_task.abort();
     }
 }

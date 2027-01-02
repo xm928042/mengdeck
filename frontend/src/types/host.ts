@@ -321,6 +321,7 @@ export interface RequestSettingsSpec {
   max_response_bytes: number | null
   insecure_tls: boolean
   auto_decompress: boolean
+  via_capture_proxy?: boolean
 }
 
 export interface RequestKvItem {
@@ -566,6 +567,7 @@ export interface DebugHttpRequest {
   max_response_bytes?: number | null
   insecure_tls?: boolean
   auto_decompress?: boolean
+  proxy_url?: string | null
   assertions?: AssertionSpec[]
   extract_rules?: RequestExtractRuleSpec[]
   pre_steps?: ScenarioStepSpec[]
@@ -1138,6 +1140,15 @@ export interface CaptureBookmark {
   label: string
 }
 
+export interface ReverseProxyRule {
+  id: string
+  name: string
+  enabled: boolean
+  listen_host: string
+  listen_port: number
+  target_base_url: string
+}
+
 export interface CaptureSettings {
   port: number
   bind_host: string
@@ -1152,6 +1163,8 @@ export interface CaptureSettings {
   always_bypass_upstream_for_local?: boolean
   upstream_bypass_domains?: string[]
   strip_alt_svc_header?: boolean
+  pac_whitelist_domains?: string[]
+  reverse_proxy_rules?: ReverseProxyRule[]
   allow_insecure_upstream: boolean
   auto_bypass_https_when_ca_untrusted: boolean
   breakpoint_timeout_secs: number
@@ -1246,6 +1259,8 @@ export interface CaptureStatus {
   tun_detected_upstream_candidates?: DetectedLocalProxyCandidate[]
   proxy_restore_skipped_reason?: string | null
   detected_os_pac_url?: string | null
+  active_reverse_proxy_ports?: number[]
+  reverse_proxy_errors?: Record<string, string>
   can_undo?: boolean
   can_redo?: boolean
   next_undo?: CaptureUndoMeta | null

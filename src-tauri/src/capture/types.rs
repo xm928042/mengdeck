@@ -42,6 +42,24 @@ fn default_true() -> bool {
     true
 }
 
+fn default_loopback_host() -> String {
+    DEFAULT_CAPTURE_BIND_HOST.to_string()
+}
+
+/// Local reverse-proxy capture listener forwarding straight to a configured target base URL
+/// without modifying OS proxy settings or requiring client root CA installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverseProxyRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_loopback_host")]
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub target_base_url: String,
+}
+
 /// HTTPS interception strategy for CONNECT tunnels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +202,10 @@ pub struct CaptureSettings {
     pub always_bypass_upstream_for_local: bool,
     #[serde(default)]
     pub upstream_bypass_domains: Vec<String>,
+    #[serde(default)]
+    pub pac_whitelist_domains: Vec<String>,
+    #[serde(default)]
+    pub reverse_proxy_rules: Vec<ReverseProxyRule>,
     #[serde(default = "default_true")]
     pub strip_alt_svc_header: bool,
     pub allow_insecure_upstream: bool,
@@ -234,6 +256,8 @@ impl Default for CaptureSettings {
             bypass_domains: DEFAULT_BYPASS_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
             always_bypass_upstream_for_local: true,
             upstream_bypass_domains: Vec::new(),
+            pac_whitelist_domains: Vec::new(),
+            reverse_proxy_rules: Vec::new(),
             strip_alt_svc_header: true,
             allow_insecure_upstream: false,
             auto_bypass_https_when_ca_untrusted: true,
@@ -334,6 +358,148 @@ impl CaptureSettings {
                     "capture.invalid_upstream_bypass_domain",
                     format!("上游绕行域名规则非法：{entry}"),
                     format!("Invalid upstream bypass domain pattern: {entry}"),
+                ));
+            }
+        }
+
+        if self.pac_whitelist_domains.len() > 200 {
+            return Err(DesktopHostError::new(
+                "capture.invalid_pac_whitelist",
+                "PAC 白名单域名最多保留 200 项",
+                "PAC whitelist supports at most 200 entries",
+            ));
+        }
+        for entry in &self.pac_whitelist_domains {
+            let trimmed = entry.trim();
+            let has_bad_char = trimmed.chars().any(|ch| {
+                ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(ch, '\'' | '"' | '\\' | ';')
+            });
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.eq_ignore_ascii_case("empty")
+                || has_bad_char
+            {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_pac_whitelist",
+                    format!("PAC 白名单域名规则非法：{entry}"),
+                    format!("Invalid PAC whitelist domain pattern: {entry}"),
+                ));
+            }
+        }
+
+        if self.reverse_proxy_rules.len() > 20 {
+            return Err(DesktopHostError::new(
+                "capture.invalid_reverse_proxy",
+                "反向代理抓包规则最多配置 20 条",
+                "At most 20 reverse proxy capture rules are supported",
+            ));
+        }
+        let mut seen_rev_ports = std::collections::BTreeSet::new();
+        for rule in &self.reverse_proxy_rules {
+            if rule.id.trim().is_empty() || rule.name.trim().is_empty() {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    "反向代理规则 ID 和名称不能为空",
+                    "Reverse proxy rule id and name must not be empty",
+                ));
+            }
+            let rhost = rule.listen_host.trim();
+            let rhost_unbracketed = rhost.trim_matches(|c| c == '[' || c == ']');
+            if rhost.is_empty()
+                || (!rhost.eq_ignore_ascii_case("localhost")
+                    && rhost_unbracketed.parse::<std::net::IpAddr>().is_err())
+            {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    format!("反向代理监听地址无效：{rhost}"),
+                    format!("Invalid reverse proxy listen host: {rhost}"),
+                ));
+            }
+            if rule.listen_port < 1024 {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    format!("反向代理端口必须在 1024–65535 之间，当前值：{}", rule.listen_port),
+                    format!(
+                        "Reverse proxy port must be between 1024 and 65535, got {}",
+                        rule.listen_port
+                    ),
+                ));
+            }
+            if rule.enabled {
+                if rule.listen_port == self.port {
+                    return Err(DesktopHostError::new(
+                        "capture.invalid_reverse_proxy",
+                        format!(
+                            "反向代理端口 :{} 不能与抓包主端口相同",
+                            rule.listen_port
+                        ),
+                        format!(
+                            "Reverse proxy port :{} must differ from the main capture port",
+                            rule.listen_port
+                        ),
+                    ));
+                }
+                if !seen_rev_ports.insert(rule.listen_port) {
+                    return Err(DesktopHostError::new(
+                        "capture.invalid_reverse_proxy",
+                        format!("反向代理端口 :{} 存在重复启用规则", rule.listen_port),
+                        format!("Duplicate enabled reverse proxy port :{}", rule.listen_port),
+                    ));
+                }
+            }
+            let parsed_target = Url::parse(rule.target_base_url.trim()).map_err(|err| {
+                DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    format!("反向代理目标地址无效：{err}"),
+                    format!("Invalid reverse proxy target URL: {err}"),
+                )
+            })?;
+            if !matches!(parsed_target.scheme(), "http" | "https")
+                || parsed_target.host_str().is_none()
+            {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    "反向代理目标地址仅支持带主机名的 http:// 或 https:// URL",
+                    "Reverse proxy target URL must use http:// or https:// with a valid host",
+                ));
+            }
+            if !parsed_target.username().is_empty() || parsed_target.password().is_some() {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    "反向代理目标地址禁止嵌入账号密码",
+                    "Reverse proxy target URL must not embed credentials",
+                ));
+            }
+            let target_host_unbracketed = parsed_target
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(|c| c == '[' || c == ']');
+            let target_port = parsed_target
+                .port_or_known_default()
+                .unwrap_or(if parsed_target.scheme() == "https" { 443 } else { 80 });
+            let target_is_loopback = target_host_unbracketed.eq_ignore_ascii_case("localhost")
+                || target_host_unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            let listen_is_loopback_or_any = rhost_unbracketed.eq_ignore_ascii_case("localhost")
+                || rhost_unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+            let hosts_collide = target_host_unbracketed.eq_ignore_ascii_case(rhost_unbracketed)
+                || (target_is_loopback && listen_is_loopback_or_any);
+            if target_port == rule.listen_port && hosts_collide {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_reverse_proxy",
+                    format!(
+                        "反向代理目标端口 :{} 不能指向自身监听地址",
+                        rule.listen_port
+                    ),
+                    format!(
+                        "Reverse proxy target port :{} must not point back to its own listener",
+                        rule.listen_port
+                    ),
                 ));
             }
         }
@@ -555,6 +721,10 @@ pub struct CaptureStatus {
     pub proxy_restore_skipped_reason: Option<String>,
     #[serde(default)]
     pub detected_os_pac_url: Option<String>,
+    #[serde(default)]
+    pub active_reverse_proxy_ports: Vec<u16>,
+    #[serde(default)]
+    pub reverse_proxy_errors: BTreeMap<String, String>,
     #[serde(default)]
     pub can_undo: bool,
     #[serde(default)]
@@ -1003,6 +1173,86 @@ pub fn matches_host_port_pattern(host: &str, port: u16, pattern: &str) -> bool {
         }
     }
     matches_domain_pattern(host, raw)
+}
+
+/// Generates a dynamic `FindProxyForURL(url, host)` PAC script routing only
+/// `pac_whitelist_domains` (or all non-bypassed hosts when empty) through MengDeck.
+#[must_use]
+pub fn generate_pac_script(
+    proxy_host: &str,
+    proxy_port: u16,
+    settings: &CaptureSettings,
+    fallback_upstream: Option<&str>,
+) -> String {
+    let fallback_directive = fallback_upstream
+        .and_then(|raw| Url::parse(raw.trim()).ok())
+        .and_then(|parsed| {
+            let host = parsed.host_str()?;
+            let host_fmt = if host.contains(':') {
+                format!("[{}]", host.trim_matches(|c| c == '[' || c == ']'))
+            } else {
+                host.to_string()
+            };
+            match parsed.scheme() {
+                "http" | "https" => {
+                    let port = parsed
+                        .port_or_known_default()
+                        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+                    Some(format!("PROXY {host_fmt}:{port}; DIRECT"))
+                }
+                "socks5" | "socks5h" => {
+                    let port = parsed.port_or_known_default().unwrap_or(1080);
+                    Some(format!("SOCKS5 {host_fmt}:{port}; DIRECT"))
+                }
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| "DIRECT".to_string());
+
+    let host_clean = proxy_host.trim().trim_matches(|c| c == '[' || c == ']');
+    let proxy_addr = if host_clean.contains(':') {
+        format!("[{host_clean}]:{proxy_port}")
+    } else {
+        format!("{host_clean}:{proxy_port}")
+    };
+    let bypass_json =
+        serde_json::to_string(&effective_bypass_domains(settings)).unwrap_or_else(|_| "[]".to_string());
+    let whitelist_json =
+        serde_json::to_string(&settings.pac_whitelist_domains).unwrap_or_else(|_| "[]".to_string());
+    let fallback_json = serde_json::to_string(&fallback_directive)
+        .unwrap_or_else(|_| "\"DIRECT\"".to_string());
+    let capture_json = serde_json::to_string(&format!("PROXY {proxy_addr}; {fallback_directive}"))
+        .unwrap_or_else(|_| format!("\"PROXY 127.0.0.1:{proxy_port}; DIRECT\""));
+
+    format!(
+        "function matchDomain(host, pattern) {{\n\
+  var h = String(host || '').toLowerCase();\n\
+  var p = String(pattern || '').toLowerCase().trim();\n\
+  if (!h || !p) return false;\n\
+  if (p === '*') return true;\n\
+  if (p.indexOf('*.') === 0) {{\n\
+    var suffix = p.slice(2);\n\
+    return suffix.length > 0 && (h === suffix || h.slice(-suffix.length - 1) === '.' + suffix);\n\
+  }}\n\
+  return h === p;\n\
+}}\n\
+function FindProxyForURL(url, host) {{\n\
+  var bypass = {bypass_json};\n\
+  var whitelist = {whitelist_json};\n\
+  var fallback = {fallback_json};\n\
+  var capture = {capture_json};\n\
+  for (var i = 0; i < bypass.length; i++) {{\n\
+    if (matchDomain(host, bypass[i])) return 'DIRECT';\n\
+  }}\n\
+  if (whitelist.length > 0) {{\n\
+    for (var j = 0; j < whitelist.length; j++) {{\n\
+      if (matchDomain(host, whitelist[j])) return capture;\n\
+    }}\n\
+    return fallback;\n\
+  }}\n\
+  return capture;\n\
+}}\n"
+    )
 }
 
 /// Evaluates whether an HTTPS/TLS tunnel target `host:port` should be decrypted (MITM) or bypassed.
@@ -1849,5 +2099,123 @@ mod tests {
         assert_eq!(s.validate().unwrap_err().code, "capture.upstream_secret_in_url");
         s.manual_upstream_proxy = Some("socks5://127.0.0.1:8888".to_string());
         assert_eq!(s.validate().unwrap_err().code, "capture.upstream_self_port");
+    }
+
+    #[test]
+    fn generate_pac_script_handles_whitelist_bypass_and_fallbacks() {
+        let mut settings = CaptureSettings {
+            pac_whitelist_domains: vec!["api.example.com".to_string(), "*.dev.local".to_string()],
+            bypass_domains: vec!["internal.corp".to_string()],
+            ..Default::default()
+        };
+        let pac = generate_pac_script(
+            "127.0.0.1",
+            8888,
+            &settings,
+            Some("socks5://127.0.0.1:7890"),
+        );
+        assert!(pac.contains("function FindProxyForURL(url, host)"));
+        assert!(pac.contains("\"PROXY 127.0.0.1:8888; SOCKS5 127.0.0.1:7890; DIRECT\""));
+        assert!(pac.contains("\"SOCKS5 127.0.0.1:7890; DIRECT\""));
+        assert!(pac.contains("\"api.example.com\""));
+        assert!(pac.contains("\"*.dev.local\""));
+        assert!(pac.contains("\"internal.corp\""));
+
+        settings.pac_whitelist_domains.clear();
+        let pac_http = generate_pac_script(
+            "127.0.0.1",
+            9999,
+            &settings,
+            Some("http://127.0.0.1:7897"),
+        );
+        assert!(pac_http.contains("\"PROXY 127.0.0.1:9999; PROXY 127.0.0.1:7897; DIRECT\""));
+
+        let pac_direct = generate_pac_script("127.0.0.1", 8888, &settings, None);
+        assert!(pac_direct.contains("\"PROXY 127.0.0.1:8888; DIRECT\""));
+        assert!(pac_direct.contains("var fallback = \"DIRECT\";"));
+
+        // Malicious JS chars are rejected by validation and JSON-escaped in script generation.
+        let evil = CaptureSettings {
+            pac_whitelist_domains: vec!["a\");alert(1);//".to_string()],
+            ..Default::default()
+        };
+        assert!(evil.validate().is_err());
+        let evil_pac = generate_pac_script("127.0.0.1", 8888, &evil, None);
+        assert!(evil_pac.contains("\\\""));
+    }
+
+    #[test]
+    fn reverse_proxy_rule_and_pac_validation() {
+        let valid_rule = ReverseProxyRule {
+            id: "rp-1".to_string(),
+            name: "Orders".to_string(),
+            enabled: true,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: 18080,
+            target_base_url: "http://127.0.0.1:9000/api".to_string(),
+        };
+        let ok = CaptureSettings {
+            port: 8888,
+            pac_whitelist_domains: vec!["*.example.com".to_string()],
+            reverse_proxy_rules: vec![valid_rule.clone()],
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+
+        let self_port = CaptureSettings {
+            port: 8888,
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                listen_port: 8888,
+                ..valid_rule.clone()
+            }],
+            ..Default::default()
+        };
+        assert!(self_port.validate().is_err());
+
+        let dup_port = CaptureSettings {
+            port: 8888,
+            reverse_proxy_rules: vec![
+                valid_rule.clone(),
+                ReverseProxyRule {
+                    id: "rp-2".to_string(),
+                    name: "Dup".to_string(),
+                    ..valid_rule.clone()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(dup_port.validate().is_err());
+
+        let bad_scheme = CaptureSettings {
+            port: 8888,
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                target_base_url: "ftp://127.0.0.1:21/files".to_string(),
+                ..valid_rule.clone()
+            }],
+            ..Default::default()
+        };
+        assert!(bad_scheme.validate().is_err());
+
+        let with_secret = CaptureSettings {
+            port: 8888,
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                target_base_url: "http://admin:secret@127.0.0.1:9000/api".to_string(),
+                ..valid_rule.clone()
+            }],
+            ..Default::default()
+        };
+        assert!(with_secret.validate().is_err());
+
+        let self_loop = CaptureSettings {
+            port: 8888,
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 18080,
+                target_base_url: "http://localhost:18080/api".to_string(),
+                ..valid_rule
+            }],
+            ..Default::default()
+        };
+        assert_eq!(self_loop.validate().unwrap_err().code, "capture.invalid_reverse_proxy");
     }
 }

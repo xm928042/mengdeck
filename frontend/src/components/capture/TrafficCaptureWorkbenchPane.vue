@@ -882,6 +882,8 @@ function outboundRouteLabel(route?: string | null): string {
       return t('capture.inspector.routeBypassTunnel')
     case 'raw_tcp_fallback':
       return t('capture.inspector.routeRawTcpFallback')
+    case 'reverse_proxy':
+      return t('capture.inspector.routeReverseProxy')
     default:
       return route || '—'
   }

@@ -288,6 +288,9 @@ pub struct DebugHttpRequest {
     /// Whether to automatically decompress `gzip`, `deflate`, and `br` responses (defaults to `true`).
     #[serde(default = "default_true")]
     pub auto_decompress: bool,
+    /// Optional HTTP/HTTPS/SOCKS proxy URL used to route this debug request (e.g. MengDeck capture proxy).
+    #[serde(default)]
+    pub proxy_url: Option<String>,
     /// Optional declarative response assertions evaluated after receiving the response.
     #[serde(default)]
     pub assertions: Vec<AssertionSpec>,
@@ -338,6 +341,7 @@ impl Default for DebugHttpRequest {
             max_response_bytes: None,
             insecure_tls: false,
             auto_decompress: true,
+            proxy_url: None,
             assertions: Vec::new(),
             extract_rules: Vec::new(),
             pre_steps: Vec::new(),
@@ -2795,11 +2799,18 @@ impl DesktopHostRuntime {
                 auto_decompress: req.auto_decompress,
             };
 
+            let proxy_override = req
+                .proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let client = RunnerHttpClient::new(
                 Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
                 OutboundCaller::RunnerStep,
             )
             .with_local_mock_port(local_port)
+            .with_proxy_url(proxy_override)
             .with_allow_insecure_tls(true);
 
             let exec_res = if let Some(rx) = cancel_waiter {
@@ -9984,6 +9995,55 @@ service Greeter {
             .expect("reloaded ping");
         assert_eq!(after.body_json, Some(json!({ "stage": "hot-reloaded" })));
 
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn debug_http_request_proxy_url_routes_through_configured_proxy() {
+        let (_temp, runtime) = setup_runtime().await;
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake proxy");
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        let proxy_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = proxy_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or_default().to_string();
+            let _ = seen_tx.send(first_line.clone());
+            let body = serde_json::json!({ "via_proxy": first_line }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let res = runtime
+            .execute_http(DebugHttpRequest {
+                method: "GET".to_string(),
+                url: "http://example.invalid/via-capture-test".to_string(),
+                proxy_url: Some(format!("http://127.0.0.1:{proxy_port}")),
+                timeout_ms: Some(3_000),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("execute_http via proxy_url");
+
+        assert_eq!(res.status, 200);
+        let first_line = tokio::time::timeout(Duration::from_secs(2), seen_rx)
+            .await
+            .expect("proxy received request")
+            .expect("channel open");
+        assert!(
+            first_line.starts_with("GET http://example.invalid/via-capture-test HTTP/1."),
+            "unexpected proxy request line: {first_line}"
+        );
+        proxy_task.abort();
         runtime.shutdown_all().await;
     }
 

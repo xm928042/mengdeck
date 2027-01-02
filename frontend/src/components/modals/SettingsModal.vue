@@ -47,6 +47,7 @@ import type {
   KeyringStatus,
   PkceStartResult,
   PlatformInfo,
+  ReverseProxyRule,
   ServerProfileSummary,
   UpstreamProxyMode,
 } from '../../types/host.ts'
@@ -91,6 +92,7 @@ const whitelistInput = ref('')
 const blacklistInput = ref('')
 const bypassInput = ref('')
 const upstreamBypassInput = ref('')
+const pacWhitelistInput = ref('')
 const detectedUpstream = ref<string | null>(null)
 const upstreamProbeWarning = ref('')
 const upstreamProbeBusy = ref(false)
@@ -287,6 +289,8 @@ function syncCaptureDraft(): void {
     always_bypass_upstream_for_local: capture.settings.always_bypass_upstream_for_local ?? true,
     upstream_bypass_domains: [...(capture.settings.upstream_bypass_domains ?? [])],
     strip_alt_svc_header: capture.settings.strip_alt_svc_header ?? true,
+    pac_whitelist_domains: [...(capture.settings.pac_whitelist_domains ?? [])],
+    reverse_proxy_rules: (capture.settings.reverse_proxy_rules ?? []).map((r) => ({ ...r })),
     hidden_hosts: [...(capture.settings.hidden_hosts ?? [])],
     hidden_apps: [...(capture.settings.hidden_apps ?? [])],
     pinned_bookmarks: [...(capture.settings.pinned_bookmarks ?? [])],
@@ -727,6 +731,16 @@ async function handleSaveCaptureSettings(): Promise<void> {
     throttle_latency_ms: clampInt(captureDraft.value.throttle_latency_ms, 0, 10000, 0),
     throttle_download_kbps: clampInt(captureDraft.value.throttle_download_kbps, 0, 100000, 0),
     throttle_upload_kbps: clampInt(captureDraft.value.throttle_upload_kbps, 0, 100000, 0),
+    pac_whitelist_domains: [...(captureDraft.value.pac_whitelist_domains ?? [])]
+      .map((d) => d.trim())
+      .filter(Boolean),
+    reverse_proxy_rules: (captureDraft.value.reverse_proxy_rules ?? []).map((r) => ({
+      ...r,
+      name: r.name.trim(),
+      listen_host: r.listen_host.trim() || '127.0.0.1',
+      listen_port: Math.round(Number(r.listen_port)),
+      target_base_url: r.target_base_url.trim(),
+    })),
   }
   const ok = await capture.updateSettings(sanitized)
   if (!ok && capture.lastError) {
@@ -831,7 +845,56 @@ async function handleApplyTunCandidate(proxyUrl: string): Promise<void> {
   await handleSaveCaptureSettings()
 }
 
-function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass'): void {
+const dynamicPacUrl = computed(() => {
+  const port = capture.status.running ? capture.status.port : captureDraft.value.port
+  return `http://127.0.0.1:${port}/proxy.pac`
+})
+
+async function handleCopyPacUrl(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(dynamicPacUrl.value)
+    statusMessage.value = t('capture.settings.pacUrlCopied')
+  } catch {
+    errorMessage.value = t('capture.settings.pacUrlCopyFailed')
+  }
+}
+
+function addReverseProxyRule(): void {
+  const current = captureDraft.value.reverse_proxy_rules ?? []
+  const usedPorts = new Set([captureDraft.value.port, ...current.map((r) => r.listen_port)])
+  let candidatePort = 18080
+  while (usedPorts.has(candidatePort) && candidatePort < 65535) {
+    candidatePort += 1
+  }
+  const id = globalThis.crypto?.randomUUID?.() ?? `rp-${Date.now()}-${current.length}`
+  const nextRule: ReverseProxyRule = {
+    id,
+    name: `Proxy ${current.length + 1}`,
+    enabled: false,
+    listen_host: '127.0.0.1',
+    listen_port: candidatePort,
+    target_base_url: 'http://127.0.0.1:8080',
+  }
+  captureDraft.value.reverse_proxy_rules = [...current, nextRule]
+}
+
+function removeReverseProxyRule(id: string): void {
+  captureDraft.value.reverse_proxy_rules = (captureDraft.value.reverse_proxy_rules ?? []).filter(
+    (r) => r.id !== id,
+  )
+}
+
+function isReverseProxyActive(port: number): boolean {
+  return (capture.status.active_reverse_proxy_ports ?? []).includes(port)
+}
+
+function reverseProxyError(id: string): string | undefined {
+  return capture.status.reverse_proxy_errors?.[id]
+}
+
+function addLocalDomain(
+  kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass' | 'pacWhitelist',
+): void {
   const inputRef =
     kind === 'whitelist'
       ? whitelistInput
@@ -839,7 +902,9 @@ function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBy
         ? blacklistInput
         : kind === 'upstreamBypass'
           ? upstreamBypassInput
-          : bypassInput
+          : kind === 'pacWhitelist'
+            ? pacWhitelistInput
+            : bypassInput
   const val = inputRef.value.trim()
   if (!val) return
   const key =
@@ -849,7 +914,9 @@ function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBy
         ? 'decrypt_blacklist'
         : kind === 'upstreamBypass'
           ? 'upstream_bypass_domains'
-          : 'bypass_domains'
+          : kind === 'pacWhitelist'
+            ? 'pac_whitelist_domains'
+            : 'bypass_domains'
   const list = captureDraft.value[key] ?? []
   if (!list.includes(val)) {
     captureDraft.value[key] = [...list, val]
@@ -857,7 +924,10 @@ function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBy
   inputRef.value = ''
 }
 
-function removeLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass', domain: string): void {
+function removeLocalDomain(
+  kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass' | 'pacWhitelist',
+  domain: string,
+): void {
   const key =
     kind === 'whitelist'
       ? 'decrypt_whitelist'
@@ -865,7 +935,9 @@ function removeLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstrea
         ? 'decrypt_blacklist'
         : kind === 'upstreamBypass'
           ? 'upstream_bypass_domains'
-          : 'bypass_domains'
+          : kind === 'pacWhitelist'
+            ? 'pac_whitelist_domains'
+            : 'bypass_domains'
   captureDraft.value[key] = (captureDraft.value[key] ?? []).filter((d) => d !== domain)
 }
 
@@ -1747,6 +1819,43 @@ onBeforeUnmount(() => {
                   <p v-if="upstreamProbeWarning" class="upstream-probe-warn" role="alert">
                     {{ upstreamProbeWarning }}
                   </p>
+
+                  <div class="domain-block">
+                    <div class="domain-head">
+                      <span class="setting-label">{{ t('capture.settings.pacSectionTitle') }}</span>
+                      <button type="button" class="sm-btn sm-btn--sm" @click="handleCopyPacUrl">
+                        <Copy :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.copyPacUrlBtn') }}</span>
+                      </button>
+                    </div>
+                    <code class="sm-mono section-hint break-all">{{ dynamicPacUrl }}</code>
+                    <span class="section-hint">{{ t('capture.settings.pacWhitelistHint') }}</span>
+                    <div class="inline-row">
+                      <input
+                        v-model="pacWhitelistInput"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.domainPlaceholder')"
+                        @keydown.enter.prevent="addLocalDomain('pacWhitelist')"
+                      />
+                      <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('pacWhitelist')">
+                        <Plus :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.addDomainBtn') }}</span>
+                      </button>
+                    </div>
+                    <div class="chip-wrap">
+                      <button
+                        v-for="d in captureDraft.pac_whitelist_domains ?? []"
+                        :key="d"
+                        type="button"
+                        class="scope-chip sm-mono"
+                        @click="removeLocalDomain('pacWhitelist', d)"
+                      >
+                        <span>{{ d }}</span>
+                        <span>×</span>
+                      </button>
+                    </div>
+                  </div>
                 </section>
 
                 <section class="settings-section">
@@ -1842,6 +1951,78 @@ onBeforeUnmount(() => {
                   <div class="setting-row">
                     <span class="setting-label">{{ t('capture.settings.spkiFingerprintLabel') }}</span>
                     <code class="sm-mono section-hint break-all">{{ capture.caInfo?.spki_sha256_base64 || '—' }}</code>
+                  </div>
+                </section>
+
+                <section class="settings-section">
+                  <div class="section-header">
+                    <h3 class="section-title">{{ t('capture.settings.sectionReverseProxy') }}</h3>
+                    <button type="button" class="sm-btn sm-btn--sm" @click="addReverseProxyRule">
+                      <Plus :size="12" aria-hidden="true" />
+                      <span>{{ t('capture.settings.reverseProxyAddBtn') }}</span>
+                    </button>
+                  </div>
+                  <p class="section-hint">{{ t('capture.settings.reverseProxyHint') }}</p>
+                  <p
+                    v-if="!(captureDraft.reverse_proxy_rules ?? []).length"
+                    class="section-hint"
+                  >
+                    {{ t('capture.settings.reverseProxyEmpty') }}
+                  </p>
+                  <div
+                    v-for="rule in captureDraft.reverse_proxy_rules ?? []"
+                    :key="rule.id"
+                    class="domain-block"
+                  >
+                    <div class="inline-row">
+                      <label class="check-row">
+                        <input v-model="rule.enabled" type="checkbox" />
+                        <span>{{ t('capture.settings.reverseProxyEnabledLabel') }}</span>
+                      </label>
+                      <input
+                        v-model="rule.name"
+                        type="text"
+                        class="sm-input grow-input"
+                        :placeholder="t('capture.settings.reverseProxyNamePlaceholder')"
+                      />
+                      <span
+                        v-if="rule.enabled && capture.status.running && isReverseProxyActive(rule.listen_port)"
+                        class="scope-chip sm-mono is-active"
+                      >
+                        {{ t('capture.settings.reverseProxyActiveBadge', { port: rule.listen_port }) }}
+                      </span>
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :aria-label="t('capture.settings.reverseProxyRemoveBtn')"
+                        @click="removeReverseProxyRule(rule.id)"
+                      >
+                        <Trash2 :size="12" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div class="inline-row">
+                      <input
+                        v-model.number="rule.listen_port"
+                        type="number"
+                        min="1024"
+                        max="65535"
+                        class="sm-input sm-mono port-box"
+                        :aria-label="t('capture.settings.reverseProxyPortLabel')"
+                      />
+                      <input
+                        v-model="rule.target_base_url"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.reverseProxyTargetPlaceholder')"
+                      />
+                    </div>
+                    <p
+                      v-if="reverseProxyError(rule.id)"
+                      class="upstream-probe-warn"
+                      role="alert"
+                    >
+                      {{ reverseProxyError(rule.id) }}
+                    </p>
                   </div>
                 </section>
 
