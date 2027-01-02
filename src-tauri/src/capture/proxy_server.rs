@@ -317,11 +317,13 @@ impl ProxyServerHandle {
                                             )
                                         }
                                     });
-                                    let _ = server_http1::Builder::new()
+                                    let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+                                    builder
+                                        .http1()
                                         .preserve_header_case(true)
-                                        .title_case_headers(true)
-                                        .serve_connection(io, service)
-                                        .with_upgrades()
+                                        .title_case_headers(true);
+                                    let _ = builder
+                                        .serve_connection_with_upgrades(io, service)
                                         .await;
                                 });
                             }
@@ -1302,12 +1304,48 @@ async fn handle_tunnel_stream<S>(
                     }
                 };
                 let initial_len = peek_buf.len() as u64;
+                let preview_enabled = ctx_clone.snapshot_settings().capture_raw_tcp_preview;
                 if !peek_buf.is_empty() && upstream_io.write_all(&peek_buf).await.is_err() {
                     return;
                 }
-                let copied =
-                    tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
-                let (req_bytes, resp_bytes) = copied.unwrap_or((0, 0));
+                const RAW_TCP_PREVIEW_LIMIT: usize = 64 * 1024;
+                let (req_bytes, resp_bytes, req_preview_raw, resp_preview_raw) = if preview_enabled {
+                    let mut req_pre = Vec::with_capacity(peek_buf.len().min(RAW_TCP_PREVIEW_LIMIT));
+                    let take_init = peek_buf.len().min(RAW_TCP_PREVIEW_LIMIT);
+                    req_pre.extend_from_slice(&peek_buf[..take_init]);
+                    let rem_req = RAW_TCP_PREVIEW_LIMIT.saturating_sub(req_pre.len());
+                    let (rb, sb, mut tail_req, resp_pre) = copy_bidirectional_with_preview(
+                        client_io,
+                        upstream_io,
+                        rem_req,
+                        RAW_TCP_PREVIEW_LIMIT,
+                    )
+                    .await;
+                    if !tail_req.is_empty() {
+                        req_pre.append(&mut tail_req);
+                    }
+                    (rb, sb, req_pre, resp_pre)
+                } else {
+                    let copied =
+                        tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                    let (rb, sb) = copied.unwrap_or((0, 0));
+                    (rb, sb, Vec::new(), Vec::new())
+                };
+                let total_req_bytes = req_bytes.saturating_add(initial_len);
+                let req_truncated = preview_enabled && total_req_bytes > RAW_TCP_PREVIEW_LIMIT as u64;
+                let resp_truncated = preview_enabled && resp_bytes > RAW_TCP_PREVIEW_LIMIT as u64;
+                let request_body_is_base64 = preview_enabled && !req_preview_raw.is_empty();
+                let response_body_is_base64 = preview_enabled && !resp_preview_raw.is_empty();
+                let request_body_preview = if request_body_is_base64 {
+                    BASE64_STD.encode(&req_preview_raw)
+                } else {
+                    String::new()
+                };
+                let response_body_preview = if response_body_is_base64 {
+                    BASE64_STD.encode(&resp_preview_raw)
+                } else {
+                    String::new()
+                };
                 let resolved_app = conn_app.get().await;
                 let total_ms = started.elapsed().as_secs_f64() * 1000.0;
                 ctx_clone.emit_record(CaptureEntryRecord {
@@ -1328,12 +1366,12 @@ async fn handle_tunnel_stream<S>(
                             is_replay: false,
                             intercepted_phase: None,
                             error_code: None,
-                            request_size: req_bytes.saturating_add(initial_len),
+                            request_size: total_req_bytes,
                             response_size: resp_bytes,
                             duration_ms: total_ms,
                             started_at_ms,
-                            req_truncated: false,
-                            resp_truncated: false,
+                            req_truncated,
+                            resp_truncated,
                             is_binary: true,
                             matched_rule: None,
                             ws_frame_count: 0,
@@ -1358,15 +1396,15 @@ async fn handle_tunnel_stream<S>(
                         },
                         request_headers: BTreeMap::new(),
                         response_headers: BTreeMap::new(),
-                        request_body_preview: String::new(),
-                        response_body_preview: String::new(),
-                        request_body_is_base64: false,
-                        response_body_is_base64: false,
+                        request_body_preview,
+                        response_body_preview,
+                        request_body_is_base64,
+                        response_body_is_base64,
                         error_message: None,
                         ws_frames: Vec::new(),
                     },
-                    request_body_blob: Vec::new(),
-                    response_body_blob: Vec::new(),
+                    request_body_blob: req_preview_raw,
+                    response_body_blob: resp_preview_raw,
                 });
                 return;
             }
@@ -1687,6 +1725,7 @@ async fn handle_http_forward(
     let settings = ctx.snapshot_settings();
     let own_port = ctx.bound_port.load(Ordering::Relaxed) as u16;
     let is_reverse_proxy = reverse_target.is_some();
+    let inbound_is_h2 = req.version() == Version::HTTP_2;
 
     let mut method = req.method().clone();
     let orig_req_headers = req.headers().clone();
@@ -2850,12 +2889,20 @@ async fn handle_http_forward(
             }
         }
     } else {
-        match send_hyper_http1(TokioIo::new(tcp_stream), out_req).await {
+        let (send_res, proto_label) = if inbound_is_h2 && upstream_proxy.is_none() {
+            match convert_request_to_h2(out_req, &scheme, &host, port, default_port) {
+                Ok(h2_req) => (send_hyper_http2(TokioIo::new(tcp_stream), h2_req).await, "HTTP/2 (h2c)"),
+                Err(msg) => (Err(msg), "HTTP/2 (h2c)"),
+            }
+        } else {
+            (send_hyper_http1(TokioIo::new(tcp_stream), out_req).await, "HTTP/1.1")
+        };
+        match send_res {
             Ok(r) => {
                 if upstream_proxy.is_some() {
                     ctx.report_upstream_proxy_error(None);
                 }
-                (r, 0.0, "HTTP/1.1".to_string())
+                (r, 0.0, proto_label.to_string())
             }
             Err(msg) => {
                 let code = if upstream_proxy.is_some() {
@@ -4125,6 +4172,79 @@ async fn sniff_connect_payload<S: AsyncReadExt + Unpin>(
         }
     }
     Ok(classify_connect_prefix(buf).unwrap_or(ConnectPayloadKind::RawTcp))
+}
+
+async fn copy_bidirectional_with_preview<A, B>(
+    a: A,
+    b: B,
+    max_a_to_b_preview: usize,
+    max_b_to_a_preview: usize,
+) -> (u64, u64, Vec<u8>, Vec<u8>)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+
+    let copy_one = |mut r: tokio::io::ReadHalf<A>,
+                    mut w: tokio::io::WriteHalf<B>,
+                    limit: usize| async move {
+        let mut total = 0u64;
+        let mut preview = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = w.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    total = total.saturating_add(n as u64);
+                    if preview.len() < limit {
+                        let take = n.min(limit - preview.len());
+                        preview.extend_from_slice(&buf[..take]);
+                    }
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        (total, preview)
+    };
+    let copy_rev = |mut r: tokio::io::ReadHalf<B>,
+                    mut w: tokio::io::WriteHalf<A>,
+                    limit: usize| async move {
+        let mut total = 0u64;
+        let mut preview = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = w.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    total = total.saturating_add(n as u64);
+                    if preview.len() < limit {
+                        let take = n.min(limit - preview.len());
+                        preview.extend_from_slice(&buf[..take]);
+                    }
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        (total, preview)
+    };
+
+    let ((a_bytes, a_pre), (b_bytes, b_pre)) = tokio::join!(
+        copy_one(ar, bw, max_a_to_b_preview),
+        copy_rev(br, aw, max_b_to_a_preview)
+    );
+    (a_bytes, b_bytes, a_pre, b_pre)
 }
 
 async fn send_hyper_http2<S>(
@@ -6794,5 +6914,175 @@ mod tests {
 
         rp.stop().await;
         origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn plaintext_h2c_proxy_and_reverse_proxy_capture_grpc_trailers() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                        trailers.insert("grpc-message", HeaderValue::from_static("ok-h2c"));
+                        let frame_body = Full::new(Bytes::from_static(b"\x00\x00\x00\x00\x02\x08\x01"))
+                            .with_trailers(async move { Some(Ok::<_, Infallible>(trailers)) })
+                            .map_err(|never| match never {})
+                            .boxed();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/grpc")
+                                .body(frame_body)
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let (ctx, mut rx) = make_test_shared_context();
+        let proxy = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = proxy.port();
+
+        // 1. Forward proxy plaintext h2c request.
+        let c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req1 = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{origin_port}/demo.Greeter/SayHello"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(full_box_body(Bytes::from_static(b"\x00\x00\x00\x00\x02\x08\x2a")))
+            .unwrap();
+        let resp1 = send_hyper_http2(TokioIo::new(c1), req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let collected1 = resp1.into_body().collect().await.unwrap();
+        let trailers1 = collected1.trailers().expect("h2c grpc trailers preserved");
+        assert_eq!(trailers1.get("grpc-status").and_then(|v| v.to_str().ok()), Some("0"));
+        let rec1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec1.detail.protocol, "HTTP/2 (h2c)");
+        assert_eq!(rec1.detail.response_headers.get("grpc-status").map(String::as_str), Some("0"));
+
+        // 2. Reverse proxy plaintext h2c request.
+        let rule = ReverseProxyRule {
+            id: "rp-h2c".to_string(),
+            name: "GrpcH2c".to_string(),
+            enabled: true,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: 0,
+            target_base_url: format!("http://127.0.0.1:{origin_port}"),
+            listen_tls: false,
+            tls_host: None,
+        };
+        let rp = ReverseProxyServerHandle::start(&rule, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let c2 = TcpStream::connect(("127.0.0.1", rp.port())).await.unwrap();
+        let req2 = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{}/demo.Greeter/SayHello", rp.port()))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(full_box_body(Bytes::from_static(b"\x00\x00\x00\x00\x00")))
+            .unwrap();
+        let resp2 = send_hyper_http2(TokioIo::new(c2), req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let collected2 = resp2.into_body().collect().await.unwrap();
+        assert_eq!(
+            collected2.trailers().and_then(|t| t.get("grpc-message")).and_then(|v| v.to_str().ok()),
+            Some("ok-h2c")
+        );
+        let rec2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec2.detail.protocol, "HTTP/2 (h2c)");
+        assert_eq!(rec2.detail.summary.outbound_route.as_deref(), Some("reverse_proxy"));
+
+        rp.stop().await;
+        proxy.stop().await;
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn raw_tcp_fallback_captures_64kb_preview_when_enabled() {
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        *ctx.ca_trust_state.write().unwrap() = CaTrustState::Trusted;
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.https_decrypt_mode = HttpsDecryptMode::All;
+            s.always_bypass_upstream_for_local = true;
+            s.capture_raw_tcp_preview = true;
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // Send 70 KiB client->server and 70 KiB server->client to verify full forwarding + 64 KiB cap.
+        let payload_len = 70 * 1024usize;
+        let client_payload = vec![b'A'; payload_len];
+        let server_payload = vec![b'B'; payload_len];
+        let server_payload_clone = server_payload.clone();
+
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_port = raw_listener.local_addr().unwrap().port();
+        let (got_len_tx, got_len_rx) = tokio::sync::oneshot::channel::<usize>();
+        tokio::spawn(async move {
+            let (mut s, _) = raw_listener.accept().await.unwrap();
+            let mut received = vec![0u8; payload_len];
+            s.read_exact(&mut received).await.unwrap();
+            let _ = got_len_tx.send(received.len());
+            s.write_all(&server_payload_clone).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{raw_port} HTTP/1.1\r\nHost: 127.0.0.1:{raw_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (head, _) = read_http_response_head(&mut client).await.unwrap();
+        assert_eq!(parse_raw_response_head(&head).0, StatusCode::OK);
+        client.write_all(&client_payload).await.unwrap();
+        let mut resp_all = Vec::new();
+        client.read_to_end(&mut resp_all).await.unwrap();
+        drop(client);
+
+        assert_eq!(got_len_rx.await.unwrap(), payload_len);
+        assert_eq!(resp_all.len(), payload_len);
+
+        let rec = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.detail.summary.outbound_route.as_deref(), Some("raw_tcp_fallback"));
+        assert!(rec.detail.summary.req_truncated);
+        assert!(rec.detail.summary.resp_truncated);
+        assert!(rec.detail.request_body_is_base64);
+        assert!(rec.detail.response_body_is_base64);
+        assert_eq!(rec.request_body_blob.len(), 64 * 1024);
+        assert_eq!(rec.response_body_blob.len(), 64 * 1024);
+        assert!(rec.request_body_blob.iter().all(|&b| b == b'A'));
+        assert!(rec.response_body_blob.iter().all(|&b| b == b'B'));
+
+        server.stop().await;
     }
 }

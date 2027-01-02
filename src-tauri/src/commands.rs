@@ -1839,6 +1839,57 @@ pub async fn capture_get_entry_detail(
 }
 
 #[tauri::command]
+pub async fn capture_decode_grpc_entry(
+    capture: State<'_, CaptureManager>,
+    runtime: State<'_, DesktopHostRuntime>,
+    entry_id: String,
+    workspace_id: Option<String>,
+) -> Result<crate::capture::proto_decode::CaptureGrpcDecodeResult, DesktopHostError> {
+    let record = capture
+        .get_entry_record(&entry_id)
+        .await?
+        .ok_or_else(|| {
+            DesktopHostError::new(
+                "capture.entry_not_found",
+                format!("未找到抓包记录：{entry_id}"),
+                format!("Captured entry not found: {entry_id}"),
+            )
+        })?;
+    let proto_sources = if let Some(ws_id) = workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        runtime.get_workspace_proto_sources(ws_id).await.ok()
+    } else {
+        None
+    };
+    let req_headers = record.detail.request_headers.clone();
+    let resp_headers = record.detail.response_headers.clone();
+    let req_blob = record.request_body_blob;
+    let resp_blob = record.response_body_blob;
+    let path = record.detail.summary.path;
+    tokio::task::spawn_blocking(move || {
+        crate::capture::proto_decode::decode_grpc_entry_payload(
+            entry_id,
+            &path,
+            &req_headers,
+            &resp_headers,
+            &req_blob,
+            &resp_blob,
+            proto_sources.as_ref(),
+        )
+    })
+    .await
+    .map_err(|err| {
+        DesktopHostError::internal(
+            format!("gRPC 解码任务异常中断：{err}"),
+            format!("gRPC decode task failed: {err}"),
+        )
+    })
+}
+
+#[tauri::command]
 pub async fn capture_delete_entries(
     capture: State<'_, CaptureManager>,
     ids: Vec<String>,

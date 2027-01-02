@@ -230,6 +230,8 @@ pub struct CaptureSettings {
     pub reverse_proxy_rules: Vec<ReverseProxyRule>,
     #[serde(default = "default_true")]
     pub strip_alt_svc_header: bool,
+    #[serde(default)]
+    pub capture_raw_tcp_preview: bool,
     pub allow_insecure_upstream: bool,
     #[serde(default = "default_true")]
     pub auto_bypass_https_when_ca_untrusted: bool,
@@ -305,6 +307,7 @@ impl Default for CaptureSettings {
             pac_whitelist_domains: Vec::new(),
             reverse_proxy_rules: Vec::new(),
             strip_alt_svc_header: true,
+            capture_raw_tcp_preview: false,
             allow_insecure_upstream: false,
             auto_bypass_https_when_ca_untrusted: true,
             breakpoint_timeout_secs: DEFAULT_BREAKPOINT_TIMEOUT_SECS,

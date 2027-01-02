@@ -7,6 +7,7 @@ pub mod capture_store;
 pub mod manager;
 pub mod mihomo;
 pub mod mitm_ca;
+pub mod proto_decode;
 pub mod proxy_server;
 pub mod replay;
 pub mod rewrite;

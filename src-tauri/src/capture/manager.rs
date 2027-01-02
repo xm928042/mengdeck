@@ -1858,6 +1858,13 @@ impl CaptureManager {
         self.inner.store.get_entry_detail(id).await
     }
 
+    pub async fn get_entry_record(
+        &self,
+        id: &str,
+    ) -> Result<Option<CaptureEntryRecord>, DesktopHostError> {
+        self.inner.store.get_entry_record(id).await
+    }
+
     async fn flush_ingest(&self, drop_pending_ipc: bool) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self

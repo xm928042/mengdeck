@@ -305,6 +305,7 @@ function syncCaptureDraft(): void {
     always_bypass_upstream_for_local: capture.settings.always_bypass_upstream_for_local ?? true,
     upstream_bypass_domains: [...(capture.settings.upstream_bypass_domains ?? [])],
     strip_alt_svc_header: capture.settings.strip_alt_svc_header ?? true,
+    capture_raw_tcp_preview: capture.settings.capture_raw_tcp_preview ?? false,
     pac_whitelist_domains: [...(capture.settings.pac_whitelist_domains ?? [])],
     takeover_system_socks_proxy: capture.settings.takeover_system_socks_proxy ?? false,
     upstream_routing_rules: (capture.settings.upstream_routing_rules ?? []).map((r) => ({
@@ -2213,6 +2214,11 @@ onBeforeUnmount(() => {
                   <label class="check-row">
                     <input v-model="captureDraft.strip_alt_svc_header" type="checkbox" />
                     <span>{{ t('capture.settings.stripAltSvcLabel') }}</span>
+                  </label>
+
+                  <label class="check-row">
+                    <input v-model="captureDraft.capture_raw_tcp_preview" type="checkbox" />
+                    <span>{{ t('capture.settings.captureRawTcpPreviewLabel') }}</span>
                   </label>
 
                   <label class="check-row">

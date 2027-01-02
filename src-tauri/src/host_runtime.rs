@@ -3722,6 +3722,15 @@ impl DesktopHostRuntime {
         result.map_err(|err| scrub_host_error_secrets(err, &secrets))
     }
 
+    /// Returns raw `.proto` source files loaded for the workspace (empty if none exist).
+    pub async fn get_workspace_proto_sources(
+        &self,
+        workspace_id: &str,
+    ) -> Result<BTreeMap<String, String>, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        Ok(state.load_result.proto_sources.clone())
+    }
+
     /// Compiles the workspace's `.proto` files and returns sorted service/method introspection metadata.
     pub async fn inspect_proto_services(
         &self,

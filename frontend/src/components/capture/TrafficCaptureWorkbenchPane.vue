@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
@@ -132,6 +132,12 @@ import {
 } from '../../utils/contextMenu.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import {
+  isGrpcOrProtobufCapture,
+  parseGraphQlCapture,
+  parseSseStream,
+} from '../../utils/captureProtocolInspectors.ts'
+import type { CaptureGrpcDecodeResult } from '../../types/host.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 import { httpMethodTone, type SmSelectOption } from '../../utils/selectMenu.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
@@ -145,7 +151,7 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const requests = useRequestsStore()
 
-type InspectorTab = 'overview' | 'request' | 'response' | 'ws' | 'diff'
+type InspectorTab = 'overview' | 'request' | 'response' | 'ws' | 'sse' | 'graphql' | 'grpc' | 'diff'
 type SubTab = 'headers' | 'query' | 'cookies' | 'body'
 type BodyView = 'pretty' | 'raw' | 'hex' | 'image'
 
@@ -898,6 +904,62 @@ const showWsTab = computed<boolean>(
     activeDetail.value?.summary.scheme === 'wss',
 )
 
+const sseAnalysis = computed(() => {
+  const d = activeDetail.value
+  if (!d || d.response_body_is_base64) return null
+  const res = parseSseStream(d.response_body_preview || '', d.response_headers)
+  return res.isSse && res.events.length > 0 ? res : null
+})
+const showSseTab = computed<boolean>(() => sseAnalysis.value !== null)
+
+const graphqlAnalysis = computed(() => {
+  const d = activeDetail.value
+  if (!d || d.request_body_is_base64) return null
+  return parseGraphQlCapture(
+    d.summary.method,
+    d.summary.query_string || '',
+    d.request_headers,
+    d.request_body_preview || '',
+    d.response_body_is_base64 ? '' : d.response_body_preview || '',
+  )
+})
+const showGraphqlTab = computed<boolean>(() => graphqlAnalysis.value !== null)
+
+const showGrpcTab = computed<boolean>(() => isGrpcOrProtobufCapture(activeDetail.value))
+const grpcDecodeResult = shallowRef<CaptureGrpcDecodeResult | null>(null)
+const grpcDecodeLoading = ref(false)
+const grpcDecodeError = ref('')
+let grpcDecodeSeq = 0
+
+function formatJsonUnknown(val: unknown): string {
+  return JSON.stringify(val, null, 2)
+}
+
+async function loadGrpcDecodeIfNeeded(): Promise<void> {
+  const d = activeDetail.value
+  if (!d || inspectorTab.value !== 'grpc' || !showGrpcTab.value) return
+  if (grpcDecodeResult.value?.entry_id === d.summary.id) return
+  const seq = ++grpcDecodeSeq
+  grpcDecodeLoading.value = true
+  grpcDecodeError.value = ''
+  try {
+    const res = await capture.decodeGrpcEntry(d.summary.id, workspace.activeWorkspaceId)
+    if (seq !== grpcDecodeSeq) return
+    if (!res) {
+      grpcDecodeResult.value = null
+      grpcDecodeError.value = capture.lastError
+        ? formatHostError(capture.lastError, workbench.locale)
+        : t('capture.inspector.grpcDecodeFailed')
+      return
+    }
+    grpcDecodeResult.value = res
+  } finally {
+    if (seq === grpcDecodeSeq) {
+      grpcDecodeLoading.value = false
+    }
+  }
+}
+
 const caBadgeLabel = computed(() => {
   const s = capture.status.ca_trust_state
   if (s === 'trusted') return t('capture.toolbar.caBadgeTrusted')
@@ -1019,6 +1081,38 @@ watch(showWsTab, (visible) => {
     inspectorTab.value = 'overview'
   }
 })
+watch(showSseTab, (visible) => {
+  if (!visible && inspectorTab.value === 'sse') {
+    inspectorTab.value = 'overview'
+  }
+})
+watch(showGraphqlTab, (visible) => {
+  if (!visible && inspectorTab.value === 'graphql') {
+    inspectorTab.value = 'overview'
+  }
+})
+watch(showGrpcTab, (visible) => {
+  if (!visible && inspectorTab.value === 'grpc') {
+    inspectorTab.value = 'overview'
+  }
+})
+watch(
+  [() => activeDetail.value?.summary.id ?? null, inspectorTab, () => workspace.activeWorkspaceId],
+  ([entryId], [prevEntryId]) => {
+    if (entryId !== prevEntryId) {
+      grpcDecodeResult.value = null
+      grpcDecodeError.value = ''
+      const d = activeDetail.value
+      if (d?.summary.outbound_route === 'raw_tcp_fallback') {
+        if (d.request_body_is_base64) reqBodyView.value = 'hex'
+        if (d.response_body_is_base64) respBodyView.value = 'hex'
+      }
+    }
+    if (inspectorTab.value === 'grpc' && showGrpcTab.value) {
+      void loadGrpcDecodeIfNeeded()
+    }
+  },
+)
 
 function parseCookiesFromHeaders(headers: Record<string, string>, targetKey: string): Array<[string, string]> {
   const raw = Object.entries(headers).find(([k]) => k.toLowerCase() === targetKey)?.[1]
@@ -4464,6 +4558,36 @@ onBeforeUnmount(() => {
             >
               {{ t('capture.inspector.tabWsFrames') }} ({{ activeWsFrames.length }})
             </button>
+            <button
+              v-if="showSseTab"
+              type="button"
+              role="tab"
+              class="insp-tab"
+              :class="{ 'is-active': inspectorTab === 'sse' }"
+              @click="inspectorTab = 'sse'"
+            >
+              {{ t('capture.inspector.tabSse') }}
+            </button>
+            <button
+              v-if="showGraphqlTab"
+              type="button"
+              role="tab"
+              class="insp-tab"
+              :class="{ 'is-active': inspectorTab === 'graphql' }"
+              @click="inspectorTab = 'graphql'"
+            >
+              {{ t('capture.inspector.tabGraphql') }}
+            </button>
+            <button
+              v-if="showGrpcTab"
+              type="button"
+              role="tab"
+              class="insp-tab"
+              :class="{ 'is-active': inspectorTab === 'grpc' }"
+              @click="inspectorTab = 'grpc'"
+            >
+              {{ t('capture.inspector.tabGrpc') }}
+            </button>
             <button type="button" role="tab" class="insp-tab" :class="{ 'is-active': inspectorTab === 'diff' }" @click="inspectorTab = 'diff'">
               {{ t('capture.inspector.tabDiff') }}
             </button>
@@ -4722,6 +4846,160 @@ onBeforeUnmount(() => {
                   <span>{{ formatBytesCompact(frame.size_bytes) }}</span>
                   <span>{{ formatStartTime(frame.timestamp_ms) }}</span>
                   <span class="ws-payload truncate" :title="frame.payload_preview">{{ frame.payload_preview || '—' }}</span>
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="inspectorTab === 'sse'">
+              <div v-if="!sseAnalysis" class="insp-empty">
+                {{ t('capture.inspector.sseEmpty') }}
+              </div>
+              <div v-else class="proto-insp-stack">
+                <div class="proto-summary-bar">
+                  <span class="proto-pill">{{ t('capture.inspector.sseEventsCount', { count: sseAnalysis.events.length }) }}</span>
+                  <span class="proto-pill sm-mono">{{ t('capture.inspector.sseTtftLabel') }}: {{ formatDurationMs(activeDetail.timing.ttfb_ms) }}</span>
+                  <span v-if="sseAnalysis.truncatedCount > 0" class="proto-pill proto-pill--warn">
+                    {{ t('capture.inspector.sseTruncatedHint', { count: sseAnalysis.truncatedCount }) }}
+                  </span>
+                </div>
+                <div v-if="sseAnalysis.llm" class="proto-card">
+                  <div class="proto-card-head">
+                    <strong>{{ t('capture.inspector.sseLlmTitle') }}</strong>
+                    <span class="proto-pill sm-mono">{{ sseAnalysis.llm.provider }}</span>
+                    <span v-if="sseAnalysis.llm.model" class="proto-pill sm-mono">{{ sseAnalysis.llm.model }}</span>
+                    <span v-if="sseAnalysis.llm.totalTokens !== null" class="proto-pill sm-mono">
+                      {{ t('capture.inspector.sseLlmTokensLabel') }}: {{ sseAnalysis.llm.promptTokens ?? 0 }} / {{ sseAnalysis.llm.completionTokens ?? 0 }} / {{ sseAnalysis.llm.totalTokens }}
+                    </span>
+                    <button
+                      v-if="sseAnalysis.llm.assembledText"
+                      type="button"
+                      class="sm-btn sm-btn--ghost sm-btn--sm copy-btn"
+                      @click="copyText(sseAnalysis.llm.assembledText, 'capture.toast.bodyCopied')"
+                    >
+                      <Copy :size="11" />
+                      <span>{{ t('capture.inspector.copyBody') }}</span>
+                    </button>
+                  </div>
+                  <template v-if="sseAnalysis.llm.assembledReasoning">
+                    <div class="proto-subhead">{{ t('capture.inspector.sseLlmReasoningLabel') }}</div>
+                    <pre class="code-pre sm-mono proto-pre">{{ sseAnalysis.llm.assembledReasoning }}</pre>
+                  </template>
+                  <template v-if="sseAnalysis.llm.assembledText">
+                    <div class="proto-subhead">{{ t('capture.inspector.sseLlmTextLabel') }}</div>
+                    <pre class="code-pre proto-pre">{{ sseAnalysis.llm.assembledText }}</pre>
+                  </template>
+                  <template v-if="sseAnalysis.llm.toolCalls.length > 0">
+                    <div class="proto-subhead">{{ t('capture.inspector.sseLlmToolCallsLabel') }}</div>
+                    <pre class="code-pre sm-mono proto-pre">{{ JSON.stringify(sseAnalysis.llm.toolCalls, null, 2) }}</pre>
+                  </template>
+                </div>
+                <div class="proto-events-list">
+                  <div v-for="ev in sseAnalysis.events" :key="ev.seq" class="proto-event-row sm-mono">
+                    <div class="proto-event-meta">
+                      <span>#{{ ev.seq }}</span>
+                      <span class="proto-pill">{{ ev.event }}</span>
+                      <span v-if="ev.id">id={{ ev.id }}</span>
+                    </div>
+                    <pre class="proto-event-data">{{ ev.jsonData ? JSON.stringify(ev.jsonData, null, 2) : ev.data }}</pre>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="inspectorTab === 'graphql'">
+              <div v-if="graphqlAnalysis" class="proto-insp-stack">
+                <div class="proto-summary-bar">
+                  <span class="proto-pill sm-mono">{{ graphqlAnalysis.operationType.toUpperCase() }}</span>
+                  <span v-if="graphqlAnalysis.operationName" class="proto-pill sm-mono">
+                    {{ t('capture.inspector.gqlOperationLabel') }}: {{ graphqlAnalysis.operationName }}
+                  </span>
+                  <span v-if="graphqlAnalysis.responseErrorsCount > 0" class="proto-pill proto-pill--warn">
+                    {{ t('capture.inspector.gqlErrorsBadge', { count: graphqlAnalysis.responseErrorsCount }) }}
+                  </span>
+                </div>
+                <div class="proto-card">
+                  <div class="proto-card-head">
+                    <strong>{{ t('capture.inspector.gqlQueryLabel') }}</strong>
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--ghost sm-btn--sm copy-btn"
+                      @click="copyText(graphqlAnalysis.query, 'capture.toast.bodyCopied')"
+                    >
+                      <Copy :size="11" />
+                      <span>{{ t('capture.inspector.copyBody') }}</span>
+                    </button>
+                  </div>
+                  <pre class="code-pre sm-mono proto-pre">{{ graphqlAnalysis.query }}</pre>
+                </div>
+                <div v-if="graphqlAnalysis.variablesJson" class="proto-card">
+                  <div class="proto-card-head">
+                    <strong>{{ t('capture.inspector.gqlVariablesLabel') }}</strong>
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--ghost sm-btn--sm copy-btn"
+                      @click="copyText(graphqlAnalysis.variablesJson, 'capture.toast.bodyCopied')"
+                    >
+                      <Copy :size="11" />
+                      <span>{{ t('capture.inspector.copyBody') }}</span>
+                    </button>
+                  </div>
+                  <pre class="code-pre sm-mono proto-pre">{{ graphqlAnalysis.variablesJson }}</pre>
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="inspectorTab === 'grpc'">
+              <div v-if="grpcDecodeLoading" class="insp-empty">{{ t('capture.inspector.grpcLoading') }}</div>
+              <div v-else-if="grpcDecodeError" class="sm-alert sm-alert--warning">{{ grpcDecodeError }}</div>
+              <div v-else-if="grpcDecodeResult" class="proto-insp-stack">
+                <div class="proto-summary-bar">
+                  <span class="proto-pill">
+                    {{ grpcDecodeResult.mode === 'schema' ? t('capture.inspector.grpcModeSchema') : t('capture.inspector.grpcModeBlackbox') }}
+                  </span>
+                  <span v-if="grpcDecodeResult.service_name" class="proto-pill sm-mono">
+                    /{{ grpcDecodeResult.service_name }}/{{ grpcDecodeResult.method_name }}
+                  </span>
+                  <span v-if="grpcDecodeResult.grpc_status !== null" class="proto-pill sm-mono">
+                    grpc-status: {{ grpcDecodeResult.grpc_status }}
+                  </span>
+                  <span v-if="grpcDecodeResult.grpc_message" class="proto-pill sm-mono">
+                    {{ grpcDecodeResult.grpc_message }}
+                  </span>
+                </div>
+                <div v-if="grpcDecodeResult.notice" class="sm-alert sm-alert--warning">
+                  <span>{{ grpcDecodeResult.notice }}</span>
+                </div>
+                <div class="proto-card">
+                  <div class="proto-card-head">
+                    <strong>{{ t('capture.inspector.grpcReqFrames') }} ({{ grpcDecodeResult.request_frames.length }})</strong>
+                  </div>
+                  <div v-if="grpcDecodeResult.request_frames.length === 0" class="insp-empty">
+                    {{ t('capture.inspector.grpcEmptyFrames') }}
+                  </div>
+                  <div v-for="fr in grpcDecodeResult.request_frames" :key="`req-${fr.index}`" class="proto-event-row sm-mono">
+                    <div class="proto-event-meta">
+                      <span>#{{ fr.index + 1 }} · {{ formatBytesCompact(fr.byte_len) }}</span>
+                      <span v-if="fr.compressed" class="proto-pill">{{ t('capture.inspector.grpcCompressedBadge') }}</span>
+                      <span v-if="fr.decode_error" class="proto-pill proto-pill--warn">{{ fr.decode_error }}</span>
+                    </div>
+                    <pre class="proto-event-data">{{ formatJsonUnknown(fr.json) }}</pre>
+                  </div>
+                </div>
+                <div class="proto-card">
+                  <div class="proto-card-head">
+                    <strong>{{ t('capture.inspector.grpcRespFrames') }} ({{ grpcDecodeResult.response_frames.length }})</strong>
+                  </div>
+                  <div v-if="grpcDecodeResult.response_frames.length === 0" class="insp-empty">
+                    {{ t('capture.inspector.grpcEmptyFrames') }}
+                  </div>
+                  <div v-for="fr in grpcDecodeResult.response_frames" :key="`resp-${fr.index}`" class="proto-event-row sm-mono">
+                    <div class="proto-event-meta">
+                      <span>#{{ fr.index + 1 }} · {{ formatBytesCompact(fr.byte_len) }}</span>
+                      <span v-if="fr.compressed" class="proto-pill">{{ t('capture.inspector.grpcCompressedBadge') }}</span>
+                      <span v-if="fr.decode_error" class="proto-pill proto-pill--warn">{{ fr.decode_error }}</span>
+                    </div>
+                    <pre class="proto-event-data">{{ formatJsonUnknown(fr.json) }}</pre>
+                  </div>
                 </div>
               </div>
             </template>
@@ -7472,6 +7750,99 @@ onBeforeUnmount(() => {
   color: var(--sm-warning-dot);
 }
 
+.proto-insp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.proto-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.proto-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--sm-wb-border-subtle);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-regular);
+}
+
+.proto-pill--warn {
+  border-color: var(--sm-warning-border);
+  background: var(--sm-warning-soft);
+  color: var(--sm-warning);
+}
+
+.proto-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--sm-wb-border-subtle);
+  border-radius: 6px;
+  background: var(--sm-wb-panel);
+}
+
+.proto-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.proto-subhead {
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+}
+
+.proto-pre {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.proto-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proto-event-row {
+  padding: 6px 8px;
+  border: 1px solid var(--sm-wb-border-subtle);
+  border-radius: 5px;
+  background: var(--sm-wb-bg);
+}
+
+.proto-event-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.proto-event-data {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
 @container capture-shell (max-width: 880px) {
   .cap-main,
   .cap-main.is-tree-hidden,
@@ -7607,6 +7978,99 @@ onBeforeUnmount(() => {
 .col-resizer:hover::after,
 .col-resizer.is-dragging::after {
   background: var(--sm-primary);
+}
+
+.proto-insp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.proto-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.proto-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--sm-wb-border-subtle);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-regular);
+}
+
+.proto-pill--warn {
+  border-color: var(--sm-warning-border);
+  background: var(--sm-warning-soft);
+  color: var(--sm-warning);
+}
+
+.proto-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--sm-wb-border-subtle);
+  border-radius: 6px;
+  background: var(--sm-wb-panel);
+}
+
+.proto-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.proto-subhead {
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+}
+
+.proto-pre {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.proto-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proto-event-row {
+  padding: 6px 8px;
+  border: 1px solid var(--sm-wb-border-subtle);
+  border-radius: 5px;
+  background: var(--sm-wb-bg);
+}
+
+.proto-event-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.proto-event-data {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
 }
 
 @container capture-shell (max-width: 880px) {

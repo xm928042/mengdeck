@@ -39,6 +39,7 @@ import {
   type CaptureBreakpointRule,
   type CaptureEntryDetail,
   type CaptureEntrySummary,
+  type CaptureGrpcDecodeResult,
   type CaptureLanInfo,
   type CaptureListFilter,
   type CaptureRewriteRule,
@@ -291,6 +292,7 @@ export const HOST_IPC_COMMANDS = {
   captureResumeAllIntercepts: 'capture_resume_all_intercepts',
   captureListEntries: 'capture_list_entries',
   captureGetEntryDetail: 'capture_get_entry_detail',
+  captureDecodeGrpcEntry: 'capture_decode_grpc_entry',
   captureDeleteEntries: 'capture_delete_entries',
   captureDeleteEntriesByHost: 'capture_delete_entries_by_host',
   captureDeleteEntriesByApp: 'capture_delete_entries_by_app',
@@ -1627,6 +1629,7 @@ export function createBrowserDemoTransport(): HostTransport {
     always_bypass_upstream_for_local: true,
     upstream_bypass_domains: [],
     strip_alt_svc_header: true,
+    capture_raw_tcp_preview: false,
     pac_whitelist_domains: [],
     reverse_proxy_rules: [],
     mihomo_controller_enabled: false,
@@ -4025,6 +4028,22 @@ export function createBrowserDemoTransport(): HostTransport {
         const id = String(args.id ?? '')
         return demoCaptureEntries.find((d) => d.summary.id === id) ?? null
       }
+      case HOST_IPC_COMMANDS.captureDecodeGrpcEntry: {
+        return {
+          entry_id: String(args.entryId ?? ''),
+          mode: 'wire_blackbox',
+          service_name: null,
+          method_name: null,
+          input_type: null,
+          output_type: null,
+          grpc_status: null,
+          grpc_message: null,
+          grpc_encoding: null,
+          request_frames: [],
+          response_frames: [],
+          notice: 'Demo mode does not decode binary gRPC frames',
+        } satisfies CaptureGrpcDecodeResult
+      }
       case HOST_IPC_COMMANDS.captureDeleteEntries: {
         const ids = new Set((args.ids as string[] | undefined) ?? [])
         const removedItems: CaptureEntryDetail[] = []
@@ -6095,6 +6114,16 @@ export class HostClient {
 
   captureGetEntryDetail(id: string): Promise<CaptureEntryDetail | null> {
     return this.invoke<CaptureEntryDetail | null>(HOST_IPC_COMMANDS.captureGetEntryDetail, { id })
+  }
+
+  captureDecodeGrpcEntry(
+    entryId: string,
+    workspaceId?: string | null,
+  ): Promise<CaptureGrpcDecodeResult> {
+    return this.invoke<CaptureGrpcDecodeResult>(HOST_IPC_COMMANDS.captureDecodeGrpcEntry, {
+      entryId,
+      workspaceId: workspaceId ?? null,
+    })
   }
 
   captureDeleteEntries(ids: string[]): Promise<number> {

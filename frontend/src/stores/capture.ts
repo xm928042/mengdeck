@@ -11,6 +11,7 @@ import type {
   CaptureBreakpointRule,
   CaptureEntryDetail,
   CaptureEntrySummary,
+  CaptureGrpcDecodeResult,
   CaptureLanInfo,
   CaptureRewriteRule,
   CaptureSettings,
@@ -175,6 +176,7 @@ const DEFAULT_SETTINGS: CaptureSettings = {
   always_bypass_upstream_for_local: true,
   upstream_bypass_domains: [],
   strip_alt_svc_header: true,
+  capture_raw_tcp_preview: false,
   pac_whitelist_domains: [],
   reverse_proxy_rules: [],
   mihomo_controller_enabled: false,
@@ -1494,6 +1496,18 @@ export const useCaptureStore = defineStore('capture', () => {
   async function getTerminalEnvCommand(): Promise<string | null> {
     try {
       return await client.captureGetTerminalEnvCommand()
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    }
+  }
+
+  async function decodeGrpcEntry(
+    entryId: string,
+    workspaceId?: string | null,
+  ): Promise<CaptureGrpcDecodeResult | null> {
+    try {
+      return await client.captureDecodeGrpcEntry(entryId, workspaceId)
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
       return null
@@ -3170,6 +3184,7 @@ export const useCaptureStore = defineStore('capture', () => {
     extractPacCandidates,
     generateMihomoMergeYaml,
     testMihomoController,
+    decodeGrpcEntry,
     applyDetectedTunUpstream,
     getTerminalEnvCommand,
     probeUpstreamProxy,

@@ -741,6 +741,7 @@ pub fn run() {
             commands::capture_resume_all_intercepts,
             commands::capture_list_entries,
             commands::capture_get_entry_detail,
+            commands::capture_decode_grpc_entry,
             commands::capture_delete_entries,
             commands::capture_delete_entries_by_host,
             commands::capture_delete_entries_by_app,

@@ -118,11 +118,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 187 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 188 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 187)
+  assert.equal(commands.length, 188)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -438,6 +438,7 @@ test('HostClient maps all 125 baseline IPC commands, camelCase Tauri arguments, 
   await client.captureResumeAllIntercepts()
   await client.captureListEntries({})
   await client.captureGetEntryDetail('e-1')
+  await client.captureDecodeGrpcEntry('e-1', 'ws-1')
   await client.captureDeleteEntries(['e-1'])
   await client.captureDeleteEntriesByHost('example.com')
   await client.captureDeleteEntriesByApp('com.google.chrome')
@@ -477,7 +478,7 @@ test('HostClient maps all 125 baseline IPC commands, camelCase Tauri arguments, 
   await client.captureDeleteRewriteRule('rw-1')
   await client.captureGetLanInfo()
 
-  assert.equal(recorded.length, 130)
+  assert.equal(recorded.length, 131)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     if (PLAN3_HOST_COMMANDS.has(expectedCmd)) continue

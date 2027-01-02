@@ -1175,6 +1175,7 @@ export interface CaptureSettings {
   always_bypass_upstream_for_local?: boolean
   upstream_bypass_domains?: string[]
   strip_alt_svc_header?: boolean
+  capture_raw_tcp_preview?: boolean
   pac_whitelist_domains?: string[]
   reverse_proxy_rules?: ReverseProxyRule[]
   mihomo_controller_enabled?: boolean
@@ -1310,6 +1311,29 @@ export interface MihomoControllerProbeResult {
   current_proxy: string | null
   available_proxies: string[]
   error: string | null
+}
+
+export interface CaptureGrpcDecodedFrame {
+  index: number
+  compressed: boolean
+  byte_len: number
+  json: JsonValue
+  decode_error: string | null
+}
+
+export interface CaptureGrpcDecodeResult {
+  entry_id: string
+  mode: 'schema' | 'wire_blackbox' | string
+  service_name: string | null
+  method_name: string | null
+  input_type: string | null
+  output_type: string | null
+  grpc_status: string | null
+  grpc_message: string | null
+  grpc_encoding: string | null
+  request_frames: CaptureGrpcDecodedFrame[]
+  response_frames: CaptureGrpcDecodedFrame[]
+  notice: string | null
 }
 
 export interface UpstreamProxyProbeResult {
