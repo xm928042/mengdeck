@@ -1073,6 +1073,25 @@ async fn handle_connect_tunnel(
         .unwrap_or_else(|_| Response::new(full_box_body(Bytes::new())))
 }
 
+/// Writes a SOCKS5 error reply and performs a graceful half-close + brief bounded drain
+/// so Windows Winsock does not emit TCP RST (`WSAECONNRESET` 10054) when unread request bytes
+/// remain in the socket receive buffer.
+async fn write_socks5_error_and_close(stream: &mut TcpStream, reply: &[u8]) {
+    let _ = stream.write_all(reply).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    let mut drain = [0u8; 64];
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        loop {
+            match stream.read(&mut drain).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+}
+
 async fn handle_socks5_connection(
     mut stream: TcpStream,
     client_addr: SocketAddr,
@@ -1088,7 +1107,7 @@ async fn handle_socks5_connection(
         let mut methods = vec![0u8; nmethods];
         stream.read_exact(&mut methods).await?;
         if !methods.contains(&0x00) {
-            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            write_socks5_error_and_close(&mut stream, &[0x05, 0xFF]).await;
             return Ok(None);
         }
         stream.write_all(&[0x05, 0x00]).await?;
@@ -1100,8 +1119,7 @@ async fn handle_socks5_connection(
         }
         if hdr[1] != 0x01 {
             // Only CONNECT is supported.
-            let _ = stream
-                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            write_socks5_error_and_close(&mut stream, &[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
             return Ok(None);
         }
@@ -1115,9 +1133,11 @@ async fn handle_socks5_connection(
                 let mut len_buf = [0u8; 1];
                 stream.read_exact(&mut len_buf).await?;
                 if len_buf[0] == 0 {
-                    let _ = stream
-                        .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                        .await;
+                    write_socks5_error_and_close(
+                        &mut stream,
+                        &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+                    )
+                    .await;
                     return Ok(None);
                 }
                 let mut dom = vec![0u8; len_buf[0] as usize];
@@ -1130,9 +1150,11 @@ async fn handle_socks5_connection(
                 std::net::Ipv6Addr::from(ip).to_string()
             }
             _ => {
-                let _ = stream
-                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
+                write_socks5_error_and_close(
+                    &mut stream,
+                    &[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+                )
+                .await;
                 return Ok(None);
             }
         };
@@ -1140,8 +1162,7 @@ async fn handle_socks5_connection(
         stream.read_exact(&mut port_buf).await?;
         let port = u16::from_be_bytes(port_buf);
         if port == 0 {
-            let _ = stream
-                .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            write_socks5_error_and_close(&mut stream, &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
             return Ok(None);
         }
@@ -1155,8 +1176,7 @@ async fn handle_socks5_connection(
 
     let own_port = ctx.bound_port.load(Ordering::Relaxed) as u16;
     if is_loopback_str(&host) && port == own_port {
-        let _ = stream
-            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        write_socks5_error_and_close(&mut stream, &[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
         emit_error_entry(
             &ctx,
