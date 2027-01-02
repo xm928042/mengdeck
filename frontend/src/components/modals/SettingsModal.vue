@@ -1738,6 +1738,12 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
                   </div>
+                  <p
+                    v-if="capture.status.detected_os_pac_url && !capture.status.active_upstream_proxy"
+                    class="section-hint sm-mono"
+                  >
+                    {{ t('capture.settings.detectedOsPacHint', { url: capture.status.detected_os_pac_url }) }}
+                  </p>
                   <p v-if="upstreamProbeWarning" class="upstream-probe-warn" role="alert">
                     {{ upstreamProbeWarning }}
                   </p>
@@ -1770,7 +1776,7 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
                     <div class="inline-row">
-                      <input v-model="blacklistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.domainPlaceholder')" @keydown.enter.prevent="addLocalDomain('blacklist')" />
+                      <input v-model="blacklistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.decryptPatternPlaceholder')" @keydown.enter.prevent="addLocalDomain('blacklist')" />
                       <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('blacklist')">
                         <Plus :size="12" aria-hidden="true" />
                         <span>{{ t('capture.settings.addDomainBtn') }}</span>
@@ -1787,7 +1793,7 @@ onBeforeUnmount(() => {
                   <div class="domain-block">
                     <span class="field-label">{{ t('capture.settings.whitelistTitle') }}</span>
                     <div class="inline-row">
-                      <input v-model="whitelistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.domainPlaceholder')" @keydown.enter.prevent="addLocalDomain('whitelist')" />
+                      <input v-model="whitelistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.decryptPatternPlaceholder')" @keydown.enter.prevent="addLocalDomain('whitelist')" />
                       <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('whitelist')">
                         <Plus :size="12" aria-hidden="true" />
                         <span>{{ t('capture.settings.addDomainBtn') }}</span>

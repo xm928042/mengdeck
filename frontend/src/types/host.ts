@@ -1245,6 +1245,7 @@ export interface CaptureStatus {
   sys_proxy_override_interface: string | null
   tun_detected_upstream_candidates?: DetectedLocalProxyCandidate[]
   proxy_restore_skipped_reason?: string | null
+  detected_os_pac_url?: string | null
   can_undo?: boolean
   can_redo?: boolean
   next_undo?: CaptureUndoMeta | null

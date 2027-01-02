@@ -4517,6 +4517,31 @@ onBeforeUnmount(() => {
               </div>
 
               <div
+                v-if="
+                  activeDetail.summary.error_code === 'capture.tls_pinning_suspected' ||
+                  activeDetail.summary.error_code === 'capture.tls_handshake_failed'
+                "
+                class="insp-upstream-hint"
+                role="alert"
+              >
+                <div class="insp-upstream-hint-head">
+                  <AlertTriangle :size="13" aria-hidden="true" />
+                  <strong>{{ t('capture.inspector.tlsPinningBadge') }}</strong>
+                </div>
+                <p class="insp-upstream-hint-desc">{{ t('capture.inspector.tlsPinningHint') }}</p>
+                <div class="insp-upstream-hint-actions">
+                  <button
+                    type="button"
+                    class="sm-btn sm-btn--primary sm-btn--sm"
+                    :disabled="capture.busy"
+                    @click="handleBypassHost(activeDetail.summary.host)"
+                  >
+                    {{ t('capture.inspector.addBypassNowBtn') }}
+                  </button>
+                </div>
+              </div>
+
+              <div
                 v-if="activeDetail.summary.error_code === 'capture.upstream_proxy_failed'"
                 class="insp-upstream-hint"
                 role="alert"

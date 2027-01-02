@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::DesktopHostError;
 
 /// Snapshot of a single OS network service or proxy scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkServiceProxyState {
     pub name: String,
     pub http_enabled: bool,
@@ -16,6 +16,16 @@ pub struct NetworkServiceProxyState {
     pub https_host: String,
     pub https_port: u16,
     pub bypass_domains: Vec<String>,
+    #[serde(default)]
+    pub socks_enabled: bool,
+    #[serde(default)]
+    pub socks_host: String,
+    #[serde(default)]
+    pub socks_port: u16,
+    #[serde(default)]
+    pub auto_config_enabled: bool,
+    #[serde(default)]
+    pub auto_config_url: Option<String>,
 }
 
 /// Complete serializable snapshot of the OS proxy configuration prior to takeover.
@@ -58,7 +68,7 @@ pub trait OsProxyBackend: Send + Sync {
     }
 }
 
-/// Extracts an existing non-self upstream HTTP proxy URL (e.g. Clash `:7890`) from a snapshot.
+/// Extracts an existing non-self upstream proxy URL (HTTPS -> HTTP -> SOCKS5) from a snapshot.
 #[must_use]
 pub fn extract_detected_upstream_proxy(
     snapshot: &SystemProxyState,
@@ -66,14 +76,16 @@ pub fn extract_detected_upstream_proxy(
 ) -> Option<String> {
     for svc in &snapshot.services {
         let candidate = if svc.https_enabled && !svc.https_host.trim().is_empty() && svc.https_port > 0 {
-            Some((svc.https_host.trim(), svc.https_port))
+            Some(("http", svc.https_host.trim(), svc.https_port))
         } else if svc.http_enabled && !svc.http_host.trim().is_empty() && svc.http_port > 0 {
-            Some((svc.http_host.trim(), svc.http_port))
+            Some(("http", svc.http_host.trim(), svc.http_port))
+        } else if svc.socks_enabled && !svc.socks_host.trim().is_empty() && svc.socks_port > 0 {
+            Some(("socks5", svc.socks_host.trim(), svc.socks_port))
         } else {
             None
         };
 
-        if let Some((host, port)) = candidate {
+        if let Some((scheme, host, port)) = candidate {
             let is_own = is_loopback_host(host) && port == own_port;
             if !is_own {
                 let unbracketed = host.trim_matches(|c| c == '[' || c == ']');
@@ -82,7 +94,50 @@ pub fn extract_detected_upstream_proxy(
                 } else {
                     unbracketed.to_string()
                 };
-                return Some(format!("http://{host_fmt}:{port}"));
+                return Some(format!("{scheme}://{host_fmt}:{port}"));
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a pre-existing OS PAC URL, ignoring empty strings, `(null)`, and MengDeck's own PAC endpoint.
+#[must_use]
+pub fn extract_detected_pac_url(snapshot: &SystemProxyState) -> Option<String> {
+    let is_valid_external_pac = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("(null)") {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_scheme_ok = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://");
+        if !is_scheme_ok {
+            return None;
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            let path = parsed.path().to_ascii_lowercase();
+            if parsed.host_str().map(is_loopback_host).unwrap_or(false)
+                && (path.ends_with("/proxy.pac") || path.ends_with("/mengdeck.pac"))
+            {
+                return None;
+            }
+        }
+        Some(trimmed.to_string())
+    };
+
+    if let Some(url) = snapshot.auto_config_url.as_deref() {
+        if let Some(found) = is_valid_external_pac(url) {
+            return Some(found);
+        }
+    }
+    for svc in &snapshot.services {
+        if svc.auto_config_enabled {
+            if let Some(url) = svc.auto_config_url.as_deref() {
+                if let Some(found) = is_valid_external_pac(url) {
+                    return Some(found);
+                }
             }
         }
     }
@@ -272,11 +327,28 @@ pub(crate) fn parse_networksetup_proxy_info(stdout: &str) -> (bool, String, u16)
     (enabled, server, port)
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_networksetup_autoproxy_info(stdout: &str) -> (bool, Option<String>) {
+    let mut enabled = false;
+    let mut url: Option<String> = None;
+    for line in stdout.lines() {
+        if let Some(val) = line.strip_prefix("Enabled:") {
+            enabled = val.trim().eq_ignore_ascii_case("Yes");
+        } else if let Some(val) = line.strip_prefix("URL:") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("(null)") {
+                url = Some(trimmed.to_string());
+            }
+        }
+    }
+    (enabled, url)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{
-        parse_networksetup_proxy_info, parse_networksetup_services, NetworkServiceProxyState,
-        SystemProxyState,
+        parse_networksetup_autoproxy_info, parse_networksetup_proxy_info,
+        parse_networksetup_services, NetworkServiceProxyState, SystemProxyState,
     };
     use crate::error::DesktopHostError;
     use crate::process_util::background_std_command;
@@ -308,12 +380,21 @@ mod macos {
         let names = parse_networksetup_services(&raw_services);
         let mut services = Vec::with_capacity(names.len());
 
+        let mut top_pac_url: Option<String> = None;
         for name in names {
             let web_out = run_networksetup(&["-getwebproxy", &name]).unwrap_or_default();
             let secure_out = run_networksetup(&["-getsecurewebproxy", &name]).unwrap_or_default();
+            let socks_out = run_networksetup(&["-getsocksfirewallproxy", &name]).unwrap_or_default();
+            let autoproxy_out = run_networksetup(&["-getautoproxyurl", &name]).unwrap_or_default();
             let bypass_out = run_networksetup(&["-getproxybypassdomains", &name]).unwrap_or_default();
             let (http_enabled, http_host, http_port) = parse_networksetup_proxy_info(&web_out);
             let (https_enabled, https_host, https_port) = parse_networksetup_proxy_info(&secure_out);
+            let (socks_enabled, socks_host, socks_port) = parse_networksetup_proxy_info(&socks_out);
+            let (auto_config_enabled, auto_config_url) =
+                parse_networksetup_autoproxy_info(&autoproxy_out);
+            if top_pac_url.is_none() && auto_config_enabled {
+                top_pac_url = auto_config_url.clone();
+            }
             let bypass_domains: Vec<String> = bypass_out
                 .lines()
                 .map(str::trim)
@@ -330,13 +411,18 @@ mod macos {
                 https_host,
                 https_port,
                 bypass_domains,
+                socks_enabled,
+                socks_host,
+                socks_port,
+                auto_config_enabled,
+                auto_config_url,
             });
         }
 
         Ok(SystemProxyState {
             platform: "macos".to_string(),
             services,
-            auto_config_url: None,
+            auto_config_url: top_pac_url,
             raw_proxy_server: None,
             raw_proxy_override: None,
             linux_mode: None,
@@ -566,6 +652,7 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
                 https_host: host,
                 https_port: port,
                 bypass_domains,
+                ..Default::default()
             }],
             auto_config_url,
             raw_proxy_server,
@@ -755,6 +842,7 @@ mod linux {
                 https_host,
                 https_port,
                 bypass_domains: Vec::new(),
+                ..Default::default()
             }],
             auto_config_url,
             raw_proxy_server: None,
@@ -853,6 +941,7 @@ mod tests {
                     https_host: "127.0.0.1".to_string(),
                     https_port: 8888,
                     bypass_domains: vec!["localhost".to_string()],
+                    ..Default::default()
                 },
                 NetworkServiceProxyState {
                     name: "Ethernet".to_string(),
@@ -863,6 +952,7 @@ mod tests {
                     https_host: "127.0.0.1".to_string(),
                     https_port: 7890,
                     bypass_domains: vec![],
+                    ..Default::default()
                 },
             ],
             auto_config_url: None,
@@ -887,6 +977,7 @@ mod tests {
                 https_host: "::1".to_string(),
                 https_port: 7890,
                 bypass_domains: vec![],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,
@@ -962,6 +1053,7 @@ mod tests {
                 https_host: "127.0.0.1".to_string(),
                 https_port: 7890,
                 bypass_domains: vec!["*.local".to_string()],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,
@@ -1070,6 +1162,7 @@ mod tests {
                     https_host: https_host.to_string(),
                     https_port,
                     bypass_domains: Vec::new(),
+                    ..Default::default()
                 }],
                 auto_config_url: None,
                 raw_proxy_server: None,
@@ -1084,5 +1177,54 @@ mod tests {
         assert!(!is_proxy_owned_by_port(&state(true, "127.0.0.1", 7890, true, "127.0.0.1", 7890), 8888));
         assert!(!is_proxy_owned_by_port(&state(false, "127.0.0.1", 8888, false, "127.0.0.1", 8888), 8888));
         assert!(!is_proxy_owned_by_port(&state(true, "127.0.0.1", 8888, false, "", 0), 0));
+    }
+
+    #[test]
+    fn parses_macos_autoproxy_and_extracts_socks5_and_pac() {
+        assert_eq!(
+            parse_networksetup_autoproxy_info("Enabled: Yes\nURL: http://corp.test/proxy.pac\n"),
+            (true, Some("http://corp.test/proxy.pac".to_string()))
+        );
+        assert_eq!(
+            parse_networksetup_autoproxy_info("Enabled: No\nURL: (null)\n"),
+            (false, None)
+        );
+
+        let socks_snap = SystemProxyState {
+            platform: "macos".to_string(),
+            services: vec![NetworkServiceProxyState {
+                name: "Wi-Fi".to_string(),
+                socks_enabled: true,
+                socks_host: "127.0.0.1".to_string(),
+                socks_port: 1080,
+                auto_config_enabled: true,
+                auto_config_url: Some("http://corp.internal/corp.pac".to_string()),
+                ..Default::default()
+            }],
+            auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
+        };
+        assert_eq!(
+            extract_detected_upstream_proxy(&socks_snap, 8888),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            extract_detected_pac_url(&socks_snap),
+            Some("http://corp.internal/corp.pac".to_string())
+        );
+
+        let self_pac = SystemProxyState {
+            platform: "macos".to_string(),
+            services: vec![],
+            auto_config_url: Some("http://127.0.0.1:8888/proxy.pac".to_string()),
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
+        };
+        assert_eq!(extract_detected_pac_url(&self_pac), None);
     }
 }

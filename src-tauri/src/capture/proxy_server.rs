@@ -52,7 +52,7 @@ use crate::capture::mitm_ca::MitmCaManager;
 use crate::capture::rewrite::{infer_content_type_for_path, RewriteEngine, MAX_MAP_LOCAL_FILE_BYTES};
 use crate::capture::types::{
     classify_resource_type_with_context, effective_throttle_params, normalize_host,
-    should_bypass_upstream_proxy, should_decrypt_host, CaTrustState, CaptureEntryDetail,
+    should_bypass_upstream_proxy, should_decrypt_host_port, CaTrustState, CaptureEntryDetail,
     CaptureEntryRecord, CaptureEntrySummary, CaptureSettings, CaptureTiming, CapturedWsFrame,
     HttpsDecryptMode, InterceptAction, InterceptPhase, PendingIntercept, RewriteRuleKind,
     TlsCaptureState, UpstreamProxyMode,
@@ -282,7 +282,25 @@ impl ProxyServerHandle {
                                 );
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let io = TokioIo::new(stream);
+                                    let mut stream = stream;
+                                    let mut first = [0u8; 1];
+                                    let read_res = tokio::time::timeout(
+                                        HEAD_READ_TIMEOUT,
+                                        stream.read(&mut first),
+                                    )
+                                    .await;
+                                    let Ok(Ok(1)) = read_res else {
+                                        return;
+                                    };
+                                    if first[0] == 0x05 {
+                                        handle_socks5_connection(stream, client_addr, conn_ctx, conn_app)
+                                            .await;
+                                        return;
+                                    }
+                                    let io = TokioIo::new(PrefixedIo {
+                                        prefix: Bytes::copy_from_slice(&first),
+                                        inner: stream,
+                                    });
                                     let service = service_fn(move |req: Request<Incoming>| {
                                         let req_ctx = Arc::clone(&conn_ctx);
                                         let req_app = conn_app.clone();
@@ -720,518 +738,659 @@ async fn handle_connect_tunnel(
         && req.headers().contains_key(CAPTURE_REPLAY_INTERNAL_MITM_HEADER)
         && ctx.ca.root_cert_pem().is_ok();
     let should_mitm = is_internal_replay_mitm
-        || (ctx.is_https_mitm_active() && should_decrypt_host(&host, &settings));
+        || (ctx.is_https_mitm_active() && should_decrypt_host_port(&host, port, &settings));
     let on_upgrade = hyper::upgrade::on(req);
 
-    if should_mitm {
-        let host_clone = host.clone();
-        let ctx_clone = Arc::clone(&ctx);
-        tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else {
-                return;
-            };
-            let mut client_io = TokioIo::new(upgraded);
-            let mut peek_buf = Vec::with_capacity(16);
-            let sniff_kind = match tokio::time::timeout(
-                TLS_HANDSHAKE_TIMEOUT,
-                sniff_connect_payload(&mut client_io, &mut peek_buf),
-            )
-            .await
-            {
-                Ok(Ok(kind)) => kind,
-                Ok(Err(err)) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.tls_handshake_failed",
-                        &format!("Client CONNECT initial read failed: {err}"),
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-                Err(_) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.tls_handshake_failed",
-                        "Client TLS ClientHello timed out",
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-            };
+    let host_clone = host.clone();
+    let ctx_clone = Arc::clone(&ctx);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        handle_tunnel_stream(
+            TokioIo::new(upgraded),
+            host_clone,
+            port,
+            client_addr,
+            ctx_clone,
+            conn_app,
+            started,
+            started_at_ms,
+            should_mitm,
+            settings.allow_insecure_upstream,
+        )
+        .await;
+    });
 
-            match sniff_kind {
-                ConnectPayloadKind::Eof => return,
-                ConnectPayloadKind::PlainHttp => {
-                    let prefixed = PrefixedIo {
-                        prefix: Bytes::from(peek_buf),
-                        inner: client_io,
-                    };
-                    let target_authority = format_host_header(&host_clone, port, 80);
-                    let svc = service_fn(move |inner_req: Request<Incoming>| {
-                        let inner_ctx = Arc::clone(&ctx_clone);
-                        let inner_auth = target_authority.clone();
-                        let inner_app = conn_app.clone();
-                        async move {
-                            Ok::<_, Infallible>(
-                                handle_http_forward(
-                                    inner_req,
-                                    client_addr,
-                                    inner_ctx,
-                                    inner_app,
-                                    "http",
-                                    Some(inner_auth),
-                                    TlsCaptureState::PlainHttp,
-                                )
-                                .await,
-                            )
-                        }
-                    });
-                    let _ = server_http1::Builder::new()
-                        .preserve_header_case(true)
-                        .title_case_headers(true)
-                        .serve_connection(TokioIo::new(prefixed), svc)
-                        .with_upgrades()
-                        .await;
-                    return;
-                }
-                ConnectPayloadKind::RawTcp => {
-                    let upstream_proxy = ctx_clone.effective_upstream_proxy_for_host(&host_clone);
-                    let connect_res = connect_tcp_or_tunnel(
-                        &host_clone,
-                        port,
-                        upstream_proxy.as_deref(),
-                        &ctx_clone.vault,
-                        settings.allow_insecure_upstream,
-                    )
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(full_box_body(Bytes::new()))
+        .unwrap_or_else(|_| Response::new(full_box_body(Bytes::new())))
+}
+
+async fn handle_socks5_connection(
+    mut stream: TcpStream,
+    client_addr: SocketAddr,
+    ctx: Arc<ProxySharedContext>,
+    conn_app: ConnectionAppHandle,
+) {
+    let started = Instant::now();
+    let started_at_ms = Utc::now().timestamp_millis();
+    let handshake = tokio::time::timeout(HEAD_READ_TIMEOUT, async {
+        let mut nmethods_buf = [0u8; 1];
+        stream.read_exact(&mut nmethods_buf).await?;
+        let nmethods = nmethods_buf[0] as usize;
+        let mut methods = vec![0u8; nmethods];
+        stream.read_exact(&mut methods).await?;
+        if !methods.contains(&0x00) {
+            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            return Ok(None);
+        }
+        stream.write_all(&[0x05, 0x00]).await?;
+
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 {
+            return Ok(None);
+        }
+        if hdr[1] != 0x01 {
+            // Only CONNECT is supported.
+            let _ = stream
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Ok(None);
+        }
+        let host = match hdr[3] {
+            0x01 => {
+                let mut ip = [0u8; 4];
+                stream.read_exact(&mut ip).await?;
+                std::net::Ipv4Addr::from(ip).to_string()
+            }
+            0x03 => {
+                let mut len_buf = [0u8; 1];
+                stream.read_exact(&mut len_buf).await?;
+                let mut dom = vec![0u8; len_buf[0] as usize];
+                stream.read_exact(&mut dom).await?;
+                String::from_utf8_lossy(&dom).to_string()
+            }
+            0x04 => {
+                let mut ip = [0u8; 16];
+                stream.read_exact(&mut ip).await?;
+                std::net::Ipv6Addr::from(ip).to_string()
+            }
+            _ => {
+                let _ = stream
+                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
-                    let (mut upstream_io, remote_ip, dns_ms, tcp_ms) = match connect_res {
-                        Ok(val) => {
-                            if upstream_proxy.is_some() {
-                                ctx_clone.report_upstream_proxy_error(None);
-                            }
-                            val
-                        }
-                        Err((code, msg)) => {
-                            if code == "capture.upstream_proxy_failed" {
-                                ctx_clone.report_upstream_proxy_error(Some(msg.clone()));
-                            }
-                            emit_error_entry(
-                                &ctx_clone,
-                                "tcp",
-                                &host_clone,
-                                port,
-                                "CONNECT",
-                                "/",
+                return Ok(None);
+            }
+        };
+        let mut port_buf = [0u8; 2];
+        stream.read_exact(&mut port_buf).await?;
+        let port = u16::from_be_bytes(port_buf);
+        Ok::<_, std::io::Error>(Some((host, port)))
+    })
+    .await;
+
+    let Ok(Ok(Some((host, port)))) = handshake else {
+        return;
+    };
+
+    let own_port = ctx.bound_port.load(Ordering::Relaxed) as u16;
+    if is_loopback_str(&host) && port == own_port {
+        let _ = stream
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        emit_error_entry(
+            &ctx,
+            "https",
+            &host,
+            port,
+            "CONNECT",
+            &format!("{host}:{port}"),
+            client_addr,
+            &conn_app,
+            TlsCaptureState::TlsFailed,
+            "capture.loop_detected",
+            "Proxy self-loop detected",
+            started_at_ms,
+            started.elapsed().as_secs_f64() * 1000.0,
+        )
+        .await;
+        return;
+    }
+
+    if stream
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let settings = ctx.snapshot_settings();
+    let should_mitm =
+        ctx.is_https_mitm_active() && should_decrypt_host_port(&host, port, &settings);
+    handle_tunnel_stream(
+        stream,
+        host,
+        port,
+        client_addr,
+        ctx,
+        conn_app,
+        started,
+        started_at_ms,
+        should_mitm,
+        settings.allow_insecure_upstream,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tunnel_stream<S>(
+    mut client_io: S,
+    host_clone: String,
+    port: u16,
+    client_addr: SocketAddr,
+    ctx_clone: Arc<ProxySharedContext>,
+    conn_app: ConnectionAppHandle,
+    started: Instant,
+    started_at_ms: i64,
+    should_mitm: bool,
+    allow_insecure_upstream: bool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if should_mitm {
+        let mut peek_buf = Vec::with_capacity(16);
+        let sniff_kind = match tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            sniff_connect_payload(&mut client_io, &mut peek_buf),
+        )
+        .await
+        {
+            Ok(Ok(kind)) => kind,
+            Ok(Err(err)) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    "capture.tls_handshake_failed",
+                    &format!("Client CONNECT initial read failed: {err}"),
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    "capture.tls_handshake_failed",
+                    "Client TLS ClientHello timed out",
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+        };
+
+        match sniff_kind {
+            ConnectPayloadKind::Eof => return,
+            ConnectPayloadKind::PlainHttp => {
+                let prefixed = PrefixedIo {
+                    prefix: Bytes::from(peek_buf),
+                    inner: client_io,
+                };
+                let target_authority = format_host_header(&host_clone, port, 80);
+                let svc = service_fn(move |inner_req: Request<Incoming>| {
+                    let inner_ctx = Arc::clone(&ctx_clone);
+                    let inner_auth = target_authority.clone();
+                    let inner_app = conn_app.clone();
+                    async move {
+                        Ok::<_, Infallible>(
+                            handle_http_forward(
+                                inner_req,
                                 client_addr,
-                                &conn_app,
-                                TlsCaptureState::BypassTunnel,
-                                &code,
-                                &msg,
-                                started_at_ms,
-                                started.elapsed().as_secs_f64() * 1000.0,
+                                inner_ctx,
+                                inner_app,
+                                "http",
+                                Some(inner_auth),
+                                TlsCaptureState::PlainHttp,
                             )
-                            .await;
-                            return;
+                            .await,
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .preserve_header_case(true)
+                    .title_case_headers(true)
+                    .serve_connection(TokioIo::new(prefixed), svc)
+                    .with_upgrades()
+                    .await;
+                return;
+            }
+            ConnectPayloadKind::RawTcp => {
+                let upstream_proxy = ctx_clone.effective_upstream_proxy_for_host(&host_clone);
+                let connect_res = connect_tcp_or_tunnel(
+                    &host_clone,
+                    port,
+                    upstream_proxy.as_deref(),
+                    &ctx_clone.vault,
+                    allow_insecure_upstream,
+                )
+                .await;
+                let (mut upstream_io, remote_ip, dns_ms, tcp_ms) = match connect_res {
+                    Ok(val) => {
+                        if upstream_proxy.is_some() {
+                            ctx_clone.report_upstream_proxy_error(None);
                         }
-                    };
-                    let initial_len = peek_buf.len() as u64;
-                    if !peek_buf.is_empty() && upstream_io.write_all(&peek_buf).await.is_err() {
+                        val
+                    }
+                    Err((code, msg)) => {
+                        if code == "capture.upstream_proxy_failed" {
+                            ctx_clone.report_upstream_proxy_error(Some(msg.clone()));
+                        }
+                        emit_error_entry(
+                            &ctx_clone,
+                            "tcp",
+                            &host_clone,
+                            port,
+                            "CONNECT",
+                            "/",
+                            client_addr,
+                            &conn_app,
+                            TlsCaptureState::BypassTunnel,
+                            &code,
+                            &msg,
+                            started_at_ms,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                        )
+                        .await;
                         return;
                     }
-                    let copied =
-                        tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
-                    let (req_bytes, resp_bytes) = copied.unwrap_or((0, 0));
-                    let resolved_app = conn_app.get().await;
-                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    ctx_clone.emit_record(CaptureEntryRecord {
-                        detail: CaptureEntryDetail {
-                            summary: CaptureEntrySummary {
-                                id: Uuid::new_v4().to_string(),
-                                seq_no: ctx_clone.next_seq(),
-                                scheme: "tcp".to_string(),
-                                host: host_clone,
-                                port,
-                                method: "CONNECT".to_string(),
-                                path: "/".to_string(),
-                                query_string: String::new(),
-                                status_code: Some(200),
-                                content_type: "raw-tcp".to_string(),
-                                resource_type: "tunnel".to_string(),
-                                tls_state: TlsCaptureState::BypassTunnel,
-                                is_replay: false,
-                                intercepted_phase: None,
-                                error_code: None,
-                                request_size: req_bytes.saturating_add(initial_len),
-                                response_size: resp_bytes,
-                                duration_ms: total_ms,
-                                started_at_ms,
-                                req_truncated: false,
-                                resp_truncated: false,
-                                is_binary: true,
-                                matched_rule: None,
-                                ws_frame_count: 0,
-                                client_app_id: resolved_app.app_id,
-                                client_app_name: resolved_app.app_name,
-                                client_pid: resolved_app.pid,
-                                client_app_kind: resolved_app.kind,
-                                outbound_route: Some("raw_tcp_fallback".to_string()),
-                            },
-                            reason: "Raw TCP Fallback".to_string(),
-                            protocol: "TCP".to_string(),
-                            client_addr: client_addr.to_string(),
-                            remote_ip,
-                            upstream_proxy_used: upstream_proxy,
-                            timing: CaptureTiming {
-                                dns_ms,
-                                tcp_ms,
-                                tls_ms: 0.0,
-                                ttfb_ms: 0.0,
-                                download_ms: (total_ms - dns_ms - tcp_ms).max(0.0),
-                                total_ms,
-                            },
-                            request_headers: BTreeMap::new(),
-                            response_headers: BTreeMap::new(),
-                            request_body_preview: String::new(),
-                            response_body_preview: String::new(),
-                            request_body_is_base64: false,
-                            response_body_is_base64: false,
-                            error_message: None,
-                            ws_frames: Vec::new(),
+                };
+                let initial_len = peek_buf.len() as u64;
+                if !peek_buf.is_empty() && upstream_io.write_all(&peek_buf).await.is_err() {
+                    return;
+                }
+                let copied =
+                    tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                let (req_bytes, resp_bytes) = copied.unwrap_or((0, 0));
+                let resolved_app = conn_app.get().await;
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                ctx_clone.emit_record(CaptureEntryRecord {
+                    detail: CaptureEntryDetail {
+                        summary: CaptureEntrySummary {
+                            id: Uuid::new_v4().to_string(),
+                            seq_no: ctx_clone.next_seq(),
+                            scheme: "tcp".to_string(),
+                            host: host_clone,
+                            port,
+                            method: "CONNECT".to_string(),
+                            path: "/".to_string(),
+                            query_string: String::new(),
+                            status_code: Some(200),
+                            content_type: "raw-tcp".to_string(),
+                            resource_type: "tunnel".to_string(),
+                            tls_state: TlsCaptureState::BypassTunnel,
+                            is_replay: false,
+                            intercepted_phase: None,
+                            error_code: None,
+                            request_size: req_bytes.saturating_add(initial_len),
+                            response_size: resp_bytes,
+                            duration_ms: total_ms,
+                            started_at_ms,
+                            req_truncated: false,
+                            resp_truncated: false,
+                            is_binary: true,
+                            matched_rule: None,
+                            ws_frame_count: 0,
+                            client_app_id: resolved_app.app_id,
+                            client_app_name: resolved_app.app_name,
+                            client_pid: resolved_app.pid,
+                            client_app_kind: resolved_app.kind,
+                            outbound_route: Some("raw_tcp_fallback".to_string()),
                         },
-                        request_body_blob: Vec::new(),
-                        response_body_blob: Vec::new(),
-                    });
-                    return;
-                }
-                ConnectPayloadKind::Tls => {}
-            }
-
-            let prefixed = PrefixedIo {
-                prefix: Bytes::from(peek_buf),
-                inner: client_io,
-            };
-            let accept_res = tokio::time::timeout(
-                TLS_HANDSHAKE_TIMEOUT,
-                LazyConfigAcceptor::new(rustls::server::Acceptor::default(), prefixed),
-            )
-            .await;
-            let start_handshake = match accept_res {
-                Ok(Ok(sh)) => sh,
-                Ok(Err(err)) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.tls_handshake_failed",
-                        &format!("Client TLS ClientHello failed: {err}"),
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-                Err(_) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.tls_handshake_failed",
-                        "Client TLS ClientHello timed out",
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let sni_host = start_handshake
-                .client_hello()
-                .server_name()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| host_clone.clone());
-            let ca_for_sign = Arc::clone(&ctx_clone.ca);
-            let leaf_cfg = match tokio::task::spawn_blocking(move || {
-                ca_for_sign.issue_leaf_config(&sni_host)
-            })
-            .await
-            {
-                Ok(Ok(cfg)) => cfg,
-                Ok(Err(err)) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        &format!("/{host_clone}:{port}"),
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        &err.code,
-                        &err.message_en,
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-                Err(join_err) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        &format!("/{host_clone}:{port}"),
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.leaf_cert_failed",
-                        &format!("Leaf certificate task failed: {join_err}"),
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let tls_stream = match tokio::time::timeout(
-                TLS_HANDSHAKE_TIMEOUT,
-                start_handshake.into_stream(leaf_cfg),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(err)) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.tls_handshake_failed",
-                        &format!("Client TLS handshake failed (untrusted CA or pinning): {err}"),
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-                Err(_) => {
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::TlsFailed,
-                        "capture.tls_handshake_failed",
-                        "Client TLS handshake timed out",
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            let io = TokioIo::new(tls_stream);
-            let target_authority = format_host_header(&host_clone, port, 443);
-            let svc = service_fn(move |inner_req: Request<Incoming>| {
-                let inner_ctx = Arc::clone(&ctx_clone);
-                let inner_auth = target_authority.clone();
-                let inner_app = conn_app.clone();
-                async move {
-                    Ok::<_, Infallible>(
-                        handle_http_forward(
-                            inner_req,
-                            client_addr,
-                            inner_ctx,
-                            inner_app,
-                            "https",
-                            Some(inner_auth),
-                            TlsCaptureState::MitmDecrypted,
-                        )
-                        .await,
-                    )
-                }
-            });
-            let _ = server_http1::Builder::new()
-                .preserve_header_case(true)
-                .title_case_headers(true)
-                .serve_connection(io, svc)
-                .with_upgrades()
-                .await;
-        });
-
-        Response::builder()
-            .status(StatusCode::OK)
-            .body(full_box_body(Bytes::new()))
-            .unwrap_or_else(|_| Response::new(full_box_body(Bytes::new())))
-    } else {
-        let upstream_proxy = ctx.effective_upstream_proxy_for_host(&host);
-        let host_clone = host.clone();
-        let ctx_clone = Arc::clone(&ctx);
-        tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else {
+                        reason: "Raw TCP Fallback".to_string(),
+                        protocol: "TCP".to_string(),
+                        client_addr: client_addr.to_string(),
+                        remote_ip,
+                        upstream_proxy_used: upstream_proxy,
+                        timing: CaptureTiming {
+                            dns_ms,
+                            tcp_ms,
+                            tls_ms: 0.0,
+                            ttfb_ms: 0.0,
+                            download_ms: (total_ms - dns_ms - tcp_ms).max(0.0),
+                            total_ms,
+                        },
+                        request_headers: BTreeMap::new(),
+                        response_headers: BTreeMap::new(),
+                        request_body_preview: String::new(),
+                        response_body_preview: String::new(),
+                        request_body_is_base64: false,
+                        response_body_is_base64: false,
+                        error_message: None,
+                        ws_frames: Vec::new(),
+                    },
+                    request_body_blob: Vec::new(),
+                    response_body_blob: Vec::new(),
+                });
                 return;
-            };
-            let connect_res = connect_tcp_or_tunnel(
-                &host_clone,
-                port,
-                upstream_proxy.as_deref(),
-                &ctx_clone.vault,
-                settings.allow_insecure_upstream,
-            )
-            .await;
-            let (mut upstream_tcp, remote_ip, dns_ms, tcp_ms) = match connect_res {
-                Ok(val) => {
-                    if upstream_proxy.is_some() {
-                        ctx_clone.report_upstream_proxy_error(None);
-                    }
-                    val
-                }
-                Err((code, msg)) => {
-                    if code == "capture.upstream_proxy_failed" {
-                        ctx_clone.report_upstream_proxy_error(Some(msg.clone()));
-                    }
-                    emit_error_entry(
-                        &ctx_clone,
-                        "https",
-                        &host_clone,
-                        port,
-                        "CONNECT",
-                        "/",
-                        client_addr,
-                        &conn_app,
-                        TlsCaptureState::BypassTunnel,
-                        &code,
-                        &msg,
-                        started_at_ms,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let mut client_io = TokioIo::new(upgraded);
-            let copied = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_tcp).await;
-            let (req_bytes, resp_bytes) = copied.unwrap_or((0, 0));
-            let resolved_app = conn_app.get().await;
-            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let record = CaptureEntryRecord {
-                detail: CaptureEntryDetail {
-                    summary: CaptureEntrySummary {
-                        id: Uuid::new_v4().to_string(),
-                        seq_no: ctx_clone.next_seq(),
-                        scheme: "https".to_string(),
-                        host: host_clone,
-                        port,
-                        method: "CONNECT".to_string(),
-                        path: "/".to_string(),
-                        query_string: String::new(),
-                        status_code: Some(200),
-                        content_type: "tunnel".to_string(),
-                        resource_type: "tunnel".to_string(),
-                        tls_state: TlsCaptureState::BypassTunnel,
-                        is_replay: false,
-                        intercepted_phase: None,
-                        error_code: None,
-                        request_size: req_bytes,
-                        response_size: resp_bytes,
-                        duration_ms: total_ms,
-                        started_at_ms,
-                        req_truncated: false,
-                        resp_truncated: false,
-                        is_binary: true,
-                        matched_rule: None,
-                        ws_frame_count: 0,
-                        client_app_id: resolved_app.app_id,
-                        client_app_name: resolved_app.app_name,
-                        client_pid: resolved_app.pid,
-                        client_app_kind: resolved_app.kind,
-                        outbound_route: Some(
-                            if upstream_proxy.is_some() {
-                                "upstream"
-                            } else {
-                                "bypass_tunnel"
-                            }
-                            .to_string(),
-                        ),
-                    },
-                    reason: "Connection Established".to_string(),
-                    protocol: "HTTP/1.1".to_string(),
-                    client_addr: client_addr.to_string(),
-                    remote_ip,
-                    upstream_proxy_used: upstream_proxy,
-                    timing: CaptureTiming {
-                        dns_ms,
-                        tcp_ms,
-                        tls_ms: 0.0,
-                        ttfb_ms: 0.0,
-                        download_ms: (total_ms - dns_ms - tcp_ms).max(0.0),
-                        total_ms,
-                    },
-                    request_headers: BTreeMap::new(),
-                    response_headers: BTreeMap::new(),
-                    request_body_preview: String::new(),
-                    response_body_preview: String::new(),
-                    request_body_is_base64: false,
-                    response_body_is_base64: false,
-                    error_message: None,
-                    ws_frames: Vec::new(),
-                },
-                request_body_blob: Vec::new(),
-                response_body_blob: Vec::new(),
-            };
-            ctx_clone.emit_record(record);
-        });
+            }
+            ConnectPayloadKind::Tls => {}
+        }
 
-        Response::builder()
-            .status(StatusCode::OK)
-            .body(full_box_body(Bytes::new()))
-            .unwrap_or_else(|_| Response::new(full_box_body(Bytes::new())))
+        let prefixed = PrefixedIo {
+            prefix: Bytes::from(peek_buf),
+            inner: client_io,
+        };
+        let accept_res = tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), prefixed),
+        )
+        .await;
+        let start_handshake = match accept_res {
+            Ok(Ok(sh)) => sh,
+            Ok(Err(err)) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    "capture.tls_handshake_failed",
+                    &format!("Client TLS ClientHello failed: {err}"),
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    "capture.tls_handshake_failed",
+                    "Client TLS ClientHello timed out",
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+        };
+        let sni_host = start_handshake
+            .client_hello()
+            .server_name()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| host_clone.clone());
+        let ca_for_sign = Arc::clone(&ctx_clone.ca);
+        let leaf_cfg = match tokio::task::spawn_blocking(move || {
+            ca_for_sign.issue_leaf_config(&sni_host)
+        })
+        .await
+        {
+            Ok(Ok(cfg)) => cfg,
+            Ok(Err(err)) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    &format!("/{host_clone}:{port}"),
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    &err.code,
+                    &err.message_en,
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+            Err(join_err) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    &format!("/{host_clone}:{port}"),
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    "capture.leaf_cert_failed",
+                    &format!("Leaf certificate task failed: {join_err}"),
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+        };
+        let tls_stream = match tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            start_handshake.into_stream(leaf_cfg),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                let err_str = err.to_string();
+                let err_code = if is_suspected_ssl_pinning_error(&err_str) {
+                    "capture.tls_pinning_suspected"
+                } else {
+                    "capture.tls_handshake_failed"
+                };
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    err_code,
+                    &format!("Client TLS handshake failed (untrusted CA or pinning): {err_str}"),
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::TlsFailed,
+                    "capture.tls_handshake_failed",
+                    "Client TLS handshake timed out",
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+        };
+
+        let io = TokioIo::new(tls_stream);
+        let target_authority = format_host_header(&host_clone, port, 443);
+        let svc = service_fn(move |inner_req: Request<Incoming>| {
+            let inner_ctx = Arc::clone(&ctx_clone);
+            let inner_auth = target_authority.clone();
+            let inner_app = conn_app.clone();
+            async move {
+                Ok::<_, Infallible>(
+                    handle_http_forward(
+                        inner_req,
+                        client_addr,
+                        inner_ctx,
+                        inner_app,
+                        "https",
+                        Some(inner_auth),
+                        TlsCaptureState::MitmDecrypted,
+                    )
+                    .await,
+                )
+            }
+        });
+        let mut auto_builder =
+            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        auto_builder
+            .http1()
+            .preserve_header_case(true)
+            .title_case_headers(true);
+        let _ = auto_builder.serve_connection_with_upgrades(io, svc).await;
+    } else {
+        let upstream_proxy = ctx_clone.effective_upstream_proxy_for_host(&host_clone);
+        let connect_res = connect_tcp_or_tunnel(
+            &host_clone,
+            port,
+            upstream_proxy.as_deref(),
+            &ctx_clone.vault,
+            allow_insecure_upstream,
+        )
+        .await;
+        let (mut upstream_tcp, remote_ip, dns_ms, tcp_ms) = match connect_res {
+            Ok(val) => {
+                if upstream_proxy.is_some() {
+                    ctx_clone.report_upstream_proxy_error(None);
+                }
+                val
+            }
+            Err((code, msg)) => {
+                if code == "capture.upstream_proxy_failed" {
+                    ctx_clone.report_upstream_proxy_error(Some(msg.clone()));
+                }
+                emit_error_entry(
+                    &ctx_clone,
+                    "https",
+                    &host_clone,
+                    port,
+                    "CONNECT",
+                    "/",
+                    client_addr,
+                    &conn_app,
+                    TlsCaptureState::BypassTunnel,
+                    &code,
+                    &msg,
+                    started_at_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                )
+                .await;
+                return;
+            }
+        };
+        let copied = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_tcp).await;
+        let (req_bytes, resp_bytes) = copied.unwrap_or((0, 0));
+        let resolved_app = conn_app.get().await;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let record = CaptureEntryRecord {
+            detail: CaptureEntryDetail {
+                summary: CaptureEntrySummary {
+                    id: Uuid::new_v4().to_string(),
+                    seq_no: ctx_clone.next_seq(),
+                    scheme: "https".to_string(),
+                    host: host_clone,
+                    port,
+                    method: "CONNECT".to_string(),
+                    path: "/".to_string(),
+                    query_string: String::new(),
+                    status_code: Some(200),
+                    content_type: "tunnel".to_string(),
+                    resource_type: "tunnel".to_string(),
+                    tls_state: TlsCaptureState::BypassTunnel,
+                    is_replay: false,
+                    intercepted_phase: None,
+                    error_code: None,
+                    request_size: req_bytes,
+                    response_size: resp_bytes,
+                    duration_ms: total_ms,
+                    started_at_ms,
+                    req_truncated: false,
+                    resp_truncated: false,
+                    is_binary: true,
+                    matched_rule: None,
+                    ws_frame_count: 0,
+                    client_app_id: resolved_app.app_id,
+                    client_app_name: resolved_app.app_name,
+                    client_pid: resolved_app.pid,
+                    client_app_kind: resolved_app.kind,
+                    outbound_route: Some(
+                        if upstream_proxy.is_some() {
+                            "upstream"
+                        } else {
+                            "bypass_tunnel"
+                        }
+                        .to_string(),
+                    ),
+                },
+                reason: "Connection Established".to_string(),
+                protocol: "HTTP/1.1".to_string(),
+                client_addr: client_addr.to_string(),
+                remote_ip,
+                upstream_proxy_used: upstream_proxy,
+                timing: CaptureTiming {
+                    dns_ms,
+                    tcp_ms,
+                    tls_ms: 0.0,
+                    ttfb_ms: 0.0,
+                    download_ms: (total_ms - dns_ms - tcp_ms).max(0.0),
+                    total_ms,
+                },
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+                request_body_preview: String::new(),
+                response_body_preview: String::new(),
+                request_body_is_base64: false,
+                response_body_is_base64: false,
+                error_message: None,
+                ws_frames: Vec::new(),
+            },
+            request_body_blob: Vec::new(),
+            response_body_blob: Vec::new(),
+        };
+        ctx_clone.emit_record(record);
     }
 }
 
@@ -2093,7 +2252,11 @@ async fn handle_http_forward(
     } else {
         "direct".to_string()
     };
-    let use_proxy_absolute_uri = scheme == "http" && upstream_proxy.is_some();
+    let is_socks_upstream = upstream_proxy
+        .as_deref()
+        .map(is_socks5_proxy_url)
+        .unwrap_or(false);
+    let use_proxy_absolute_uri = scheme == "http" && upstream_proxy.is_some() && !is_socks_upstream;
 
     let (tcp_stream, remote_ip, dns_ms, tcp_ms) = match connect_tcp_or_tunnel_for_scheme(
         &scheme,
@@ -2266,7 +2429,7 @@ async fn handle_http_forward(
     };
 
     let ttfb_start = Instant::now();
-    let (resp, tls_ms) = if scheme == "https" {
+    let (resp, tls_ms, negotiated_proto) = if scheme == "https" {
         let tls_start = Instant::now();
         let connector = build_upstream_tls_connector(settings.allow_insecure_upstream);
         let server_name = match parse_server_name(&host) {
@@ -2340,9 +2503,17 @@ async fn handle_http_forward(
             }
         };
         let tls_elapsed = tls_start.elapsed().as_secs_f64() * 1000.0;
-        let send_res = send_hyper_http1(TokioIo::new(tls_stream), out_req).await;
+        let upstream_is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        let (send_res, proto_label) = if upstream_is_h2 {
+            match convert_request_to_h2(out_req, &scheme, &host, port, default_port) {
+                Ok(h2_req) => (send_hyper_http2(TokioIo::new(tls_stream), h2_req).await, "HTTP/2"),
+                Err(msg) => (Err(msg), "HTTP/2"),
+            }
+        } else {
+            (send_hyper_http1(TokioIo::new(tls_stream), out_req).await, "HTTP/1.1")
+        };
         match send_res {
-            Ok(r) => (r, tls_elapsed),
+            Ok(r) => (r, tls_elapsed, proto_label.to_string()),
             Err(msg) => {
                 emit_error_entry(
                     &ctx,
@@ -2376,7 +2547,7 @@ async fn handle_http_forward(
                 if upstream_proxy.is_some() {
                     ctx.report_upstream_proxy_error(None);
                 }
-                (r, 0.0)
+                (r, 0.0, "HTTP/1.1".to_string())
             }
             Err(msg) => {
                 let code = if upstream_proxy.is_some() {
@@ -2462,6 +2633,7 @@ async fn handle_http_forward(
                         remote_ip,
                         upstream_proxy,
                         outbound_route,
+                        negotiated_proto,
                         tls_state,
                         intercepted_phase,
                         matched_rule_label,
@@ -2694,7 +2866,7 @@ async fn handle_http_forward(
                         outbound_route: Some(outbound_route),
                     },
                     reason,
-                    protocol: "HTTP/1.1".to_string(),
+                    protocol: negotiated_proto,
                     client_addr: client_addr.to_string(),
                     remote_ip,
                     upstream_proxy_used: upstream_proxy,
@@ -2784,6 +2956,7 @@ async fn handle_http_forward(
         remote_ip,
         upstream_proxy,
         outbound_route,
+        negotiated_proto,
         tls_state,
         intercepted_phase,
         matched_rule_label,
@@ -3646,6 +3819,237 @@ async fn sniff_connect_payload<S: AsyncReadExt + Unpin>(
     Ok(classify_connect_prefix(buf).unwrap_or(ConnectPayloadKind::RawTcp))
 }
 
+async fn send_hyper_http2<S>(
+    io: TokioIo<S>,
+    req: Request<ProxyBoxBody>,
+) -> Result<Response<Incoming>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = tokio::time::timeout(
+        TCP_CONNECT_TIMEOUT,
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .handshake(io),
+    )
+    .await
+    .map_err(|_| "Upstream HTTP/2 handshake timed out".to_string())?
+    .map_err(|e| format!("Upstream HTTP/2 handshake failed: {e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    tokio::time::timeout(UPSTREAM_RESPONSE_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| "Upstream HTTP/2 response timed out".to_string())?
+        .map_err(|e| format!("Upstream HTTP/2 request failed: {e}"))
+}
+
+fn convert_request_to_h2(
+    req: Request<ProxyBoxBody>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    default_port: u16,
+) -> Result<Request<ProxyBoxBody>, String> {
+    let (mut parts, body) = req.into_parts();
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let authority = format_host_header(host, port, default_port);
+    let full_uri = format!("{scheme}://{authority}{pq}")
+        .parse::<Uri>()
+        .map_err(|e| format!("Malformed HTTP/2 outbound URI: {e}"))?;
+    parts.uri = full_uri;
+    parts.version = Version::HTTP_2;
+    parts.headers.remove(HOST);
+    for hdr in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+        parts.headers.remove(hdr);
+    }
+    Ok(Request::from_parts(parts, body))
+}
+
+fn is_socks5_proxy_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("socks5://") || lower.starts_with("socks5h://")
+}
+
+fn is_suspected_ssl_pinning_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    [
+        "unknownca",
+        "unknown_ca",
+        "certificateunknown",
+        "certificate_unknown",
+        "badcertificate",
+        "bad_certificate",
+        "received fatal alert",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+async fn connect_socks5_upstream(
+    parsed: &Url,
+    target_host: &str,
+    target_port: u16,
+    vault: &KeyringVault,
+) -> Result<(UpstreamIo, String, f64, f64), (String, String)> {
+    let phost = parsed.host_str().unwrap_or("127.0.0.1");
+    let pport = parsed.port_or_known_default().unwrap_or(1080);
+    let (mut stream, remote_ip, dns_ms, tcp_ms) =
+        connect_tcp_raw(phost, pport, "capture.upstream_proxy_failed").await?;
+
+    let creds = vault
+        .resolve_secret_ref(&format!("{UPSTREAM_PROXY_SECRET_SCOPE}/auth"))
+        .ok()
+        .flatten()
+        .and_then(|s| {
+            let (u, p) = s.split_once(':')?;
+            if u.len() <= 255 && p.len() <= 255 {
+                Some((u.to_string(), p.to_string()))
+            } else {
+                None
+            }
+        });
+
+    let handshake_res = tokio::time::timeout(HEAD_READ_TIMEOUT, async {
+        if let Some((user, pass)) = creds {
+            stream
+                .write_all(&[0x05, 0x02, 0x00, 0x02])
+                .await
+                .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            let mut choice = [0u8; 2];
+            stream
+                .read_exact(&mut choice)
+                .await
+                .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            if choice[0] != 0x05 {
+                return Err("Invalid SOCKS5 greeting response".to_string());
+            }
+            if choice[1] == 0x02 {
+                let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+                auth_req.push(0x01);
+                auth_req.push(user.len() as u8);
+                auth_req.extend_from_slice(user.as_bytes());
+                auth_req.push(pass.len() as u8);
+                auth_req.extend_from_slice(pass.as_bytes());
+                stream
+                    .write_all(&auth_req)
+                    .await
+                    .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+                let mut auth_resp = [0u8; 2];
+                stream
+                    .read_exact(&mut auth_resp)
+                    .await
+                    .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+                if auth_resp[1] != 0x00 {
+                    return Err("SOCKS5 authentication rejected".to_string());
+                }
+            } else if choice[1] != 0x00 {
+                return Err(format!("SOCKS5 no acceptable auth method (0x{:02x})", choice[1]));
+            }
+        } else {
+            stream
+                .write_all(&[0x05, 0x01, 0x00])
+                .await
+                .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            let mut choice = [0u8; 2];
+            stream
+                .read_exact(&mut choice)
+                .await
+                .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            if choice[0] != 0x05 || choice[1] != 0x00 {
+                return Err("SOCKS5 upstream requires unsupported authentication".to_string());
+            }
+        }
+
+        let clean_host = target_host.trim().trim_matches(|c| c == '[' || c == ']');
+        let mut req = Vec::with_capacity(6 + clean_host.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00]);
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    req.push(0x01);
+                    req.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    req.push(0x04);
+                    req.extend_from_slice(&v6.octets());
+                }
+            }
+        } else {
+            let host_bytes = clean_host.as_bytes();
+            if host_bytes.is_empty() || host_bytes.len() > 255 {
+                return Err(format!("Invalid SOCKS5 target domain length: {clean_host}"));
+            }
+            req.push(0x03);
+            req.push(host_bytes.len() as u8);
+            req.extend_from_slice(host_bytes);
+        }
+        req.extend_from_slice(&target_port.to_be_bytes());
+        stream
+            .write_all(&req)
+            .await
+            .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+
+        let mut reply = [0u8; 4];
+        stream
+            .read_exact(&mut reply)
+            .await
+            .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+        if reply[0] != 0x05 {
+            return Err("Invalid SOCKS5 CONNECT reply version".to_string());
+        }
+        if reply[1] != 0x00 {
+            return Err(format!("SOCKS5 upstream rejected CONNECT (REP=0x{:02x})", reply[1]));
+        }
+        match reply[3] {
+            0x01 => {
+                let mut skip = [0u8; 6];
+                stream
+                    .read_exact(&mut skip)
+                    .await
+                    .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            }
+            0x03 => {
+                let mut len_buf = [0u8; 1];
+                stream
+                    .read_exact(&mut len_buf)
+                    .await
+                    .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+                let mut skip = vec![0u8; len_buf[0] as usize + 2];
+                stream
+                    .read_exact(&mut skip)
+                    .await
+                    .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            }
+            0x04 => {
+                let mut skip = [0u8; 18];
+                stream
+                    .read_exact(&mut skip)
+                    .await
+                    .map_err(|e| format!("SOCKS5 I/O failed: {e}"))?;
+            }
+            _ => return Err("Invalid SOCKS5 BND.ATYP".to_string()),
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|_| {
+        (
+            "capture.upstream_proxy_failed".to_string(),
+            "SOCKS5 upstream handshake timed out".to_string(),
+        )
+    })?;
+
+    if let Err(err) = handshake_res {
+        return Err(("capture.upstream_proxy_failed".to_string(), err));
+    }
+    Ok((UpstreamIo::Plain(stream), remote_ip, dns_ms, tcp_ms))
+}
+
 async fn wrap_upstream_proxy_io(
     parsed: &Url,
     stream: TcpStream,
@@ -3655,7 +4059,7 @@ async fn wrap_upstream_proxy_io(
         let phost = parsed.host_str().unwrap_or("127.0.0.1");
         let server_name = parse_server_name(phost)
             .map_err(|msg| ("capture.upstream_proxy_failed".to_string(), msg))?;
-        let connector = build_upstream_tls_connector(allow_insecure_upstream);
+        let connector = build_upstream_proxy_tls_connector(allow_insecure_upstream);
         let tls_stream = tokio::time::timeout(
             TLS_HANDSHAKE_TIMEOUT,
             connector.connect(server_name, stream),
@@ -3696,6 +4100,9 @@ async fn connect_tcp_or_tunnel_for_scheme(
                 format!("Invalid upstream proxy URL: {e}"),
             )
         })?;
+        if matches!(parsed.scheme(), "socks5" | "socks5h") {
+            return connect_socks5_upstream(&parsed, host, port, vault).await;
+        }
         let phost = parsed.host_str().unwrap_or("127.0.0.1");
         let pport = parsed.port_or_known_default().unwrap_or(8080);
         let (stream, remote_ip, dns_ms, tcp_ms) =
@@ -3733,6 +4140,9 @@ async fn connect_tcp_or_tunnel(
             format!("Invalid upstream proxy URL: {e}"),
         )
     })?;
+    if matches!(parsed.scheme(), "socks5" | "socks5h") {
+        return connect_socks5_upstream(&parsed, host, port, vault).await;
+    }
     let phost = parsed.host_str().unwrap_or("127.0.0.1");
     let pport = parsed.port_or_known_default().unwrap_or(8080);
     let (raw_stream, remote_ip, dns_ms, tcp_ms) =
@@ -3904,6 +4314,40 @@ impl ServerCertVerifier for InsecureUpstreamVerifier {
     }
 }
 
+fn build_tls_client_connector(allow_insecure: bool, alpn: Vec<Vec<u8>>) -> TlsConnector {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = if allow_insecure {
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("safe TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureUpstreamVerifier(provider)))
+            .with_no_client_auth()
+    } else {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("safe TLS versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = alpn;
+    TlsConnector::from(Arc::new(cfg))
+}
+
+fn build_upstream_proxy_tls_connector(allow_insecure: bool) -> TlsConnector {
+    static SECURE_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    static INSECURE_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    let slot = if allow_insecure {
+        &INSECURE_CONNECTOR
+    } else {
+        &SECURE_CONNECTOR
+    };
+    slot.get_or_init(|| build_tls_client_connector(allow_insecure, vec![b"http/1.1".to_vec()]))
+        .clone()
+}
+
 fn build_upstream_tls_connector(allow_insecure: bool) -> TlsConnector {
     static SECURE_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
     static INSECURE_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
@@ -3913,25 +4357,7 @@ fn build_upstream_tls_connector(allow_insecure: bool) -> TlsConnector {
         &SECURE_CONNECTOR
     };
     slot.get_or_init(|| {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = if allow_insecure {
-            ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_safe_default_protocol_versions()
-                .expect("safe TLS versions")
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(InsecureUpstreamVerifier(provider)))
-                .with_no_client_auth()
-        } else {
-            let mut root_store = RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("safe TLS versions")
-                .with_root_certificates(root_store)
-                .with_no_client_auth()
-        };
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        TlsConnector::from(Arc::new(cfg))
+        build_tls_client_connector(allow_insecure, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
     })
     .clone()
 }
@@ -4000,13 +4426,21 @@ fn is_stripped_resp_header(lower: &str, strip_alt_svc: bool) -> bool {
     is_hop_by_hop_resp_header(lower) || (strip_alt_svc && lower == "alt-svc")
 }
 
+fn merge_trailers_into_map(trailers: &http::HeaderMap, target: &mut BTreeMap<String, String>) {
+    for (k, v) in trailers {
+        if let Ok(val) = v.to_str() {
+            target.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_streaming_passthrough_response(
     ctx_stream: Arc<ProxySharedContext>,
     status: StatusCode,
     reason: String,
     orig_resp_headers: http::HeaderMap,
-    resp_headers_owned: BTreeMap<String, String>,
+    mut resp_headers_owned: BTreeMap<String, String>,
     content_encoding: String,
     resp_ct_initial: String,
     prefix: Vec<u8>,
@@ -4024,6 +4458,7 @@ fn spawn_streaming_passthrough_response(
     remote_ip: String,
     upstream_proxy: Option<String>,
     outbound_route: String,
+    protocol_label: String,
     tls_state: TlsCaptureState,
     intercepted_phase: Option<InterceptPhase>,
     matched_rule_label: Option<String>,
@@ -4079,6 +4514,8 @@ fn spawn_streaming_passthrough_response(
                                 } else if !data.is_empty() {
                                     resp_truncated = true;
                                 }
+                            } else if let Some(trailers) = frame.trailers_ref() {
+                                merge_trailers_into_map(trailers, &mut resp_headers_owned);
                             }
                             if throttle_down_kbps > 0 && frame_len > 0 {
                                 throttle_sleep_for_bytes(frame_len, throttle_down_kbps).await;
@@ -4113,6 +4550,8 @@ fn spawn_streaming_passthrough_response(
                             } else if !data.is_empty() {
                                 resp_truncated = true;
                             }
+                        } else if let Some(trailers) = frame.trailers_ref() {
+                            merge_trailers_into_map(trailers, &mut resp_headers_owned);
                         }
                         if throttle_down_kbps > 0 && frame_len > 0 {
                             throttle_sleep_for_bytes(frame_len, throttle_down_kbps).await;
@@ -4181,7 +4620,7 @@ fn spawn_streaming_passthrough_response(
                         outbound_route: Some(outbound_route),
                     },
                     reason,
-                    protocol: "HTTP/1.1".to_string(),
+                    protocol: protocol_label,
                     client_addr,
                     remote_ip,
                     upstream_proxy_used: upstream_proxy,
@@ -5300,9 +5739,16 @@ mod tests {
         let (raw_tx, raw_rx) = tokio::sync::oneshot::channel::<String>();
         tokio::spawn(async move {
             let (mut s, _) = raw_listener.accept().await.unwrap();
+            let mut acc = Vec::new();
             let mut buf = [0u8; 64];
-            let n = s.read(&mut buf).await.unwrap();
-            let _ = raw_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            while !acc.contains(&b'\n') {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+            }
+            let _ = raw_tx.send(String::from_utf8_lossy(&acc).to_string());
             let _ = s.write_all(b"SSH-2.0-Server\r\n").await;
         });
 
@@ -5495,6 +5941,391 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rec.detail.summary.outbound_route.as_deref(), Some("upstream"));
+
+        server.stop().await;
+    }
+
+    #[test]
+    fn suspected_ssl_pinning_error_detection_unit() {
+        assert!(is_suspected_ssl_pinning_error("received fatal alert: UnknownCA"));
+        assert!(is_suspected_ssl_pinning_error("CertificateUnknown"));
+        assert!(is_suspected_ssl_pinning_error("alert BadCertificate"));
+        assert!(is_suspected_ssl_pinning_error("tls handshake unexpected eof"));
+        assert!(!is_suspected_ssl_pinning_error("invalid dns name"));
+    }
+
+    #[tokio::test]
+    async fn single_port_socks5_inbound_serves_plain_http_and_https_mitm() {
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        *ctx.ca_trust_state.write().unwrap() = CaTrustState::Trusted;
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.https_decrypt_mode = HttpsDecryptMode::All;
+            s.always_bypass_upstream_for_local = true;
+            s.allow_insecure_upstream = true;
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. SOCKS5 CONNECT (ATYP=0x03 domain) carrying plaintext HTTP.
+        let (http_port, http_task) = spawn_echo_upstream().await;
+        let mut s_plain = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s_plain.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet = [0u8; 2];
+        s_plain.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [0x05, 0x00]);
+        let dom = b"127.0.0.1";
+        let mut creq = vec![0x05, 0x01, 0x00, 0x03, dom.len() as u8];
+        creq.extend_from_slice(dom);
+        creq.extend_from_slice(&http_port.to_be_bytes());
+        s_plain.write_all(&creq).await.unwrap();
+        let mut crep = [0u8; 10];
+        s_plain.read_exact(&mut crep).await.unwrap();
+        assert_eq!(crep[1], 0x00);
+        s_plain
+            .write_all(
+                format!("GET /socks-in HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut plain_resp = Vec::new();
+        s_plain.read_to_end(&mut plain_resp).await.unwrap();
+        let plain_str = String::from_utf8_lossy(&plain_resp);
+        assert!(plain_str.starts_with("HTTP/1.1 200 OK"), "got: {plain_str}");
+        assert!(plain_str.contains("/socks-in"));
+        let rec1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec1.detail.summary.tls_state, TlsCaptureState::PlainHttp);
+        assert_eq!(rec1.detail.summary.path, "/socks-in");
+
+        // 2. Same port still handles normal HTTP proxy requests.
+        let (code, _, body) =
+            send_via_proxy(proxy_port, "GET", &format!("http://127.0.0.1:{http_port}/http-same-port"), "").await;
+        assert_eq!(code, 200);
+        assert!(body.contains("/http-same-port"));
+        let _ = rx.recv().await.unwrap();
+
+        // 3. SOCKS5 CONNECT (ATYP=0x01 IPv4) carrying HTTPS MITM.
+        let base_cfg = ctx.ca.issue_leaf_config("127.0.0.1").unwrap();
+        let mut h1_cfg = (*base_cfg).clone();
+        h1_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h1_cfg));
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = tls_listener.accept().await.unwrap();
+            let tls = tls_acceptor.accept(tcp).await.unwrap();
+            let svc = service_fn(|req: Request<Incoming>| async move {
+                let p = req.uri().path().to_string();
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/plain")
+                        .header("content-length", p.len().to_string())
+                        .body(Full::new(Bytes::from(p)))
+                        .unwrap(),
+                )
+            });
+            let _ = server_http1::Builder::new().serve_connection(TokioIo::new(tls), svc).await;
+        });
+
+        let mut s_tls = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s_tls.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        s_tls.read_exact(&mut greet).await.unwrap();
+        let mut creq_v4 = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        creq_v4.extend_from_slice(&tls_port.to_be_bytes());
+        s_tls.write_all(&creq_v4).await.unwrap();
+        s_tls.read_exact(&mut crep).await.unwrap();
+        assert_eq!(crep[1], 0x00);
+
+        let connector = build_tls_client_connector(true, vec![b"http/1.1".to_vec()]);
+        let client_tls = connector
+            .connect(parse_server_name("127.0.0.1").unwrap(), s_tls)
+            .await
+            .unwrap();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/socks-mitm")
+            .header("host", format!("127.0.0.1:{tls_port}"))
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp = send_hyper_http1(TokioIo::new(client_tls), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"/socks-mitm");
+        let rec3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec3.detail.summary.tls_state, TlsCaptureState::MitmDecrypted);
+        assert_eq!(rec3.detail.summary.path, "/socks-mitm");
+
+        http_task.abort();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn socks5_upstream_proxy_forwards_domainname_without_hop_header() {
+        let origin_saw_hop = Arc::new(AtomicBool::new(false));
+        let origin_saw_hop_srv = Arc::clone(&origin_saw_hop);
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = origin_listener.accept().await.unwrap();
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let saw_hop = Arc::clone(&origin_saw_hop_srv);
+                async move {
+                    if req.headers().contains_key(CAPTURE_HOP_HEADER) {
+                        saw_hop.store(true, Ordering::SeqCst);
+                    }
+                    let body = req.uri().to_string();
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .header("content-length", body.len().to_string())
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = server_http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+        });
+
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let (target_tx, target_rx) = tokio::sync::oneshot::channel::<(u8, String, u16)>();
+        tokio::spawn(async move {
+            let (mut s, _) = socks_listener.accept().await.unwrap();
+            let mut hdr = [0u8; 3];
+            s.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr, [0x05, 0x01, 0x00]);
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req_hdr = [0u8; 4];
+            s.read_exact(&mut req_hdr).await.unwrap();
+            let atyp = req_hdr[3];
+            assert_eq!(atyp, 0x03, "SOCKS5 upstream must preserve DOMAINNAME ATYP=0x03");
+            let mut len_buf = [0u8; 1];
+            s.read_exact(&mut len_buf).await.unwrap();
+            let mut dom = vec![0u8; len_buf[0] as usize];
+            s.read_exact(&mut dom).await.unwrap();
+            let mut pbuf = [0u8; 2];
+            s.read_exact(&mut pbuf).await.unwrap();
+            let _ = target_tx.send((
+                atyp,
+                String::from_utf8_lossy(&dom).to_string(),
+                u16::from_be_bytes(pbuf),
+            ));
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut origin = TcpStream::connect(("127.0.0.1", origin_port)).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut origin).await;
+        });
+
+        let (ctx, mut rx) = make_test_shared_context();
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.upstream_proxy_mode = UpstreamProxyMode::Manual;
+            s.manual_upstream_proxy = Some(format!("socks5://127.0.0.1:{socks_port}"));
+            s.always_bypass_upstream_for_local = false;
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        let (code, _, body) = send_via_proxy(proxy_port, "GET", "http://mock.socks.test:8080/via-socks", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(body, "/via-socks", "SOCKS5 HTTP forward must use origin-form URI");
+        assert!(!origin_saw_hop.load(Ordering::SeqCst), "origin must not receive hop header");
+        assert_eq!(
+            target_rx.await.unwrap(),
+            (0x03, "mock.socks.test".to_string(), 8080)
+        );
+        let rec = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.detail.summary.outbound_route.as_deref(), Some("upstream"));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http2_grpc_mitm_preserves_trailers_and_bridges_h2_to_h1() {
+        struct GrpcTrailerBody {
+            sent_data: bool,
+            sent_trailers: bool,
+        }
+        impl Body for GrpcTrailerBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if !self.sent_data {
+                    self.sent_data = true;
+                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[0, 0, 0, 0, 0])))));
+                }
+                if !self.sent_trailers {
+                    self.sent_trailers = true;
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                    trailers.insert("grpc-message", HeaderValue::from_static("ok"));
+                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                }
+                Poll::Ready(None)
+            }
+        }
+
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        *ctx.ca_trust_state.write().unwrap() = CaTrustState::Trusted;
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.https_decrypt_mode = HttpsDecryptMode::All;
+            s.always_bypass_upstream_for_local = true;
+            s.allow_insecure_upstream = true;
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. HTTP/2 TLS gRPC origin returning data + trailers.
+        let h2_base = ctx.ca.issue_leaf_config("127.0.0.1").unwrap();
+        let mut h2_cfg = (*h2_base).clone();
+        h2_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let h2_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_cfg));
+        let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_port = h2_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = h2_listener.accept().await.unwrap();
+            let tls = h2_acceptor.accept(tcp).await.unwrap();
+            let svc = service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/grpc")
+                        .body(GrpcTrailerBody {
+                            sent_data: false,
+                            sent_trailers: false,
+                        })
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c1.write_all(
+            format!("CONNECT 127.0.0.1:{h2_port} HTTP/1.1\r\nHost: 127.0.0.1:{h2_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (head1, _) = read_http_response_head(&mut c1).await.unwrap();
+        assert_eq!(parse_raw_response_head(&head1).0, StatusCode::OK);
+        let h2_client_connector = build_tls_client_connector(true, vec![b"h2".to_vec()]);
+        let tls_c1 = h2_client_connector
+            .connect(parse_server_name("127.0.0.1").unwrap(), c1)
+            .await
+            .unwrap();
+        assert_eq!(tls_c1.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        let grpc_req = Request::builder()
+            .method("POST")
+            .uri(format!("https://127.0.0.1:{h2_port}/pkg.Svc/Call"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(full_box_body(Bytes::from_static(&[0, 0, 0, 0, 0])))
+            .unwrap();
+        let grpc_resp = send_hyper_http2(TokioIo::new(tls_c1), grpc_req).await.unwrap();
+        assert_eq!(grpc_resp.status(), StatusCode::OK);
+        let mut resp_body = grpc_resp.into_body();
+        let mut got_grpc_status = None;
+        while let Some(frame_res) = resp_body.frame().await {
+            let frame = frame_res.unwrap();
+            if let Some(tr) = frame.trailers_ref() {
+                got_grpc_status = tr
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+            }
+        }
+        assert_eq!(got_grpc_status.as_deref(), Some("0"));
+        let rec_h2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_h2.detail.protocol, "HTTP/2");
+        assert_eq!(rec_h2.detail.summary.tls_state, TlsCaptureState::MitmDecrypted);
+        assert_eq!(
+            rec_h2.detail.response_headers.get("grpc-status").map(String::as_str),
+            Some("0")
+        );
+
+        // 2. Cross-version bridge: H2 client <-> H1-only TLS origin.
+        let h1_base = ctx.ca.issue_leaf_config("127.0.0.1").unwrap();
+        let mut h1_cfg = (*h1_base).clone();
+        h1_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let h1_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h1_cfg));
+        let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_port = h1_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = h1_listener.accept().await.unwrap();
+            let tls = h1_acceptor.accept(tcp).await.unwrap();
+            let svc = service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/plain")
+                        .header("content-length", "7")
+                        .body(Full::new(Bytes::from_static(b"from-h1")))
+                        .unwrap(),
+                )
+            });
+            let _ = server_http1::Builder::new().serve_connection(TokioIo::new(tls), svc).await;
+        });
+
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c2.write_all(
+            format!("CONNECT 127.0.0.1:{h1_port} HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (head2, _) = read_http_response_head(&mut c2).await.unwrap();
+        assert_eq!(parse_raw_response_head(&head2).0, StatusCode::OK);
+        let tls_c2 = h2_client_connector
+            .connect(parse_server_name("127.0.0.1").unwrap(), c2)
+            .await
+            .unwrap();
+        let bridge_req = Request::builder()
+            .method("GET")
+            .uri(format!("https://127.0.0.1:{h1_port}/bridge"))
+            .version(Version::HTTP_2)
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let bridge_resp = send_hyper_http2(TokioIo::new(tls_c2), bridge_req).await.unwrap();
+        assert_eq!(bridge_resp.status(), StatusCode::OK);
+        let bridge_bytes = bridge_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bridge_bytes[..], b"from-h1");
+        let rec_bridge = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_bridge.detail.protocol, "HTTP/1.1");
 
         server.stop().await;
     }

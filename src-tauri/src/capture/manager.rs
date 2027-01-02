@@ -29,7 +29,8 @@ use crate::capture::replay::{
 };
 use crate::capture::rewrite::RewriteEngine;
 use crate::capture::sys_proxy::{
-    extract_detected_upstream_proxy, is_proxy_owned_by_port, OsProxyBackend, SystemProxyState,
+    extract_detected_pac_url, extract_detected_upstream_proxy, is_proxy_owned_by_port,
+    OsProxyBackend, SystemProxyState,
 };
 use crate::capture::types::{
     effective_bypass_domains, normalize_host, BreakpointScope, CaInfo, CaTrustState,
@@ -266,6 +267,7 @@ struct CaptureManagerInner {
     sys_proxy_override_interface: RwLock<Option<String>>,
     tun_detected_upstream_candidates: RwLock<Vec<DetectedLocalProxyCandidate>>,
     proxy_restore_skipped_reason: RwLock<Option<String>>,
+    detected_os_pac_url: RwLock<Option<String>>,
     ca_trust_cache: RwLock<CaTrustState>,
     shutdown_started: AtomicBool,
     ingest_shutdown_tx: watch::Sender<bool>,
@@ -438,6 +440,7 @@ impl CaptureManager {
             sys_proxy_override_interface: RwLock::new(None),
             tun_detected_upstream_candidates: RwLock::new(Vec::new()),
             proxy_restore_skipped_reason: RwLock::new(None),
+            detected_os_pac_url: RwLock::new(None),
             ca_trust_cache: RwLock::new(initial_trust),
             shutdown_started: AtomicBool::new(false),
             ingest_shutdown_tx,
@@ -546,6 +549,12 @@ impl CaptureManager {
             proxy_restore_skipped_reason: self
                 .inner
                 .proxy_restore_skipped_reason
+                .read()
+                .ok()
+                .and_then(|g| g.clone()),
+            detected_os_pac_url: self
+                .inner
+                .detected_os_pac_url
                 .read()
                 .ok()
                 .and_then(|g| g.clone()),
@@ -943,6 +952,10 @@ impl CaptureManager {
                         )
                     })??;
                 let detected = extract_detected_upstream_proxy(&snapped, active_port);
+                let detected_pac = extract_detected_pac_url(&snapped);
+                if let Ok(mut w) = self.inner.detected_os_pac_url.write() {
+                    *w = detected_pac;
+                }
                 (snapped, detected)
             };
 
@@ -1046,6 +1059,9 @@ impl CaptureManager {
             if let Ok(mut w) = self.inner.sys_proxy_override_interface.write() {
                 *w = None;
             }
+            if let Ok(mut w) = self.inner.detected_os_pac_url.write() {
+                *w = None;
+            }
             self.inner.sys_proxy_enabled.store(false, Ordering::SeqCst);
             self.inner
                 .sys_proxy_taken_over_by_session
@@ -1071,8 +1087,12 @@ impl CaptureManager {
             .ok()?
             .ok()?;
         let detected = extract_detected_upstream_proxy(&os_state, own_port);
+        let detected_pac = extract_detected_pac_url(&os_state);
         if let Ok(mut w) = self.inner.shared.detected_upstream_proxy.write() {
             *w = detected.clone();
+        }
+        if let Ok(mut w) = self.inner.detected_os_pac_url.write() {
+            *w = detected_pac;
         }
         detected
     }
@@ -1166,9 +1186,13 @@ impl CaptureManager {
                 )
             })??;
         let detected = extract_detected_upstream_proxy(&os_state, port);
+        let detected_pac = extract_detected_pac_url(&os_state);
         self.inner.shared.report_upstream_proxy_error(None);
         if let Ok(mut w) = self.inner.shared.detected_upstream_proxy.write() {
             *w = detected.clone();
+        }
+        if let Ok(mut w) = self.inner.detected_os_pac_url.write() {
+            *w = detected_pac;
         }
         self.spawn_active_upstream_probe();
         self.broadcast_status_and_sync_shell();
@@ -3074,8 +3098,10 @@ mod tests {
     }
 
     async fn spawn_https_upstream(ca: &MitmCaManager) -> u16 {
-        let leaf_cfg = ca.issue_leaf_config("127.0.0.1").unwrap();
-        let acceptor = TlsAcceptor::from(leaf_cfg);
+        let base_cfg = ca.issue_leaf_config("127.0.0.1").unwrap();
+        let mut h1_cfg = (*base_cfg).clone();
+        h1_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(h1_cfg));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -3125,6 +3151,7 @@ mod tests {
                 https_host: String::new(),
                 https_port: 0,
                 bypass_domains: vec!["*.local".to_string()],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,
@@ -3681,6 +3708,7 @@ mod tests {
                 https_host: String::new(),
                 https_port: 0,
                 bypass_domains: vec!["*.local".to_string()],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,
@@ -4450,6 +4478,7 @@ mod tests {
                 https_host: "127.0.0.1".to_string(),
                 https_port: 7890,
                 bypass_domains: vec!["localhost".to_string()],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,
@@ -4487,6 +4516,7 @@ mod tests {
                 https_host: "127.0.0.1".to_string(),
                 https_port: 18888,
                 bypass_domains: vec!["localhost".to_string()],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,
@@ -4868,6 +4898,7 @@ mod tests {
                 https_host: "127.0.0.1".to_string(),
                 https_port: 19991,
                 bypass_domains: vec![],
+                ..Default::default()
             }],
             auto_config_url: None,
             raw_proxy_server: None,

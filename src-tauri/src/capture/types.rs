@@ -427,11 +427,13 @@ impl CaptureSettings {
                     format!("Invalid upstream proxy URL: {err}"),
                 )
             })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+                || parsed.host_str().is_none()
+            {
                 return Err(DesktopHostError::new(
                     "capture.invalid_upstream_proxy",
-                    "上游代理地址仅支持带主机名的 http:// 或 https:// URL",
-                    "Upstream proxy URL must use http:// or https:// with a valid host",
+                    "上游代理地址仅支持带主机名的 http://、https://、socks5:// 或 socks5h:// URL",
+                    "Upstream proxy URL must use http://, https://, socks5://, or socks5h:// with a valid host",
                 ));
             }
             if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -451,7 +453,14 @@ impl CaptureSettings {
                         .parse::<std::net::IpAddr>()
                         .map(|ip| ip.is_loopback() || ip.is_unspecified())
                         .unwrap_or(false);
-                let target_port = parsed.port_or_known_default().unwrap_or(80);
+                let default_port = if matches!(parsed.scheme(), "socks5" | "socks5h") {
+                    1080
+                } else if parsed.scheme() == "https" {
+                    443
+                } else {
+                    80
+                };
+                let target_port = parsed.port_or_known_default().unwrap_or(default_port);
                 if is_loopback && target_port == self.port {
                     return Err(DesktopHostError::new(
                         "capture.upstream_self_port",
@@ -544,6 +553,8 @@ pub struct CaptureStatus {
     pub tun_detected_upstream_candidates: Vec<DetectedLocalProxyCandidate>,
     #[serde(default)]
     pub proxy_restore_skipped_reason: Option<String>,
+    #[serde(default)]
+    pub detected_os_pac_url: Option<String>,
     #[serde(default)]
     pub can_undo: bool,
     #[serde(default)]
@@ -964,20 +975,56 @@ pub fn should_bypass_upstream_proxy(host: &str, settings: &CaptureSettings) -> b
         .any(|pattern| matches_domain_pattern(host, pattern))
 }
 
-/// Evaluates whether an HTTPS CONNECT target host should be decrypted (MITM) or bypassed.
+/// Matches a `host` + `port` against a decrypt pattern supporting optional `:port` suffix
+/// (e.g. `api.example.com:8443`, `*.example.com:443`, `[::1]:8443`, or portless `example.com`).
 #[must_use]
-pub fn should_decrypt_host(host: &str, settings: &CaptureSettings) -> bool {
+pub fn matches_host_port_pattern(host: &str, port: u16, pattern: &str) -> bool {
+    let raw = pattern.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        if let Some((ip_part, tail)) = rest.split_once(']') {
+            if let Some(port_str) = tail.strip_prefix(':') {
+                if let Ok(pat_port) = port_str.trim().parse::<u16>() {
+                    return port == pat_port && matches_domain_pattern(host, ip_part);
+                }
+                return false;
+            }
+            return matches_domain_pattern(host, ip_part);
+        }
+    }
+    if let Some((host_part, port_str)) = raw.rsplit_once(':') {
+        // Avoid mis-parsing bare IPv6 literals without brackets as host:port.
+        if !host_part.contains(':') {
+            if let Ok(pat_port) = port_str.trim().parse::<u16>() {
+                return port == pat_port && matches_domain_pattern(host, host_part);
+            }
+        }
+    }
+    matches_domain_pattern(host, raw)
+}
+
+/// Evaluates whether an HTTPS/TLS tunnel target `host:port` should be decrypted (MITM) or bypassed.
+#[must_use]
+pub fn should_decrypt_host_port(host: &str, port: u16, settings: &CaptureSettings) -> bool {
     match settings.https_decrypt_mode {
         HttpsDecryptMode::HttpOnly => false,
         HttpsDecryptMode::Whitelist => settings
             .decrypt_whitelist
             .iter()
-            .any(|pattern| matches_domain_pattern(host, pattern)),
+            .any(|pattern| matches_host_port_pattern(host, port, pattern)),
         HttpsDecryptMode::All => !settings
             .decrypt_blacklist
             .iter()
-            .any(|pattern| matches_domain_pattern(host, pattern)),
+            .any(|pattern| matches_host_port_pattern(host, port, pattern)),
     }
+}
+
+/// Evaluates whether an HTTPS CONNECT target host should be decrypted (MITM) or bypassed.
+#[must_use]
+pub fn should_decrypt_host(host: &str, settings: &CaptureSettings) -> bool {
+    should_decrypt_host_port(host, 443, settings)
 }
 
 /// Returns the effective OS proxy bypass domain list, stripping loopback entries when
@@ -1770,5 +1817,37 @@ mod tests {
             settings.validate().unwrap_err().code,
             "capture.invalid_upstream_bypass_domain"
         );
+    }
+
+    #[test]
+    fn host_port_decrypt_patterns_and_socks5_upstream_validation() {
+        assert!(matches_host_port_pattern("api.example.com", 8443, "api.example.com:8443"));
+        assert!(!matches_host_port_pattern("api.example.com", 443, "api.example.com:8443"));
+        assert!(matches_host_port_pattern("sub.example.com", 443, "*.example.com:443"));
+        assert!(!matches_host_port_pattern("sub.example.com", 8443, "*.example.com:443"));
+        assert!(matches_host_port_pattern("::1", 8443, "[::1]:8443"));
+        assert!(!matches_host_port_pattern("::1", 443, "[::1]:8443"));
+        assert!(matches_host_port_pattern("api.example.com", 9443, "api.example.com"));
+
+        let wl = CaptureSettings {
+            https_decrypt_mode: HttpsDecryptMode::Whitelist,
+            decrypt_whitelist: vec!["api.example.com:8443".to_string()],
+            ..Default::default()
+        };
+        assert!(should_decrypt_host_port("api.example.com", 8443, &wl));
+        assert!(!should_decrypt_host_port("api.example.com", 443, &wl));
+
+        let mut s = CaptureSettings {
+            upstream_proxy_mode: UpstreamProxyMode::Manual,
+            manual_upstream_proxy: Some("socks5://127.0.0.1:7890".to_string()),
+            ..Default::default()
+        };
+        assert!(s.validate().is_ok());
+        s.manual_upstream_proxy = Some("socks5h://127.0.0.1:7890".to_string());
+        assert!(s.validate().is_ok());
+        s.manual_upstream_proxy = Some("socks5://user:pass@127.0.0.1:7890".to_string());
+        assert_eq!(s.validate().unwrap_err().code, "capture.upstream_secret_in_url");
+        s.manual_upstream_proxy = Some("socks5://127.0.0.1:8888".to_string());
+        assert_eq!(s.validate().unwrap_err().code, "capture.upstream_self_port");
     }
 }

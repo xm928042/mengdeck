@@ -1661,6 +1661,7 @@ export function createBrowserDemoTransport(): HostTransport {
     sys_proxy_override_interface: null,
     tun_detected_upstream_candidates: [],
     proxy_restore_skipped_reason: null,
+    detected_os_pac_url: null,
     can_undo: false,
     can_redo: false,
     next_undo: null,
