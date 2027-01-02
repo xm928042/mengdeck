@@ -80,7 +80,8 @@ impl CaptureStore {
                 client_app_id TEXT,
                 client_app_name TEXT,
                 client_pid INTEGER,
-                client_app_kind TEXT NOT NULL DEFAULT 'unknown'
+                client_app_kind TEXT NOT NULL DEFAULT 'unknown',
+                outbound_route TEXT
             )",
             "CREATE INDEX IF NOT EXISTS idx_capture_entries_seq ON capture_entries (seq_no DESC)",
             "CREATE INDEX IF NOT EXISTS idx_capture_entries_started ON capture_entries (started_at_ms DESC)",
@@ -163,6 +164,9 @@ impl CaptureStore {
         let has_client_app_kind = cols
             .iter()
             .any(|r| r.get::<String, _>("name") == "client_app_kind");
+        let has_outbound_route = cols
+            .iter()
+            .any(|r| r.get::<String, _>("name") == "outbound_route");
         if !has_matched_rule {
             sqlx::query("ALTER TABLE capture_entries ADD COLUMN matched_rule TEXT")
                 .execute(&self.pool)
@@ -213,6 +217,15 @@ impl CaptureStore {
             .execute(&self.pool)
             .await
             .map_err(map_db_err("升级 client_app_kind 列失败", "Failed to add client_app_kind column"))?;
+        }
+        if !has_outbound_route {
+            sqlx::query("ALTER TABLE capture_entries ADD COLUMN outbound_route TEXT")
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err(
+                    "升级 outbound_route 列失败",
+                    "Failed to add outbound_route column",
+                ))?;
         }
         // Ensure index exists after migrating pre-existing databases lacking client_app_id.
         sqlx::query(
@@ -312,7 +325,7 @@ impl CaptureStore {
                         is_replay, intercepted_phase, error_code,
                         request_size, response_size, duration_ms, started_at_ms,
                         req_truncated, resp_truncated, is_binary, matched_rule, ws_frame_count,
-                        client_app_id, client_app_name, client_pid, client_app_kind
+                        client_app_id, client_app_name, client_pid, client_app_kind, outbound_route
                  FROM capture_entries WHERE 1 = 1",
             );
             if !push_common_list_filters(&mut qb, filter) {
@@ -343,7 +356,7 @@ impl CaptureStore {
                         is_replay, intercepted_phase, error_code,
                         request_size, response_size, duration_ms, started_at_ms,
                         req_truncated, resp_truncated, is_binary, matched_rule, ws_frame_count,
-                        client_app_id, client_app_name, client_pid, client_app_kind",
+                        client_app_id, client_app_name, client_pid, client_app_kind, outbound_route",
             );
             if filter.search_body {
                 qb.push(", request_body_blob, response_body_blob");
@@ -1106,6 +1119,27 @@ impl CaptureStore {
         Ok(())
     }
 
+    /// Updates the serialized original OS proxy state JSON on the active snapshot
+    /// (e.g. when live-enabling SOCKS takeover after initial system proxy activation).
+    pub async fn update_active_snapshot_original_state(
+        &self,
+        id: &str,
+        original_state_json: &str,
+    ) -> Result<(), DesktopHostError> {
+        sqlx::query(
+            "UPDATE sys_proxy_snapshots SET original_state_json = ? WHERE id = ? AND active = 1",
+        )
+        .bind(original_state_json)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_err(
+            "更新代理快照原始状态失败",
+            "Failed to update active proxy snapshot state",
+        ))?;
+        Ok(())
+    }
+
     /// Marks the specified (or all) proxy snapshots as restored/inactive.
     pub async fn mark_proxy_snapshot_inactive(
         &self,
@@ -1328,7 +1362,7 @@ async fn insert_entries_in_tx(
                 request_body_is_base64, response_body_is_base64,
                 req_truncated, resp_truncated, is_binary,
                 matched_rule, ws_frames_json, ws_frame_count,
-                client_app_id, client_app_name, client_pid, client_app_kind
+                client_app_id, client_app_name, client_pid, client_app_kind, outbound_route
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
@@ -1340,7 +1374,7 @@ async fn insert_entries_in_tx(
                 ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?, ?
+                ?, ?, ?, ?, ?
             )",
         )
         .bind(&s.id)
@@ -1385,6 +1419,7 @@ async fn insert_entries_in_tx(
         .bind(s.client_app_name.as_deref())
         .bind(s.client_pid.map(i64::from))
         .bind(client_app_kind_to_str(s.client_app_kind))
+        .bind(s.outbound_route.as_deref())
         .execute(&mut **tx)
         .await
         .map_err(map_db_err("写入抓包记录失败", "Failed to insert capture entry"))?;
@@ -1698,6 +1733,7 @@ fn har_entry_to_record(entry: &Value, seq_no: i64) -> Result<CaptureEntryRecord,
         client_app_name: None,
         client_pid: None,
         client_app_kind: ClientAppKind::Unknown,
+        outbound_route: None,
     };
 
     let detail = CaptureEntryDetail {
@@ -1944,6 +1980,7 @@ fn row_to_summary(row: &sqlx::sqlite::SqliteRow) -> CaptureEntrySummary {
             .as_deref()
             .map(parse_client_app_kind)
             .unwrap_or(ClientAppKind::Unknown),
+        outbound_route: row.try_get("outbound_route").ok().flatten(),
     }
 }
 
@@ -2162,6 +2199,7 @@ mod tests {
                     client_app_name: None,
                     client_pid: None,
                     client_app_kind: ClientAppKind::Unknown,
+                    outbound_route: None,
                 },
                 reason: "OK".to_string(),
                 protocol: "HTTP/1.1".to_string(),
@@ -2530,6 +2568,7 @@ mod tests {
         chrome.detail.summary.client_app_name = Some("Google Chrome".to_string());
         chrome.detail.summary.client_pid = Some(1234);
         chrome.detail.summary.client_app_kind = ClientAppKind::LocalApp;
+        chrome.detail.summary.outbound_route = Some("upstream".to_string());
 
         let mut cursor = sample_record("c2", 2, "api.bar.com", 200);
         cursor.detail.summary.client_app_id = Some("com.todesktop.cursor".to_string());
@@ -2555,6 +2594,9 @@ mod tests {
         assert_eq!(chrome_only[0].client_app_name.as_deref(), Some("Google Chrome"));
         assert_eq!(chrome_only[0].client_pid, Some(1234));
         assert_eq!(chrome_only[0].client_app_kind, ClientAppKind::LocalApp);
+        assert_eq!(chrome_only[0].outbound_route.as_deref(), Some("upstream"));
+        let chrome_detail = store.get_entry_detail("c1").await.unwrap().unwrap();
+        assert_eq!(chrome_detail.summary.outbound_route.as_deref(), Some("upstream"));
 
         let unknown_only = store
             .list_entries(&CaptureListFilter {
@@ -2702,5 +2744,95 @@ mod tests {
         assert_eq!(imported[0].resource_type, "xhr");
         assert_eq!(imported[1].resource_type, "font");
         assert_eq!(imported[2].resource_type, "sse");
+    }
+
+    #[tokio::test]
+    async fn istqb_outbound_route_migration_and_persistence_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = RuntimeDb::open(&dir.path().join("legacy_route.db"))
+            .await
+            .expect("open db");
+        // Seed a pre-migration capture_entries table missing outbound_route column.
+        sqlx::query(
+            r#"
+            CREATE TABLE capture_entries (
+                id TEXT PRIMARY KEY,
+                seq_no INTEGER NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                query_string TEXT NOT NULL DEFAULT '',
+                status_code INTEGER,
+                content_type TEXT NOT NULL DEFAULT '',
+                resource_type TEXT NOT NULL DEFAULT 'other',
+                tls_state TEXT NOT NULL,
+                is_replay INTEGER NOT NULL DEFAULT 0,
+                intercepted_phase TEXT,
+                error_code TEXT,
+                request_size INTEGER NOT NULL DEFAULT 0,
+                response_size INTEGER NOT NULL DEFAULT 0,
+                duration_ms REAL NOT NULL DEFAULT 0,
+                started_at_ms INTEGER NOT NULL,
+                req_truncated INTEGER NOT NULL DEFAULT 0,
+                resp_truncated INTEGER NOT NULL DEFAULT 0,
+                is_binary INTEGER NOT NULL DEFAULT 0,
+                matched_rule TEXT,
+                reason TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT 'HTTP/1.1',
+                client_addr TEXT NOT NULL DEFAULT '',
+                remote_ip TEXT NOT NULL DEFAULT '',
+                upstream_proxy_used TEXT,
+                timing_json TEXT NOT NULL,
+                request_headers_json TEXT NOT NULL,
+                response_headers_json TEXT NOT NULL,
+                request_body_preview TEXT NOT NULL DEFAULT '',
+                response_body_preview TEXT NOT NULL DEFAULT '',
+                request_body_is_base64 INTEGER NOT NULL DEFAULT 0,
+                response_body_is_base64 INTEGER NOT NULL DEFAULT 0,
+                request_body_blob BLOB NOT NULL DEFAULT X'',
+                response_body_blob BLOB NOT NULL DEFAULT X'',
+                error_message TEXT
+            );
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("create legacy table");
+
+        // Init runs idempotent ALTER TABLE migration for outbound_route (plus app/ws columns).
+        let store = CaptureStore::init(db.pool().clone())
+            .await
+            .expect("migrate capture store");
+        let _store2 = CaptureStore::init(db.pool().clone())
+            .await
+            .expect("idempotent second init");
+
+        let mut recs = Vec::new();
+        for (idx, (id, route)) in [
+            ("r-rev", Some("reverse_proxy")),
+            ("r-raw", Some("raw_tcp_fallback")),
+            ("r-dir", Some("direct")),
+            ("r-none", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = sample_record(id, (idx + 1) as i64, "route.test", 200);
+            r.detail.summary.outbound_route = route.map(str::to_string);
+            recs.push(r);
+        }
+        store.insert_entries_batch(&recs, 100).await.unwrap();
+
+        for (id, expected) in [
+            ("r-rev", Some("reverse_proxy")),
+            ("r-raw", Some("raw_tcp_fallback")),
+            ("r-dir", Some("direct")),
+            ("r-none", None),
+        ] {
+            let loaded = store.get_entry_record(id).await.unwrap().unwrap();
+            assert_eq!(loaded.detail.summary.outbound_route.as_deref(), expected);
+        }
     }
 }

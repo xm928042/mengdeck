@@ -361,7 +361,7 @@ impl MitmCaManager {
                     format!("Failed to build leaf TLS server config: {err}"),
                 )
             })?;
-        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let arc_cfg = Arc::new(server_cfg);
         if self.ca_generation.load(Ordering::Acquire) == issued_gen {

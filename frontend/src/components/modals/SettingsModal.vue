@@ -43,12 +43,15 @@ import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
   BreakpointScope,
   CaptureSettings,
+  DetectedLocalProxyCandidate,
   HttpsDecryptMode,
   KeyringStatus,
   PkceStartResult,
   PlatformInfo,
+  ReverseProxyRule,
   ServerProfileSummary,
   UpstreamProxyMode,
+  UpstreamRouteRule,
 } from '../../types/host.ts'
 import { suggestedPinningDomains } from '../../utils/captureHelpers.ts'
 import { formatHostError, parseHostError } from '../../utils/hostError.ts'
@@ -90,9 +93,25 @@ const captureDraftDirty = ref(false)
 const whitelistInput = ref('')
 const blacklistInput = ref('')
 const bypassInput = ref('')
+const upstreamBypassInput = ref('')
+const pacWhitelistInput = ref('')
+const pacExtractInput = ref('')
+const pacExtractBusy = ref(false)
+const pacExtractedCandidates = ref<DetectedLocalProxyCandidate[]>([])
 const detectedUpstream = ref<string | null>(null)
 const upstreamProbeWarning = ref('')
 const upstreamProbeBusy = ref(false)
+const localProxyScanBusy = ref(false)
+const mihomoDomainsInput = ref('')
+const mihomoProcessesInput = ref('')
+const mihomoPortsInput = ref('443, 8443')
+const mihomoReturnPort = ref(17891)
+const mihomoBlockQuic = ref(true)
+const mihomoGeneratedYaml = ref('')
+const mihomoGeneratedReturnUrl = ref('')
+const mihomoBusy = ref(false)
+const mihomoControllerBusy = ref(false)
+const mihomoControllerHint = ref('')
 
 // OS Keychain Credentials State (NEVER caches or echoes secret values)
 const secretScope = ref('server-sync')
@@ -213,6 +232,7 @@ const quickScopes = computed<QuickScopeChip[]>(() => {
     })
   }
   chips.push({ scope: 'capture/upstream-proxy', label: 'capture/upstream-proxy' })
+  chips.push({ scope: 'capture/mihomo-controller', label: 'capture/mihomo-controller' })
   chips.push({ scope: 'server-sync', label: 'server-sync' })
   return chips
 })
@@ -282,6 +302,22 @@ function syncCaptureDraft(): void {
     decrypt_whitelist: [...capture.settings.decrypt_whitelist],
     decrypt_blacklist: [...capture.settings.decrypt_blacklist],
     bypass_domains: [...capture.settings.bypass_domains],
+    always_bypass_upstream_for_local: capture.settings.always_bypass_upstream_for_local ?? true,
+    upstream_bypass_domains: [...(capture.settings.upstream_bypass_domains ?? [])],
+    strip_alt_svc_header: capture.settings.strip_alt_svc_header ?? true,
+    capture_raw_tcp_preview: capture.settings.capture_raw_tcp_preview ?? false,
+    pac_whitelist_domains: [...(capture.settings.pac_whitelist_domains ?? [])],
+    takeover_system_socks_proxy: capture.settings.takeover_system_socks_proxy ?? false,
+    upstream_routing_rules: (capture.settings.upstream_routing_rules ?? []).map((r) => ({
+      ...r,
+      domains: [...r.domains],
+    })),
+    reverse_proxy_rules: (capture.settings.reverse_proxy_rules ?? []).map((r) => ({ ...r })),
+    mihomo_controller_enabled: capture.settings.mihomo_controller_enabled ?? false,
+    mihomo_controller_url: capture.settings.mihomo_controller_url ?? null,
+    mihomo_switch_group: capture.settings.mihomo_switch_group ?? 'MengDeck-Switch',
+    mihomo_capture_proxy_name: capture.settings.mihomo_capture_proxy_name ?? 'MengDeck-Capture',
+    mihomo_fallback_proxy_name: capture.settings.mihomo_fallback_proxy_name ?? 'DIRECT',
     hidden_hosts: [...(capture.settings.hidden_hosts ?? [])],
     hidden_apps: [...(capture.settings.hidden_apps ?? [])],
     pinned_bookmarks: [...(capture.settings.pinned_bookmarks ?? [])],
@@ -722,6 +758,32 @@ async function handleSaveCaptureSettings(): Promise<void> {
     throttle_latency_ms: clampInt(captureDraft.value.throttle_latency_ms, 0, 10000, 0),
     throttle_download_kbps: clampInt(captureDraft.value.throttle_download_kbps, 0, 100000, 0),
     throttle_upload_kbps: clampInt(captureDraft.value.throttle_upload_kbps, 0, 100000, 0),
+    pac_whitelist_domains: [...(captureDraft.value.pac_whitelist_domains ?? [])]
+      .map((d) => d.trim())
+      .filter(Boolean),
+    takeover_system_socks_proxy: Boolean(captureDraft.value.takeover_system_socks_proxy),
+    upstream_routing_rules: (captureDraft.value.upstream_routing_rules ?? []).map((r) => ({
+      ...r,
+      name: r.name.trim(),
+      domains: r.domains.map((d) => d.trim()).filter(Boolean),
+      proxy_url: r.proxy_url?.trim() || null,
+    })),
+    reverse_proxy_rules: (captureDraft.value.reverse_proxy_rules ?? []).map((r) => ({
+      ...r,
+      name: r.name.trim(),
+      listen_host: r.listen_host.trim() || '127.0.0.1',
+      listen_port: Math.round(Number(r.listen_port)),
+      target_base_url: r.target_base_url.trim(),
+      listen_tls: Boolean(r.listen_tls),
+      tls_host: r.tls_host?.trim() || null,
+    })),
+    mihomo_controller_enabled: Boolean(captureDraft.value.mihomo_controller_enabled),
+    mihomo_controller_url: captureDraft.value.mihomo_controller_url?.trim() || null,
+    mihomo_switch_group: captureDraft.value.mihomo_switch_group?.trim() || 'MengDeck-Switch',
+    mihomo_capture_proxy_name:
+      captureDraft.value.mihomo_capture_proxy_name?.trim() || 'MengDeck-Capture',
+    mihomo_fallback_proxy_name:
+      captureDraft.value.mihomo_fallback_proxy_name?.trim() || 'DIRECT',
   }
   const ok = await capture.updateSettings(sanitized)
   if (!ok && capture.lastError) {
@@ -804,20 +866,255 @@ async function handleDetectUpstream(): Promise<void> {
   }
 }
 
-function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass'): void {
-  const inputRef = kind === 'whitelist' ? whitelistInput : kind === 'blacklist' ? blacklistInput : bypassInput
+async function handleScanLocalProxies(): Promise<void> {
+  if (localProxyScanBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  localProxyScanBusy.value = true
+  try {
+    const found = await capture.detectTunUpstreamProxies()
+    if (found.length === 0) {
+      statusMessage.value = t('capture.settings.tunCandidatesEmpty')
+    }
+  } finally {
+    localProxyScanBusy.value = false
+  }
+}
+
+async function handleApplyTunCandidate(proxyUrl: string): Promise<void> {
+  captureDraft.value.upstream_proxy_mode = 'manual'
+  captureDraft.value.manual_upstream_proxy = proxyUrl
+  captureDraftDirty.value = true
+  await handleSaveCaptureSettings()
+}
+
+const dynamicPacUrl = computed(() => {
+  const port = capture.status.running ? capture.status.port : captureDraft.value.port
+  return `http://127.0.0.1:${port}/proxy.pac`
+})
+
+async function handleCopyPacUrl(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(dynamicPacUrl.value)
+    statusMessage.value = t('capture.settings.pacUrlCopied')
+  } catch {
+    errorMessage.value = t('capture.settings.pacUrlCopyFailed')
+  }
+}
+
+function addReverseProxyRule(): void {
+  const current = captureDraft.value.reverse_proxy_rules ?? []
+  const usedPorts = new Set([captureDraft.value.port, ...current.map((r) => r.listen_port)])
+  let candidatePort = 18080
+  while (usedPorts.has(candidatePort) && candidatePort < 65535) {
+    candidatePort += 1
+  }
+  const id = globalThis.crypto?.randomUUID?.() ?? `rp-${Date.now()}-${current.length}`
+  const nextRule: ReverseProxyRule = {
+    id,
+    name: `Proxy ${current.length + 1}`,
+    enabled: false,
+    listen_host: '127.0.0.1',
+    listen_port: candidatePort,
+    target_base_url: 'http://127.0.0.1:8080',
+    listen_tls: false,
+    tls_host: null,
+  }
+  captureDraft.value.reverse_proxy_rules = [...current, nextRule]
+}
+
+function addUpstreamRouteRule(): void {
+  const current = captureDraft.value.upstream_routing_rules ?? []
+  const id = globalThis.crypto?.randomUUID?.() ?? `ur-${Date.now()}-${current.length}`
+  const nextRule: UpstreamRouteRule = {
+    id,
+    name: `Route ${current.length + 1}`,
+    enabled: true,
+    domains: [],
+    proxy_url: null,
+  }
+  captureDraft.value.upstream_routing_rules = [...current, nextRule]
+}
+
+function removeUpstreamRouteRule(id: string): void {
+  captureDraft.value.upstream_routing_rules = (
+    captureDraft.value.upstream_routing_rules ?? []
+  ).filter((r) => r.id !== id)
+}
+
+function updateUpstreamRouteDomains(rule: UpstreamRouteRule, raw: string): void {
+  rule.domains = splitCsvOrLines(raw)
+}
+
+async function handleExtractPacCandidates(overrideSource?: string): Promise<void> {
+  if (pacExtractBusy.value) return
+  const source = (overrideSource ?? pacExtractInput.value).trim()
+  if (!source) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  pacExtractBusy.value = true
+  try {
+    const found = await capture.extractPacCandidates(source)
+    pacExtractedCandidates.value = found
+    if (capture.lastError) {
+      errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+    } else if (found.length === 0) {
+      statusMessage.value = t('capture.settings.pacExtractEmpty')
+    } else {
+      statusMessage.value = t('capture.settings.pacExtractFound', { count: found.length })
+    }
+  } finally {
+    pacExtractBusy.value = false
+  }
+}
+
+function removeReverseProxyRule(id: string): void {
+  captureDraft.value.reverse_proxy_rules = (captureDraft.value.reverse_proxy_rules ?? []).filter(
+    (r) => r.id !== id,
+  )
+}
+
+function isReverseProxyActive(port: number): boolean {
+  return (capture.status.active_reverse_proxy_ports ?? []).includes(port)
+}
+
+function reverseProxyError(id: string): string | undefined {
+  return capture.status.reverse_proxy_errors?.[id]
+}
+
+function splitCsvOrLines(raw: string): string[] {
+  return raw
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function handleGenerateMihomoYaml(): Promise<void> {
+  if (mihomoBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  const domains = splitCsvOrLines(mihomoDomainsInput.value)
+  const processNames = splitCsvOrLines(mihomoProcessesInput.value)
+  const ports = splitCsvOrLines(mihomoPortsInput.value)
+    .map((s) => Math.round(Number(s)))
+    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535)
+  mihomoBusy.value = true
+  try {
+    const res = await capture.generateMihomoMergeYaml({
+      domains,
+      process_names: processNames,
+      ports: ports.length > 0 ? ports : [443, 8443],
+      return_listener_port: clampInt(mihomoReturnPort.value, 1024, 65535, 17891),
+      fallback_proxy_name: captureDraft.value.mihomo_fallback_proxy_name?.trim() || 'DIRECT',
+      switch_group_name: captureDraft.value.mihomo_switch_group?.trim() || 'MengDeck-Switch',
+      block_quic_udp_443: mihomoBlockQuic.value,
+    })
+    if (!res) {
+      if (capture.lastError) {
+        errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+      }
+      return
+    }
+    mihomoGeneratedYaml.value = res.yaml
+    mihomoGeneratedReturnUrl.value = res.return_upstream_url
+    statusMessage.value = t('capture.settings.mihomoGeneratedToast')
+  } finally {
+    mihomoBusy.value = false
+  }
+}
+
+async function handleCopyMihomoYaml(): Promise<void> {
+  if (!mihomoGeneratedYaml.value) return
+  try {
+    await navigator.clipboard.writeText(mihomoGeneratedYaml.value)
+    statusMessage.value = t('capture.settings.mihomoYamlCopied')
+  } catch {
+    errorMessage.value = t('capture.settings.mihomoYamlCopyFailed')
+  }
+}
+
+async function handleTestMihomoController(): Promise<void> {
+  if (mihomoControllerBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  mihomoControllerHint.value = ''
+  const url = captureDraft.value.mihomo_controller_url?.trim() ?? ''
+  const group = captureDraft.value.mihomo_switch_group?.trim() || 'MengDeck-Switch'
+  if (!url) {
+    errorMessage.value = t('capture.settings.mihomoControllerUrlRequired')
+    return
+  }
+  mihomoControllerBusy.value = true
+  try {
+    const res = await capture.testMihomoController(url, group)
+    if (!res) {
+      if (capture.lastError) {
+        errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+      }
+      return
+    }
+    if (res.error) {
+      mihomoControllerHint.value = res.error
+      errorMessage.value = res.error
+      return
+    }
+    mihomoControllerHint.value = t('capture.settings.mihomoControllerOk', {
+      group,
+      current: res.current_proxy || '—',
+    })
+    statusMessage.value = mihomoControllerHint.value
+  } finally {
+    mihomoControllerBusy.value = false
+  }
+}
+
+function addLocalDomain(
+  kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass' | 'pacWhitelist',
+): void {
+  const inputRef =
+    kind === 'whitelist'
+      ? whitelistInput
+      : kind === 'blacklist'
+        ? blacklistInput
+        : kind === 'upstreamBypass'
+          ? upstreamBypassInput
+          : kind === 'pacWhitelist'
+            ? pacWhitelistInput
+            : bypassInput
   const val = inputRef.value.trim()
   if (!val) return
-  const key = kind === 'whitelist' ? 'decrypt_whitelist' : kind === 'blacklist' ? 'decrypt_blacklist' : 'bypass_domains'
-  if (!captureDraft.value[key].includes(val)) {
-    captureDraft.value[key].push(val)
+  const key =
+    kind === 'whitelist'
+      ? 'decrypt_whitelist'
+      : kind === 'blacklist'
+        ? 'decrypt_blacklist'
+        : kind === 'upstreamBypass'
+          ? 'upstream_bypass_domains'
+          : kind === 'pacWhitelist'
+            ? 'pac_whitelist_domains'
+            : 'bypass_domains'
+  const list = captureDraft.value[key] ?? []
+  if (!list.includes(val)) {
+    captureDraft.value[key] = [...list, val]
   }
   inputRef.value = ''
 }
 
-function removeLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass', domain: string): void {
-  const key = kind === 'whitelist' ? 'decrypt_whitelist' : kind === 'blacklist' ? 'decrypt_blacklist' : 'bypass_domains'
-  captureDraft.value[key] = captureDraft.value[key].filter((d) => d !== domain)
+function removeLocalDomain(
+  kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass' | 'pacWhitelist',
+  domain: string,
+): void {
+  const key =
+    kind === 'whitelist'
+      ? 'decrypt_whitelist'
+      : kind === 'blacklist'
+        ? 'decrypt_blacklist'
+        : kind === 'upstreamBypass'
+          ? 'upstream_bypass_domains'
+          : kind === 'pacWhitelist'
+            ? 'pac_whitelist_domains'
+            : 'bypass_domains'
+  captureDraft.value[key] = (captureDraft.value[key] ?? []).filter((d) => d !== domain)
 }
 
 function importPinningSuggestions(): void {
@@ -1578,6 +1875,10 @@ onBeforeUnmount(() => {
                     <span>{{ t('capture.settings.autoSystemProxyLabel') }}</span>
                   </label>
                   <label class="check-row">
+                    <input v-model="captureDraft.takeover_system_socks_proxy" type="checkbox" />
+                    <span>{{ t('capture.settings.takeoverSocksLabel') }}</span>
+                  </label>
+                  <label class="check-row">
                     <input v-model="captureDraft.capture_loopback" type="checkbox" />
                     <span>{{ t('capture.settings.captureLoopbackLabel') }}</span>
                   </label>
@@ -1614,6 +1915,18 @@ onBeforeUnmount(() => {
                       {{ t('capture.settings.detectUpstreamBtn') }}
                     </button>
                     <button
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      :disabled="localProxyScanBusy"
+                      @click="handleScanLocalProxies"
+                    >
+                      {{
+                        localProxyScanBusy
+                          ? t('capture.settings.scanningLocalProxies')
+                          : t('capture.settings.scanLocalProxiesBtn')
+                      }}
+                    </button>
+                    <button
                       v-if="(captureDraft.upstream_proxy_mode === 'manual' && captureDraft.manual_upstream_proxy?.trim()) || detectedUpstream"
                       type="button"
                       class="sm-btn sm-btn--sm"
@@ -1626,9 +1939,196 @@ onBeforeUnmount(() => {
                       {{ t('capture.sysProxy.detectedUpstream', { proxy: detectedUpstream }) }}
                     </span>
                   </div>
+                  <div
+                    v-if="(capture.status.tun_detected_upstream_candidates ?? []).length > 0"
+                    class="domain-block"
+                  >
+                    <span class="field-label">{{ t('capture.settings.tunCandidatesTitle') }}</span>
+                    <div class="chip-wrap">
+                      <button
+                        v-for="cand in capture.status.tun_detected_upstream_candidates"
+                        :key="cand.url"
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="capture.busy"
+                        @click="handleApplyTunCandidate(cand.url)"
+                      >
+                        <span class="sm-mono">{{ cand.url }}</span>
+                        <span>· {{ cand.label }} · {{ t('capture.settings.applyCandidateBtn') }}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <label class="check-row">
+                    <input v-model="captureDraft.always_bypass_upstream_for_local" type="checkbox" />
+                    <span>{{ t('capture.settings.alwaysBypassLocalLabel') }}</span>
+                  </label>
+                  <div class="domain-block">
+                    <span class="field-label">{{ t('capture.settings.upstreamBypassTitle') }}</span>
+                    <div class="inline-row">
+                      <input
+                        v-model="upstreamBypassInput"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.domainPlaceholder')"
+                        @keydown.enter.prevent="addLocalDomain('upstreamBypass')"
+                      />
+                      <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('upstreamBypass')">
+                        <Plus :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.addDomainBtn') }}</span>
+                      </button>
+                    </div>
+                    <div class="chip-wrap">
+                      <button
+                        v-for="d in captureDraft.upstream_bypass_domains ?? []"
+                        :key="d"
+                        type="button"
+                        class="scope-chip sm-mono"
+                        @click="removeLocalDomain('upstreamBypass', d)"
+                      >
+                        <span>{{ d }}</span>
+                        <span>×</span>
+                      </button>
+                    </div>
+                  </div>
+                  <p
+                    v-if="capture.status.detected_os_pac_url && !capture.status.active_upstream_proxy"
+                    class="section-hint sm-mono"
+                  >
+                    {{ t('capture.settings.detectedOsPacHint', { url: capture.status.detected_os_pac_url }) }}
+                  </p>
+                  <div class="domain-block">
+                    <div class="domain-head">
+                      <span class="setting-label">{{ t('capture.settings.upstreamRoutesTitle') }}</span>
+                      <button type="button" class="sm-btn sm-btn--sm" @click="addUpstreamRouteRule">
+                        <Plus :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.upstreamRouteAddBtn') }}</span>
+                      </button>
+                    </div>
+                    <span class="section-hint">{{ t('capture.settings.upstreamRoutesHint') }}</span>
+                    <div
+                      v-for="rule in captureDraft.upstream_routing_rules ?? []"
+                      :key="rule.id"
+                      class="domain-block"
+                    >
+                      <div class="inline-row">
+                        <label class="check-row">
+                          <input v-model="rule.enabled" type="checkbox" />
+                          <span>{{ t('capture.settings.reverseProxyEnabledLabel') }}</span>
+                        </label>
+                        <input
+                          v-model="rule.name"
+                          type="text"
+                          class="sm-input grow-input"
+                          :placeholder="t('capture.settings.upstreamRouteNamePlaceholder')"
+                        />
+                        <button
+                          type="button"
+                          class="sm-btn sm-btn--sm"
+                          :aria-label="t('capture.settings.upstreamRouteRemoveBtn')"
+                          @click="removeUpstreamRouteRule(rule.id)"
+                        >
+                          <Trash2 :size="12" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div class="inline-row">
+                        <input
+                          type="text"
+                          class="sm-input sm-mono grow-input"
+                          :value="rule.domains.join(', ')"
+                          :placeholder="t('capture.settings.upstreamRouteDomainsPlaceholder')"
+                          @change="updateUpstreamRouteDomains(rule, ($event.target as HTMLInputElement).value)"
+                        />
+                        <input
+                          v-model="rule.proxy_url"
+                          type="text"
+                          class="sm-input sm-mono grow-input"
+                          :placeholder="t('capture.settings.upstreamRouteProxyPlaceholder')"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <div class="domain-block">
+                    <span class="setting-label">{{ t('capture.settings.pacExtractTitle') }}</span>
+                    <span class="section-hint">{{ t('capture.settings.pacExtractHint') }}</span>
+                    <div class="inline-row">
+                      <input
+                        v-model="pacExtractInput"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.pacExtractPlaceholder')"
+                        @keydown.enter.prevent="handleExtractPacCandidates()"
+                      />
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="pacExtractBusy"
+                        @click="handleExtractPacCandidates()"
+                      >
+                        {{ t('capture.settings.pacExtractBtn') }}
+                      </button>
+                      <button
+                        v-if="capture.status.detected_os_pac_url"
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="pacExtractBusy"
+                        @click="handleExtractPacCandidates(capture.status.detected_os_pac_url)"
+                      >
+                        {{ t('capture.settings.pacExtractOsBtn') }}
+                      </button>
+                    </div>
+                    <div v-if="pacExtractedCandidates.length > 0" class="chip-wrap">
+                      <button
+                        v-for="cand in pacExtractedCandidates"
+                        :key="cand.url"
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        @click="handleApplyTunCandidate(cand.url)"
+                      >
+                        <span class="sm-mono">{{ cand.url }}</span>
+                        <span>· {{ t('capture.settings.applyCandidateBtn') }}</span>
+                      </button>
+                    </div>
+                  </div>
                   <p v-if="upstreamProbeWarning" class="upstream-probe-warn" role="alert">
                     {{ upstreamProbeWarning }}
                   </p>
+
+                  <div class="domain-block">
+                    <div class="domain-head">
+                      <span class="setting-label">{{ t('capture.settings.pacSectionTitle') }}</span>
+                      <button type="button" class="sm-btn sm-btn--sm" @click="handleCopyPacUrl">
+                        <Copy :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.copyPacUrlBtn') }}</span>
+                      </button>
+                    </div>
+                    <code class="sm-mono section-hint break-all">{{ dynamicPacUrl }}</code>
+                    <span class="section-hint">{{ t('capture.settings.pacWhitelistHint') }}</span>
+                    <div class="inline-row">
+                      <input
+                        v-model="pacWhitelistInput"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.domainPlaceholder')"
+                        @keydown.enter.prevent="addLocalDomain('pacWhitelist')"
+                      />
+                      <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('pacWhitelist')">
+                        <Plus :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.addDomainBtn') }}</span>
+                      </button>
+                    </div>
+                    <div class="chip-wrap">
+                      <button
+                        v-for="d in captureDraft.pac_whitelist_domains ?? []"
+                        :key="d"
+                        type="button"
+                        class="scope-chip sm-mono"
+                        @click="removeLocalDomain('pacWhitelist', d)"
+                      >
+                        <span>{{ d }}</span>
+                        <span>×</span>
+                      </button>
+                    </div>
+                  </div>
                 </section>
 
                 <section class="settings-section">
@@ -1658,7 +2158,7 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
                     <div class="inline-row">
-                      <input v-model="blacklistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.domainPlaceholder')" @keydown.enter.prevent="addLocalDomain('blacklist')" />
+                      <input v-model="blacklistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.decryptPatternPlaceholder')" @keydown.enter.prevent="addLocalDomain('blacklist')" />
                       <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('blacklist')">
                         <Plus :size="12" aria-hidden="true" />
                         <span>{{ t('capture.settings.addDomainBtn') }}</span>
@@ -1675,7 +2175,7 @@ onBeforeUnmount(() => {
                   <div class="domain-block">
                     <span class="field-label">{{ t('capture.settings.whitelistTitle') }}</span>
                     <div class="inline-row">
-                      <input v-model="whitelistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.domainPlaceholder')" @keydown.enter.prevent="addLocalDomain('whitelist')" />
+                      <input v-model="whitelistInput" type="text" class="sm-input sm-mono grow-input" :placeholder="t('capture.settings.decryptPatternPlaceholder')" @keydown.enter.prevent="addLocalDomain('whitelist')" />
                       <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('whitelist')">
                         <Plus :size="12" aria-hidden="true" />
                         <span>{{ t('capture.settings.addDomainBtn') }}</span>
@@ -1712,6 +2212,16 @@ onBeforeUnmount(() => {
                   </label>
 
                   <label class="check-row">
+                    <input v-model="captureDraft.strip_alt_svc_header" type="checkbox" />
+                    <span>{{ t('capture.settings.stripAltSvcLabel') }}</span>
+                  </label>
+
+                  <label class="check-row">
+                    <input v-model="captureDraft.capture_raw_tcp_preview" type="checkbox" />
+                    <span>{{ t('capture.settings.captureRawTcpPreviewLabel') }}</span>
+                  </label>
+
+                  <label class="check-row">
                     <input v-model="captureDraft.allow_insecure_upstream" type="checkbox" />
                     <span>{{ t('capture.settings.allowInsecureLabel') }}</span>
                   </label>
@@ -1719,6 +2229,227 @@ onBeforeUnmount(() => {
                   <div class="setting-row">
                     <span class="setting-label">{{ t('capture.settings.spkiFingerprintLabel') }}</span>
                     <code class="sm-mono section-hint break-all">{{ capture.caInfo?.spki_sha256_base64 || '—' }}</code>
+                  </div>
+                </section>
+
+                <section class="settings-section">
+                  <div class="section-header">
+                    <h3 class="section-title">{{ t('capture.settings.sectionReverseProxy') }}</h3>
+                    <button type="button" class="sm-btn sm-btn--sm" @click="addReverseProxyRule">
+                      <Plus :size="12" aria-hidden="true" />
+                      <span>{{ t('capture.settings.reverseProxyAddBtn') }}</span>
+                    </button>
+                  </div>
+                  <p class="section-hint">{{ t('capture.settings.reverseProxyHint') }}</p>
+                  <p
+                    v-if="!(captureDraft.reverse_proxy_rules ?? []).length"
+                    class="section-hint"
+                  >
+                    {{ t('capture.settings.reverseProxyEmpty') }}
+                  </p>
+                  <div
+                    v-for="rule in captureDraft.reverse_proxy_rules ?? []"
+                    :key="rule.id"
+                    class="domain-block"
+                  >
+                    <div class="inline-row">
+                      <label class="check-row">
+                        <input v-model="rule.enabled" type="checkbox" />
+                        <span>{{ t('capture.settings.reverseProxyEnabledLabel') }}</span>
+                      </label>
+                      <input
+                        v-model="rule.name"
+                        type="text"
+                        class="sm-input grow-input"
+                        :placeholder="t('capture.settings.reverseProxyNamePlaceholder')"
+                      />
+                      <span
+                        v-if="rule.enabled && capture.status.running && isReverseProxyActive(rule.listen_port)"
+                        class="scope-chip sm-mono is-active"
+                      >
+                        {{ t('capture.settings.reverseProxyActiveBadge', { port: rule.listen_port }) }}
+                      </span>
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :aria-label="t('capture.settings.reverseProxyRemoveBtn')"
+                        @click="removeReverseProxyRule(rule.id)"
+                      >
+                        <Trash2 :size="12" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div class="inline-row">
+                      <input
+                        v-model.number="rule.listen_port"
+                        type="number"
+                        min="1024"
+                        max="65535"
+                        class="sm-input sm-mono port-box"
+                        :aria-label="t('capture.settings.reverseProxyPortLabel')"
+                      />
+                      <input
+                        v-model="rule.target_base_url"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.reverseProxyTargetPlaceholder')"
+                      />
+                    </div>
+                    <div class="inline-row">
+                      <label class="check-row">
+                        <input v-model="rule.listen_tls" type="checkbox" />
+                        <span>{{ t('capture.settings.reverseProxyTlsLabel') }}</span>
+                      </label>
+                      <input
+                        v-if="rule.listen_tls"
+                        v-model="rule.tls_host"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.reverseProxyTlsHostPlaceholder')"
+                      />
+                    </div>
+                    <p
+                      v-if="reverseProxyError(rule.id)"
+                      class="upstream-probe-warn"
+                      role="alert"
+                    >
+                      {{ reverseProxyError(rule.id) }}
+                    </p>
+                  </div>
+                </section>
+
+                <section class="settings-section">
+                  <div class="section-header">
+                    <h3 class="section-title">{{ t('capture.settings.sectionMihomo') }}</h3>
+                    <span
+                      v-if="capture.status.mihomo_controller_active"
+                      class="scope-chip sm-mono is-active"
+                    >
+                      {{ t('capture.settings.mihomoActiveBadge') }}
+                    </span>
+                  </div>
+                  <p class="section-hint">{{ t('capture.settings.mihomoHint') }}</p>
+                  <p class="section-hint sm-mono">{{ t('capture.settings.mihomoExcludeFilterHint') }}</p>
+
+                  <div class="form-field">
+                    <span class="setting-label">{{ t('capture.settings.mihomoDomainsLabel') }}</span>
+                    <input
+                      v-model="mihomoDomainsInput"
+                      type="text"
+                      class="sm-input sm-mono"
+                      :placeholder="t('capture.settings.mihomoDomainsPlaceholder')"
+                    />
+                  </div>
+                  <div class="form-field">
+                    <span class="setting-label">{{ t('capture.settings.mihomoProcessesLabel') }}</span>
+                    <input
+                      v-model="mihomoProcessesInput"
+                      type="text"
+                      class="sm-input sm-mono"
+                      :placeholder="t('capture.settings.mihomoProcessesPlaceholder')"
+                    />
+                  </div>
+                  <div class="inline-row">
+                    <span class="setting-label">{{ t('capture.settings.mihomoPortsLabel') }}</span>
+                    <input
+                      v-model="mihomoPortsInput"
+                      type="text"
+                      class="sm-input sm-mono grow-input"
+                      placeholder="443, 8443"
+                    />
+                    <span class="setting-label">{{ t('capture.settings.mihomoReturnPortLabel') }}</span>
+                    <input
+                      v-model.number="mihomoReturnPort"
+                      type="number"
+                      min="1024"
+                      max="65535"
+                      class="sm-input sm-mono port-box"
+                    />
+                  </div>
+                  <label class="check-row">
+                    <input v-model="mihomoBlockQuic" type="checkbox" />
+                    <span>{{ t('capture.settings.mihomoBlockQuicLabel') }}</span>
+                  </label>
+                  <div class="inline-row">
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      :disabled="mihomoBusy"
+                      @click="handleGenerateMihomoYaml"
+                    >
+                      {{ t('capture.settings.mihomoGenerateBtn') }}
+                    </button>
+                    <button
+                      v-if="mihomoGeneratedYaml"
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      @click="handleCopyMihomoYaml"
+                    >
+                      <Copy :size="12" aria-hidden="true" />
+                      <span>{{ t('capture.settings.mihomoCopyBtn') }}</span>
+                    </button>
+                    <button
+                      v-if="mihomoGeneratedReturnUrl"
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      @click="handleApplyTunCandidate(mihomoGeneratedReturnUrl)"
+                    >
+                      {{ t('capture.settings.mihomoApplyReturnBtn', { url: mihomoGeneratedReturnUrl }) }}
+                    </button>
+                  </div>
+                  <pre v-if="mihomoGeneratedYaml" class="mihomo-yaml-preview sm-mono">{{ mihomoGeneratedYaml }}</pre>
+
+                  <div class="domain-block">
+                    <label class="check-row">
+                      <input v-model="captureDraft.mihomo_controller_enabled" type="checkbox" />
+                      <span>{{ t('capture.settings.mihomoControllerEnableLabel') }}</span>
+                    </label>
+                    <p class="section-hint sm-mono">{{ t('capture.settings.mihomoSecretHint') }}</p>
+                    <div class="inline-row">
+                      <input
+                        v-model="captureDraft.mihomo_controller_url"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        placeholder="http://127.0.0.1:9097"
+                      />
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="mihomoControllerBusy"
+                        @click="handleTestMihomoController"
+                      >
+                        {{ t('capture.settings.mihomoTestControllerBtn') }}
+                      </button>
+                    </div>
+                    <div class="inline-row">
+                      <input
+                        v-model="captureDraft.mihomo_switch_group"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.mihomoGroupPlaceholder')"
+                      />
+                      <input
+                        v-model="captureDraft.mihomo_fallback_proxy_name"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.mihomoFallbackPlaceholder')"
+                      />
+                      <input
+                        v-model="captureDraft.mihomo_capture_proxy_name"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.mihomoCaptureProxyPlaceholder')"
+                      />
+                    </div>
+                    <p v-if="mihomoControllerHint" class="section-hint sm-mono">
+                      {{ mihomoControllerHint }}
+                    </p>
+                    <p
+                      v-if="capture.status.mihomo_controller_error"
+                      class="upstream-probe-warn"
+                      role="alert"
+                    >
+                      {{ capture.status.mihomo_controller_error }}
+                    </p>
                   </div>
                 </section>
 
@@ -2183,6 +2914,19 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 11.5px;
   color: var(--sm-wb-text-secondary);
+}
+
+.mihomo-yaml-preview {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--sm-wb-bg);
+  border: 1px solid var(--sm-wb-border-subtle);
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre;
 }
 
 .upstream-probe-warn {

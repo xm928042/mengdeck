@@ -39,11 +39,16 @@ import {
   type CaptureBreakpointRule,
   type CaptureEntryDetail,
   type CaptureEntrySummary,
+  type CaptureGrpcDecodeResult,
   type CaptureLanInfo,
   type CaptureListFilter,
   type CaptureRewriteRule,
   type CaptureSettings,
   type CaptureStatus,
+  type DetectedLocalProxyCandidate,
+  type MihomoControllerProbeResult,
+  type MihomoMergeRequest,
+  type MihomoMergeResult,
   type CaptureUndoActionKind,
   type CaptureUndoMeta,
   type CaptureUndoResult,
@@ -263,6 +268,10 @@ export const HOST_IPC_COMMANDS = {
   captureUpdateSettings: 'capture_update_settings',
   captureSetSystemProxy: 'capture_set_system_proxy',
   captureDetectUpstreamProxy: 'capture_detect_upstream_proxy',
+  captureDetectTunUpstreamProxies: 'capture_detect_tun_upstream_proxies',
+  captureExtractPacCandidates: 'capture_extract_pac_candidates',
+  captureGenerateMihomoMergeYaml: 'capture_generate_mihomo_merge_yaml',
+  captureTestMihomoController: 'capture_test_mihomo_controller',
   captureProbeUpstreamProxy: 'capture_probe_upstream_proxy',
   captureCheckStaleProxySnapshot: 'capture_check_stale_proxy_snapshot',
   captureRestoreStaleProxy: 'capture_restore_stale_proxy',
@@ -283,6 +292,7 @@ export const HOST_IPC_COMMANDS = {
   captureResumeAllIntercepts: 'capture_resume_all_intercepts',
   captureListEntries: 'capture_list_entries',
   captureGetEntryDetail: 'capture_get_entry_detail',
+  captureDecodeGrpcEntry: 'capture_decode_grpc_entry',
   captureDeleteEntries: 'capture_delete_entries',
   captureDeleteEntriesByHost: 'capture_delete_entries_by_host',
   captureDeleteEntriesByApp: 'capture_delete_entries_by_app',
@@ -296,6 +306,7 @@ export const HOST_IPC_COMMANDS = {
   captureImportHar: 'capture_import_har',
   captureLaunchBrowser: 'capture_launch_browser',
   captureLaunchTerminal: 'capture_launch_terminal',
+  captureGetTerminalEnvCommand: 'capture_get_terminal_env_command',
   captureListRewriteRules: 'capture_list_rewrite_rules',
   captureSaveRewriteRule: 'capture_save_rewrite_rule',
   captureDeleteRewriteRule: 'capture_delete_rewrite_rule',
@@ -1606,13 +1617,26 @@ export function createBrowserDemoTransport(): HostTransport {
     port: 8888,
     bind_host: '127.0.0.1',
     auto_system_proxy: false,
+    takeover_system_socks_proxy: false,
     capture_loopback: false,
     upstream_proxy_mode: 'auto_follow_original',
     manual_upstream_proxy: null,
+    upstream_routing_rules: [],
     https_decrypt_mode: 'all',
     decrypt_whitelist: [],
     decrypt_blacklist: [],
     bypass_domains: ['localhost', '127.0.0.1', '::1', '*.local'],
+    always_bypass_upstream_for_local: true,
+    upstream_bypass_domains: [],
+    strip_alt_svc_header: true,
+    capture_raw_tcp_preview: false,
+    pac_whitelist_domains: [],
+    reverse_proxy_rules: [],
+    mihomo_controller_enabled: false,
+    mihomo_controller_url: null,
+    mihomo_switch_group: 'MengDeck-Switch',
+    mihomo_capture_proxy_name: 'MengDeck-Capture',
+    mihomo_fallback_proxy_name: 'DIRECT',
     allow_insecure_upstream: false,
     auto_bypass_https_when_ca_untrusted: true,
     breakpoint_timeout_secs: 120,
@@ -1653,6 +1677,13 @@ export function createBrowserDemoTransport(): HostTransport {
     ca_trust_state: 'untrusted',
     https_mitm_active: false,
     sys_proxy_override_interface: null,
+    tun_detected_upstream_candidates: [],
+    proxy_restore_skipped_reason: null,
+    detected_os_pac_url: null,
+    active_reverse_proxy_ports: [],
+    reverse_proxy_errors: {},
+    mihomo_controller_active: false,
+    mihomo_controller_error: null,
     can_undo: false,
     can_redo: false,
     next_undo: null,
@@ -3817,6 +3848,49 @@ export function createBrowserDemoTransport(): HostTransport {
       }
       case HOST_IPC_COMMANDS.captureDetectUpstreamProxy:
         return demoCaptureStatus.active_upstream_proxy
+      case HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies:
+        return [...(demoCaptureStatus.tun_detected_upstream_candidates ?? [])]
+      case HOST_IPC_COMMANDS.captureExtractPacCandidates: {
+        const raw = String(args.pacTextOrUrl ?? '')
+        const re = /\b(PROXY|HTTP|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+([a-zA-Z0-9._\-[\]:]+):(\d{1,5})\b/gi
+        const seen = new Set<string>()
+        const results: DetectedLocalProxyCandidate[] = []
+        let m: RegExpExecArray | null
+        while ((m = re.exec(raw)) !== null) {
+          const kind = m[1].toUpperCase()
+          const host = m[2]
+          const port = Number(m[3])
+          if (!Number.isInteger(port) || port <= 0 || port > 65535) continue
+          const scheme = kind === 'HTTPS' ? 'https' : kind.startsWith('SOCKS') ? 'socks5' : 'http'
+          const url = `${scheme}://${host}:${port}`
+          if (!seen.has(url)) {
+            seen.add(url)
+            results.push({ url, port, label: `PAC (${kind} ${host}:${port})`, protocol: scheme })
+          }
+        }
+        return results
+      }
+      case HOST_IPC_COMMANDS.captureGenerateMihomoMergeYaml: {
+        const req = (args.request ?? {}) as Partial<MihomoMergeRequest>
+        const returnPort = req.return_listener_port ?? 17891
+        const switchGroup = req.switch_group_name?.trim() || 'MengDeck-Switch'
+        const fallback = req.fallback_proxy_name?.trim() || 'DIRECT'
+        return {
+          yaml: `# Demo Mihomo Merge YAML\nlisteners:\n  - name: 'mengdeck-return'\n    type: http\n    listen: 127.0.0.1\n    port: ${returnPort}\nprepend-proxy-groups:\n  - name: '${switchGroup}'\n    type: select\n    proxies:\n      - '${fallback}'\n      - 'MengDeck-Capture'\n`,
+          return_upstream_url: `http://127.0.0.1:${returnPort}`,
+          switch_group_name: switchGroup,
+          capture_proxy_name: 'MengDeck-Capture',
+          exclude_filter_hint: '^MengDeck-Capture$',
+        } satisfies MihomoMergeResult
+      }
+      case HOST_IPC_COMMANDS.captureTestMihomoController:
+        return {
+          reachable: false,
+          group_found: false,
+          current_proxy: null,
+          available_proxies: [],
+          error: 'Demo mode does not connect to external Mihomo controllers',
+        } satisfies MihomoControllerProbeResult
       case HOST_IPC_COMMANDS.captureProbeUpstreamProxy: {
         const proxyUrl = typeof args.proxyUrl === 'string' && args.proxyUrl.trim()
           ? args.proxyUrl.trim()
@@ -3953,6 +4027,22 @@ export function createBrowserDemoTransport(): HostTransport {
       case HOST_IPC_COMMANDS.captureGetEntryDetail: {
         const id = String(args.id ?? '')
         return demoCaptureEntries.find((d) => d.summary.id === id) ?? null
+      }
+      case HOST_IPC_COMMANDS.captureDecodeGrpcEntry: {
+        return {
+          entry_id: String(args.entryId ?? ''),
+          mode: 'wire_blackbox',
+          service_name: null,
+          method_name: null,
+          input_type: null,
+          output_type: null,
+          grpc_status: null,
+          grpc_message: null,
+          grpc_encoding: null,
+          request_frames: [],
+          response_frames: [],
+          notice: 'Demo mode does not decode binary gRPC frames',
+        } satisfies CaptureGrpcDecodeResult
       }
       case HOST_IPC_COMMANDS.captureDeleteEntries: {
         const ids = new Set((args.ids as string[] | undefined) ?? [])
@@ -4351,6 +4441,29 @@ export function createBrowserDemoTransport(): HostTransport {
           emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
         }
         return 'Terminal'
+      case HOST_IPC_COMMANDS.captureGetTerminalEnvCommand: {
+        const proxyUrl = `http://${demoCaptureStatus.bind_host}:${demoCaptureStatus.port}`
+        const noProxy = demoCaptureSettings.capture_loopback ? '' : 'localhost,127.0.0.1,::1'
+        const lines = [
+          `export HTTP_PROXY='${proxyUrl}'`,
+          `export HTTPS_PROXY='${proxyUrl}'`,
+          `export ALL_PROXY='${proxyUrl}'`,
+          `export http_proxy='${proxyUrl}'`,
+          `export https_proxy='${proxyUrl}'`,
+          `export NO_PROXY='${noProxy}'`,
+          `export no_proxy='${noProxy}'`,
+        ]
+        if (demoCaInfo.cert_path) {
+          lines.push(
+            `export SSL_CERT_FILE='${demoCaInfo.cert_path}'`,
+            `export REQUESTS_CA_BUNDLE='${demoCaInfo.cert_path}'`,
+            `export NODE_EXTRA_CA_CERTS='${demoCaInfo.cert_path}'`,
+            `export CURL_CA_BUNDLE='${demoCaInfo.cert_path}'`,
+            `export DENO_CERT='${demoCaInfo.cert_path}'`,
+          )
+        }
+        return lines.join('\n')
+      }
       case HOST_IPC_COMMANDS.captureListRewriteRules:
         return demoCaptureRewriteRules.map((r) => ({ ...r }))
       case HOST_IPC_COMMANDS.captureSaveRewriteRule: {
@@ -5866,6 +5979,35 @@ export class HostClient {
     return this.invoke<string | null>(HOST_IPC_COMMANDS.captureDetectUpstreamProxy)
   }
 
+  captureDetectTunUpstreamProxies(): Promise<DetectedLocalProxyCandidate[]> {
+    return this.invoke<DetectedLocalProxyCandidate[]>(
+      HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies,
+    )
+  }
+
+  captureExtractPacCandidates(pacTextOrUrl: string): Promise<DetectedLocalProxyCandidate[]> {
+    return this.invoke<DetectedLocalProxyCandidate[]>(
+      HOST_IPC_COMMANDS.captureExtractPacCandidates,
+      { pacTextOrUrl },
+    )
+  }
+
+  captureGenerateMihomoMergeYaml(request: MihomoMergeRequest): Promise<MihomoMergeResult> {
+    return this.invoke<MihomoMergeResult>(HOST_IPC_COMMANDS.captureGenerateMihomoMergeYaml, {
+      request,
+    })
+  }
+
+  captureTestMihomoController(
+    controllerUrl: string,
+    groupName: string,
+  ): Promise<MihomoControllerProbeResult> {
+    return this.invoke<MihomoControllerProbeResult>(
+      HOST_IPC_COMMANDS.captureTestMihomoController,
+      { controllerUrl, groupName },
+    )
+  }
+
   captureProbeUpstreamProxy(proxyUrl?: string | null): Promise<UpstreamProxyProbeResult> {
     return this.invoke<UpstreamProxyProbeResult>(HOST_IPC_COMMANDS.captureProbeUpstreamProxy, {
       proxyUrl: proxyUrl ?? null,
@@ -5974,6 +6116,16 @@ export class HostClient {
     return this.invoke<CaptureEntryDetail | null>(HOST_IPC_COMMANDS.captureGetEntryDetail, { id })
   }
 
+  captureDecodeGrpcEntry(
+    entryId: string,
+    workspaceId?: string | null,
+  ): Promise<CaptureGrpcDecodeResult> {
+    return this.invoke<CaptureGrpcDecodeResult>(HOST_IPC_COMMANDS.captureDecodeGrpcEntry, {
+      entryId,
+      workspaceId: workspaceId ?? null,
+    })
+  }
+
   captureDeleteEntries(ids: string[]): Promise<number> {
     return this.invoke<number>(HOST_IPC_COMMANDS.captureDeleteEntries, { ids })
   }
@@ -6035,6 +6187,10 @@ export class HostClient {
 
   captureLaunchTerminal(): Promise<string> {
     return this.invoke<string>(HOST_IPC_COMMANDS.captureLaunchTerminal)
+  }
+
+  captureGetTerminalEnvCommand(): Promise<string> {
+    return this.invoke<string>(HOST_IPC_COMMANDS.captureGetTerminalEnvCommand)
   }
 
   captureListRewriteRules(): Promise<CaptureRewriteRule[]> {

@@ -205,6 +205,7 @@ export const DEFAULT_REQUEST_SETTINGS: RequestSettingsSpec = {
   max_response_bytes: 16 * 1024 * 1024,
   insecure_tls: false,
   auto_decompress: true,
+  via_capture_proxy: false,
 }
 
 export function createDefaultAuthSpec(): RequestAuthSpec {

@@ -178,12 +178,37 @@ async function copyTextFallback(text: string): Promise<void> {
   }
 }
 
+export async function executeApplyTunUpstream(
+  proxyUrl: string,
+  t: CaptureTranslateFn,
+  deps?: CaptureActionDeps,
+): Promise<boolean> {
+  const { capture, workbench, notifications } = resolveDeps(deps)
+  const ok = await capture.applyDetectedTunUpstream(proxyUrl)
+  if (!ok && capture.lastError) {
+    notifications.notify({
+      level: 'error',
+      source: 'capture',
+      title: formatHostError(capture.lastError, workbench.locale),
+    })
+    return false
+  }
+  notifications.notify({
+    level: 'success',
+    source: 'capture',
+    title: t('capture.toast.tunUpstreamApplied', { proxy: proxyUrl }),
+  })
+  return true
+}
+
 export async function executeCopyTerminalProxyCmd(
   t: CaptureTranslateFn,
   deps?: CaptureActionDeps,
 ): Promise<boolean> {
   const { capture, workbench, notifications } = resolveDeps(deps)
-  const cmd = buildTerminalProxyCommand(capture.status.bind_host, capture.status.port)
+  const cmd =
+    (await capture.getTerminalEnvCommand()) ??
+    buildTerminalProxyCommand(capture.status.bind_host, capture.status.port)
   try {
     if (deps?.writeClipboard) {
       await deps.writeClipboard(cmd)

@@ -11,6 +11,7 @@ import type {
   CaptureBreakpointRule,
   CaptureEntryDetail,
   CaptureEntrySummary,
+  CaptureGrpcDecodeResult,
   CaptureLanInfo,
   CaptureRewriteRule,
   CaptureSettings,
@@ -18,7 +19,11 @@ import type {
   CaptureUndoMeta,
   CaptureUndoResult,
   DesktopHostError,
+  DetectedLocalProxyCandidate,
   InterceptResolution,
+  MihomoControllerProbeResult,
+  MihomoMergeRequest,
+  MihomoMergeResult,
   PendingIntercept,
   ReplayAdvancedReport,
   ReplayAdvancedRequest,
@@ -159,13 +164,26 @@ const DEFAULT_SETTINGS: CaptureSettings = {
   port: 8888,
   bind_host: '127.0.0.1',
   auto_system_proxy: false,
+  takeover_system_socks_proxy: false,
   capture_loopback: false,
   upstream_proxy_mode: 'auto_follow_original',
   manual_upstream_proxy: null,
+  upstream_routing_rules: [],
   https_decrypt_mode: 'all',
   decrypt_whitelist: [],
   decrypt_blacklist: [],
   bypass_domains: ['localhost', '127.0.0.1', '::1', '*.local'],
+  always_bypass_upstream_for_local: true,
+  upstream_bypass_domains: [],
+  strip_alt_svc_header: true,
+  capture_raw_tcp_preview: false,
+  pac_whitelist_domains: [],
+  reverse_proxy_rules: [],
+  mihomo_controller_enabled: false,
+  mihomo_controller_url: null,
+  mihomo_switch_group: 'MengDeck-Switch',
+  mihomo_capture_proxy_name: 'MengDeck-Capture',
+  mihomo_fallback_proxy_name: 'DIRECT',
   allow_insecure_upstream: false,
   auto_bypass_https_when_ca_untrusted: true,
   breakpoint_timeout_secs: 120,
@@ -207,6 +225,13 @@ const DEFAULT_STATUS: CaptureStatus = {
   ca_trust_state: 'not_exported',
   https_mitm_active: false,
   sys_proxy_override_interface: null,
+  tun_detected_upstream_candidates: [],
+  proxy_restore_skipped_reason: null,
+  detected_os_pac_url: null,
+  active_reverse_proxy_ports: [],
+  reverse_proxy_errors: {},
+  mihomo_controller_active: false,
+  mihomo_controller_error: null,
   can_undo: false,
   can_redo: false,
   next_undo: null,
@@ -1400,6 +1425,89 @@ export const useCaptureStore = defineStore('capture', () => {
       const detected = await client.captureDetectUpstreamProxy()
       status.value = await client.captureGetStatus()
       return detected
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    }
+  }
+
+  async function detectTunUpstreamProxies(): Promise<DetectedLocalProxyCandidate[]> {
+    try {
+      const candidates = await client.captureDetectTunUpstreamProxies()
+      status.value = await client.captureGetStatus()
+      return candidates
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return []
+    }
+  }
+
+  async function extractPacCandidates(
+    pacTextOrUrl: string,
+  ): Promise<DetectedLocalProxyCandidate[]> {
+    lastError.value = null
+    try {
+      return await client.captureExtractPacCandidates(pacTextOrUrl)
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return []
+    }
+  }
+
+  async function generateMihomoMergeYaml(
+    request: MihomoMergeRequest,
+  ): Promise<MihomoMergeResult | null> {
+    lastError.value = null
+    try {
+      return await client.captureGenerateMihomoMergeYaml(request)
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    }
+  }
+
+  async function testMihomoController(
+    controllerUrl: string,
+    groupName: string,
+  ): Promise<MihomoControllerProbeResult | null> {
+    lastError.value = null
+    try {
+      return await client.captureTestMihomoController(controllerUrl, groupName)
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    }
+  }
+
+  async function applyDetectedTunUpstream(proxyUrl: string): Promise<boolean> {
+    const trimmed = proxyUrl.trim()
+    if (!trimmed) return false
+    const ok = await updateSettings({
+      ...settings.value,
+      upstream_proxy_mode: 'manual',
+      manual_upstream_proxy: trimmed,
+    })
+    if (ok) {
+      upstreamErrorBannerDismissed.value = false
+    }
+    return ok
+  }
+
+  async function getTerminalEnvCommand(): Promise<string | null> {
+    try {
+      return await client.captureGetTerminalEnvCommand()
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return null
+    }
+  }
+
+  async function decodeGrpcEntry(
+    entryId: string,
+    workspaceId?: string | null,
+  ): Promise<CaptureGrpcDecodeResult | null> {
+    try {
+      return await client.captureDecodeGrpcEntry(entryId, workspaceId)
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
       return null
@@ -3072,6 +3180,13 @@ export const useCaptureStore = defineStore('capture', () => {
     updateSettings,
     quickUpdatePort,
     detectUpstreamProxy,
+    detectTunUpstreamProxies,
+    extractPacCandidates,
+    generateMihomoMergeYaml,
+    testMihomoController,
+    decodeGrpcEntry,
+    applyDetectedTunUpstream,
+    getTerminalEnvCommand,
     probeUpstreamProxy,
     switchUpstreamToDirect,
     restoreStaleProxy,

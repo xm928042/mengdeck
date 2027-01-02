@@ -248,7 +248,14 @@ test('captureActions execute without mounted capture component and emit notifica
       },
     })
     assert.equal(copiedOk, true)
-    assert.equal(copied, cmd)
+    assert.ok(copied.includes("export HTTP_PROXY='http://127.0.0.1:8888'"))
+    assert.ok(copied.includes("export HTTPS_PROXY='http://127.0.0.1:8888'"))
+    assert.ok(copied.includes("export NO_PROXY='localhost,127.0.0.1,::1'"))
+    assert.ok(copied.includes('export SSL_CERT_FILE='))
+    assert.ok(copied.includes('export REQUESTS_CA_BUNDLE='))
+    assert.ok(copied.includes('export NODE_EXTRA_CA_CERTS='))
+    assert.ok(copied.includes('export CURL_CA_BUNDLE='))
+    assert.ok(copied.includes('export DENO_CERT='))
     assert.equal(notifications.infoHistory[0].title, 'capture.toast.envCmdCopied')
 
     const switched = await executeSwitchUpstreamToDirect(dummyT, {

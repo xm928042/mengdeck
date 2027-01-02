@@ -36,6 +36,7 @@ pub type ReplayProgressCallback = Arc<dyn Fn(usize, usize, usize) + Send + Sync>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayClientCacheKey {
     pub via_capture_proxy: bool,
+    pub skip_breakpoints: bool,
     pub capture_proxy_url: Option<String>,
     pub upstream_proxy_url: Option<String>,
     pub upstream_proxy_auth: Option<String>,
@@ -66,6 +67,12 @@ use crate::capture::types::{
 use crate::error::DesktopHostError;
 use crate::keyring::KeyringVault;
 
+/// Returns `true` when `url` specifies a `socks5://` or `socks5h://` upstream proxy.
+pub fn is_socks5_upstream_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("socks5://") || lower.starts_with("socks5h://")
+}
+
 /// Builds a cache key for pooling replay HTTP clients across consecutive requests.
 pub fn resolve_replay_client_key(
     settings: &CaptureSettings,
@@ -75,8 +82,12 @@ pub fn resolve_replay_client_key(
     vault: Option<&KeyringVault>,
     skip_breakpoints: bool,
 ) -> ReplayClientCacheKey {
-    let via_capture_proxy = !skip_breakpoints && capture_proxy_url.is_some();
-    let timeout_secs = if via_capture_proxy {
+    let is_socks_upstream = upstream_proxy_url
+        .map(is_socks5_upstream_url)
+        .unwrap_or(false);
+    let via_capture_proxy =
+        capture_proxy_url.is_some() && (!skip_breakpoints || is_socks_upstream);
+    let timeout_secs = if via_capture_proxy && !skip_breakpoints {
         settings.breakpoint_timeout_secs.saturating_add(30)
     } else {
         30
@@ -95,6 +106,7 @@ pub fn resolve_replay_client_key(
 
     ReplayClientCacheKey {
         via_capture_proxy,
+        skip_breakpoints,
         capture_proxy_url: via_capture_proxy
             .then(|| capture_proxy_url.map(str::to_string))
             .flatten(),
@@ -145,13 +157,17 @@ pub fn build_replay_client_from_key(
             }
         }
     } else if let Some(up) = key.upstream_proxy_url.as_deref() {
-        if let Ok(mut proxy) = Proxy::all(up) {
-            if let Some(cred) = key.upstream_proxy_auth.as_deref() {
-                let (user, pass) = cred.split_once(':').unwrap_or((cred, ""));
-                proxy = proxy.basic_auth(user, pass);
-            }
-            client_builder = client_builder.proxy(proxy);
+        let mut proxy = Proxy::all(up).map_err(|err| {
+            DesktopHostError::invalid_input(
+                format!("无效的上游代理地址（{up}）：{err}"),
+                format!("Invalid upstream proxy URL ({up}): {err}"),
+            )
+        })?;
+        if let Some(cred) = key.upstream_proxy_auth.as_deref() {
+            let (user, pass) = cred.split_once(':').unwrap_or((cred, ""));
+            proxy = proxy.basic_auth(user, pass);
         }
+        client_builder = client_builder.proxy(proxy);
     } else {
         client_builder = client_builder.no_proxy();
     }
@@ -363,6 +379,7 @@ async fn execute_replay_request(
     settings: &CaptureSettings,
     upstream_proxy_url: Option<&str>,
     via_capture_proxy: bool,
+    skip_breakpoints: bool,
     next_seq: i64,
     mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     on_upstream_error: Option<&UpstreamErrorCallback>,
@@ -418,6 +435,7 @@ async fn execute_replay_request(
                 ),
                 client_pid: Some(std::process::id()),
                 client_app_kind: crate::capture::types::ClientAppKind::Replay,
+                outbound_route: upstream_proxy_url.map(|_| "upstream".to_string()),
             },
             reason: String::new(),
             protocol: "HTTP/1.1".to_string(),
@@ -473,6 +491,9 @@ async fn execute_replay_request(
     }
     if via_capture_proxy {
         req_builder = req_builder.header(CAPTURE_REPLAY_NO_RECORD_HEADER, "1");
+        if skip_breakpoints {
+            req_builder = req_builder.header("x-simmock-skip-breakpoints", "1");
+        }
     }
     if !source.request_body_blob.is_empty() {
         req_builder = req_builder.body(source.request_body_blob.clone());
@@ -657,6 +678,7 @@ async fn execute_replay_request(
             client_app_name: Some(crate::capture::app_resolver::REPLAY_CLIENT_APP_NAME.to_string()),
             client_pid: Some(std::process::id()),
             client_app_kind: crate::capture::types::ClientAppKind::Replay,
+            outbound_route: upstream_proxy_url.map(|_| "upstream".to_string()),
         },
         reason,
         protocol,
@@ -761,6 +783,7 @@ pub async fn replay_single_entry_with_options(
         settings,
         upstream_proxy_url,
         via_capture_proxy,
+        skip_breakpoints,
         next_seq(),
         None,
         on_upstream_error.as_ref(),
@@ -911,6 +934,7 @@ pub async fn replay_advanced(
                             &settings_c,
                             up_proxy_c.as_deref(),
                             via_capture_proxy,
+                            req.skip_breakpoints,
                             next_seq_c(),
                             worker_cancel.as_mut(),
                             on_upstream_err_c.as_ref(),
@@ -1027,6 +1051,7 @@ pub async fn replay_advanced(
                         &settings_c,
                         up_proxy_c.as_deref(),
                         via_capture_proxy,
+                        req.skip_breakpoints,
                         next_seq_c(),
                         task_cancel.as_mut(),
                         on_upstream_err_c.as_ref(),
@@ -1189,6 +1214,7 @@ mod tests {
                 client_app_name: None,
                 client_pid: None,
                 client_app_kind: crate::capture::types::ClientAppKind::Unknown,
+                outbound_route: None,
             },
             reason: "OK".to_string(),
             protocol: "HTTP/1.1".to_string(),
@@ -1304,6 +1330,7 @@ mod tests {
             Url::parse("file:///etc/passwd").expect("file url"),
             &settings,
             None,
+            false,
             false,
             12,
             None,

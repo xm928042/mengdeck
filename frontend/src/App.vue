@@ -76,6 +76,7 @@ import {
   setCompletionWorkspaceVars,
 } from './utils/tplCompletionProvider.ts'
 import {
+  executeApplyTunUpstream,
   executeCopyTerminalProxyCmd,
   executeDismissStaleProxy,
   executeLaunchCaptureBrowser,
@@ -324,15 +325,29 @@ function buildLiveIssueDescriptors(): LiveIssueDescriptor[] {
     !capture.tunBannerDismissed
   ) {
     const iface = capture.status.sys_proxy_override_interface
+    const topCandidate =
+      capture.settings.upstream_proxy_mode !== 'manual'
+        ? capture.status.tun_detected_upstream_candidates?.[0]
+        : undefined
     items.push({
       key: 'capture_tun_override',
-      signature: iface,
+      signature: `${iface}:${topCandidate?.url ?? ''}`,
       level: 'warning',
       source: 'capture',
       title: t('capture.guide.tunOverrideTitle', { iface }),
       detail: t('capture.guide.tunOverrideDesc'),
       shouldToast: inCaptureView,
       actions: [
+        ...(topCandidate
+          ? [
+              {
+                id: 'apply-tun-upstream',
+                label: t('capture.guide.applyTunUpstreamBtn', { proxy: topCandidate.url }),
+                variant: 'primary' as const,
+                onClick: () => executeApplyTunUpstream(topCandidate.url, t),
+              },
+            ]
+          : []),
         {
           id: 'launch-browser',
           label: t('capture.guide.launchBrowserNowBtn'),
@@ -344,6 +359,27 @@ function buildLiveIssueDescriptors(): LiveIssueDescriptor[] {
           label: t('capture.guide.launchTerminalNowBtn'),
           variant: 'ghost',
           onClick: () => executeLaunchCaptureTerminal(t),
+        },
+      ],
+    })
+  }
+
+  if (capture.status.proxy_restore_skipped_reason) {
+    const reason = capture.status.proxy_restore_skipped_reason
+    items.push({
+      key: 'capture_proxy_restore_skipped',
+      signature: reason,
+      level: 'info',
+      source: 'capture',
+      title: t('capture.guide.proxyRestoreSkippedTitle'),
+      detail: t('capture.toast.proxyRestoreSkipped', { reason }),
+      shouldToast: true,
+      actions: [
+        {
+          id: 'open-proxy-settings',
+          label: t('capture.guide.openProxySettingsBtn'),
+          variant: 'ghost',
+          onClick: () => openCaptureSettings(),
         },
       ],
     })
@@ -513,6 +549,8 @@ watch(
     capture.status.upstream_proxy_error,
     capture.status.system_proxy_enabled,
     capture.status.sys_proxy_override_interface,
+    capture.status.tun_detected_upstream_candidates?.map((c) => c.url).join('|') ?? '',
+    capture.status.proxy_restore_skipped_reason ?? '',
     capture.status.running,
     capture.status.bind_host,
     capture.status.port,

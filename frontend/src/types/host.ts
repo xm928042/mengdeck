@@ -321,6 +321,7 @@ export interface RequestSettingsSpec {
   max_response_bytes: number | null
   insecure_tls: boolean
   auto_decompress: boolean
+  via_capture_proxy?: boolean
 }
 
 export interface RequestKvItem {
@@ -566,6 +567,7 @@ export interface DebugHttpRequest {
   max_response_bytes?: number | null
   insecure_tls?: boolean
   auto_decompress?: boolean
+  proxy_url?: string | null
   assertions?: AssertionSpec[]
   extract_rules?: RequestExtractRuleSpec[]
   pre_steps?: ScenarioStepSpec[]
@@ -1138,17 +1140,49 @@ export interface CaptureBookmark {
   label: string
 }
 
+export interface ReverseProxyRule {
+  id: string
+  name: string
+  enabled: boolean
+  listen_host: string
+  listen_port: number
+  target_base_url: string
+  listen_tls?: boolean
+  tls_host?: string | null
+}
+
+export interface UpstreamRouteRule {
+  id: string
+  name: string
+  enabled: boolean
+  domains: string[]
+  proxy_url?: string | null
+}
+
 export interface CaptureSettings {
   port: number
   bind_host: string
   auto_system_proxy: boolean
+  takeover_system_socks_proxy?: boolean
   capture_loopback: boolean
   upstream_proxy_mode: UpstreamProxyMode
   manual_upstream_proxy: string | null
+  upstream_routing_rules?: UpstreamRouteRule[]
   https_decrypt_mode: HttpsDecryptMode
   decrypt_whitelist: string[]
   decrypt_blacklist: string[]
   bypass_domains: string[]
+  always_bypass_upstream_for_local?: boolean
+  upstream_bypass_domains?: string[]
+  strip_alt_svc_header?: boolean
+  capture_raw_tcp_preview?: boolean
+  pac_whitelist_domains?: string[]
+  reverse_proxy_rules?: ReverseProxyRule[]
+  mihomo_controller_enabled?: boolean
+  mihomo_controller_url?: string | null
+  mihomo_switch_group?: string
+  mihomo_capture_proxy_name?: string
+  mihomo_fallback_proxy_name?: string
   allow_insecure_upstream: boolean
   auto_bypass_https_when_ca_untrusted: boolean
   breakpoint_timeout_secs: number
@@ -1214,6 +1248,13 @@ export interface CaptureUndoResult {
   next_redo: CaptureUndoMeta | null
 }
 
+export interface DetectedLocalProxyCandidate {
+  url: string
+  port: number
+  label: string
+  protocol: string
+}
+
 export interface CaptureStatus {
   running: boolean
   port: number
@@ -1233,10 +1274,66 @@ export interface CaptureStatus {
   ca_trust_state: CaTrustState
   https_mitm_active: boolean
   sys_proxy_override_interface: string | null
+  tun_detected_upstream_candidates?: DetectedLocalProxyCandidate[]
+  proxy_restore_skipped_reason?: string | null
+  detected_os_pac_url?: string | null
+  active_reverse_proxy_ports?: number[]
+  reverse_proxy_errors?: Record<string, string>
+  mihomo_controller_active?: boolean
+  mihomo_controller_error?: string | null
   can_undo?: boolean
   can_redo?: boolean
   next_undo?: CaptureUndoMeta | null
   next_redo?: CaptureUndoMeta | null
+}
+
+export interface MihomoMergeRequest {
+  domains: string[]
+  process_names?: string[]
+  ports?: number[]
+  return_listener_port?: number
+  fallback_proxy_name?: string
+  switch_group_name?: string
+  block_quic_udp_443?: boolean
+}
+
+export interface MihomoMergeResult {
+  yaml: string
+  return_upstream_url: string
+  switch_group_name: string
+  capture_proxy_name: string
+  exclude_filter_hint: string
+}
+
+export interface MihomoControllerProbeResult {
+  reachable: boolean
+  group_found: boolean
+  current_proxy: string | null
+  available_proxies: string[]
+  error: string | null
+}
+
+export interface CaptureGrpcDecodedFrame {
+  index: number
+  compressed: boolean
+  byte_len: number
+  json: JsonValue
+  decode_error: string | null
+}
+
+export interface CaptureGrpcDecodeResult {
+  entry_id: string
+  mode: 'schema' | 'wire_blackbox' | string
+  service_name: string | null
+  method_name: string | null
+  input_type: string | null
+  output_type: string | null
+  grpc_status: string | null
+  grpc_message: string | null
+  grpc_encoding: string | null
+  request_frames: CaptureGrpcDecodedFrame[]
+  response_frames: CaptureGrpcDecodedFrame[]
+  notice: string | null
 }
 
 export interface UpstreamProxyProbeResult {
@@ -1283,6 +1380,7 @@ export interface CaptureEntrySummary {
   client_app_name?: string | null
   client_pid?: number | null
   client_app_kind?: ClientAppKind
+  outbound_route?: string | null
 }
 
 export interface CapturedWsFrame {

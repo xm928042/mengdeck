@@ -22,6 +22,7 @@ export interface NormalizedRequestSettings {
   max_response_bytes: number
   insecure_tls: boolean
   auto_decompress: boolean
+  via_capture_proxy: boolean
 }
 
 export function getMaxResponseMb(spec: RequestSettingsSpec): number {
@@ -55,6 +56,7 @@ export function normalizeRequestSettings(spec: RequestSettingsSpec): NormalizedR
     max_response_bytes: mb * REQUEST_SETTINGS_LIMITS.bytesPerMiB,
     insecure_tls: Boolean(spec.insecure_tls),
     auto_decompress: Boolean(spec.auto_decompress),
+    via_capture_proxy: Boolean(spec.via_capture_proxy),
   }
 }
 
@@ -142,6 +144,7 @@ export function countCustomizedSettings(spec: RequestSettingsSpec): number {
   if (current.follow_redirects && current.max_redirects !== defaults.max_redirects) count += 1
   if (current.auto_decompress !== defaults.auto_decompress) count += 1
   if (current.insecure_tls !== defaults.insecure_tls) count += 1
+  if (current.via_capture_proxy !== defaults.via_capture_proxy) count += 1
   return count
 }
 
