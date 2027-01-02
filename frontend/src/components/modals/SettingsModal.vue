@@ -97,6 +97,16 @@ const detectedUpstream = ref<string | null>(null)
 const upstreamProbeWarning = ref('')
 const upstreamProbeBusy = ref(false)
 const localProxyScanBusy = ref(false)
+const mihomoDomainsInput = ref('')
+const mihomoProcessesInput = ref('')
+const mihomoPortsInput = ref('443, 8443')
+const mihomoReturnPort = ref(17891)
+const mihomoBlockQuic = ref(true)
+const mihomoGeneratedYaml = ref('')
+const mihomoGeneratedReturnUrl = ref('')
+const mihomoBusy = ref(false)
+const mihomoControllerBusy = ref(false)
+const mihomoControllerHint = ref('')
 
 // OS Keychain Credentials State (NEVER caches or echoes secret values)
 const secretScope = ref('server-sync')
@@ -217,6 +227,7 @@ const quickScopes = computed<QuickScopeChip[]>(() => {
     })
   }
   chips.push({ scope: 'capture/upstream-proxy', label: 'capture/upstream-proxy' })
+  chips.push({ scope: 'capture/mihomo-controller', label: 'capture/mihomo-controller' })
   chips.push({ scope: 'server-sync', label: 'server-sync' })
   return chips
 })
@@ -291,6 +302,11 @@ function syncCaptureDraft(): void {
     strip_alt_svc_header: capture.settings.strip_alt_svc_header ?? true,
     pac_whitelist_domains: [...(capture.settings.pac_whitelist_domains ?? [])],
     reverse_proxy_rules: (capture.settings.reverse_proxy_rules ?? []).map((r) => ({ ...r })),
+    mihomo_controller_enabled: capture.settings.mihomo_controller_enabled ?? false,
+    mihomo_controller_url: capture.settings.mihomo_controller_url ?? null,
+    mihomo_switch_group: capture.settings.mihomo_switch_group ?? 'MengDeck-Switch',
+    mihomo_capture_proxy_name: capture.settings.mihomo_capture_proxy_name ?? 'MengDeck-Capture',
+    mihomo_fallback_proxy_name: capture.settings.mihomo_fallback_proxy_name ?? 'DIRECT',
     hidden_hosts: [...(capture.settings.hidden_hosts ?? [])],
     hidden_apps: [...(capture.settings.hidden_apps ?? [])],
     pinned_bookmarks: [...(capture.settings.pinned_bookmarks ?? [])],
@@ -741,6 +757,13 @@ async function handleSaveCaptureSettings(): Promise<void> {
       listen_port: Math.round(Number(r.listen_port)),
       target_base_url: r.target_base_url.trim(),
     })),
+    mihomo_controller_enabled: Boolean(captureDraft.value.mihomo_controller_enabled),
+    mihomo_controller_url: captureDraft.value.mihomo_controller_url?.trim() || null,
+    mihomo_switch_group: captureDraft.value.mihomo_switch_group?.trim() || 'MengDeck-Switch',
+    mihomo_capture_proxy_name:
+      captureDraft.value.mihomo_capture_proxy_name?.trim() || 'MengDeck-Capture',
+    mihomo_fallback_proxy_name:
+      captureDraft.value.mihomo_fallback_proxy_name?.trim() || 'DIRECT',
   }
   const ok = await capture.updateSettings(sanitized)
   if (!ok && capture.lastError) {
@@ -890,6 +913,92 @@ function isReverseProxyActive(port: number): boolean {
 
 function reverseProxyError(id: string): string | undefined {
   return capture.status.reverse_proxy_errors?.[id]
+}
+
+function splitCsvOrLines(raw: string): string[] {
+  return raw
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function handleGenerateMihomoYaml(): Promise<void> {
+  if (mihomoBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  const domains = splitCsvOrLines(mihomoDomainsInput.value)
+  const processNames = splitCsvOrLines(mihomoProcessesInput.value)
+  const ports = splitCsvOrLines(mihomoPortsInput.value)
+    .map((s) => Math.round(Number(s)))
+    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535)
+  mihomoBusy.value = true
+  try {
+    const res = await capture.generateMihomoMergeYaml({
+      domains,
+      process_names: processNames,
+      ports: ports.length > 0 ? ports : [443, 8443],
+      return_listener_port: clampInt(mihomoReturnPort.value, 1024, 65535, 17891),
+      fallback_proxy_name: captureDraft.value.mihomo_fallback_proxy_name?.trim() || 'DIRECT',
+      switch_group_name: captureDraft.value.mihomo_switch_group?.trim() || 'MengDeck-Switch',
+      block_quic_udp_443: mihomoBlockQuic.value,
+    })
+    if (!res) {
+      if (capture.lastError) {
+        errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+      }
+      return
+    }
+    mihomoGeneratedYaml.value = res.yaml
+    mihomoGeneratedReturnUrl.value = res.return_upstream_url
+    statusMessage.value = t('capture.settings.mihomoGeneratedToast')
+  } finally {
+    mihomoBusy.value = false
+  }
+}
+
+async function handleCopyMihomoYaml(): Promise<void> {
+  if (!mihomoGeneratedYaml.value) return
+  try {
+    await navigator.clipboard.writeText(mihomoGeneratedYaml.value)
+    statusMessage.value = t('capture.settings.mihomoYamlCopied')
+  } catch {
+    errorMessage.value = t('capture.settings.mihomoYamlCopyFailed')
+  }
+}
+
+async function handleTestMihomoController(): Promise<void> {
+  if (mihomoControllerBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  mihomoControllerHint.value = ''
+  const url = captureDraft.value.mihomo_controller_url?.trim() ?? ''
+  const group = captureDraft.value.mihomo_switch_group?.trim() || 'MengDeck-Switch'
+  if (!url) {
+    errorMessage.value = t('capture.settings.mihomoControllerUrlRequired')
+    return
+  }
+  mihomoControllerBusy.value = true
+  try {
+    const res = await capture.testMihomoController(url, group)
+    if (!res) {
+      if (capture.lastError) {
+        errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+      }
+      return
+    }
+    if (res.error) {
+      mihomoControllerHint.value = res.error
+      errorMessage.value = res.error
+      return
+    }
+    mihomoControllerHint.value = t('capture.settings.mihomoControllerOk', {
+      group,
+      current: res.current_proxy || '—',
+    })
+    statusMessage.value = mihomoControllerHint.value
+  } finally {
+    mihomoControllerBusy.value = false
+  }
 }
 
 function addLocalDomain(
@@ -2027,6 +2136,142 @@ onBeforeUnmount(() => {
                 </section>
 
                 <section class="settings-section">
+                  <div class="section-header">
+                    <h3 class="section-title">{{ t('capture.settings.sectionMihomo') }}</h3>
+                    <span
+                      v-if="capture.status.mihomo_controller_active"
+                      class="scope-chip sm-mono is-active"
+                    >
+                      {{ t('capture.settings.mihomoActiveBadge') }}
+                    </span>
+                  </div>
+                  <p class="section-hint">{{ t('capture.settings.mihomoHint') }}</p>
+                  <p class="section-hint sm-mono">{{ t('capture.settings.mihomoExcludeFilterHint') }}</p>
+
+                  <div class="form-field">
+                    <span class="setting-label">{{ t('capture.settings.mihomoDomainsLabel') }}</span>
+                    <input
+                      v-model="mihomoDomainsInput"
+                      type="text"
+                      class="sm-input sm-mono"
+                      :placeholder="t('capture.settings.mihomoDomainsPlaceholder')"
+                    />
+                  </div>
+                  <div class="form-field">
+                    <span class="setting-label">{{ t('capture.settings.mihomoProcessesLabel') }}</span>
+                    <input
+                      v-model="mihomoProcessesInput"
+                      type="text"
+                      class="sm-input sm-mono"
+                      :placeholder="t('capture.settings.mihomoProcessesPlaceholder')"
+                    />
+                  </div>
+                  <div class="inline-row">
+                    <span class="setting-label">{{ t('capture.settings.mihomoPortsLabel') }}</span>
+                    <input
+                      v-model="mihomoPortsInput"
+                      type="text"
+                      class="sm-input sm-mono grow-input"
+                      placeholder="443, 8443"
+                    />
+                    <span class="setting-label">{{ t('capture.settings.mihomoReturnPortLabel') }}</span>
+                    <input
+                      v-model.number="mihomoReturnPort"
+                      type="number"
+                      min="1024"
+                      max="65535"
+                      class="sm-input sm-mono port-box"
+                    />
+                  </div>
+                  <label class="check-row">
+                    <input v-model="mihomoBlockQuic" type="checkbox" />
+                    <span>{{ t('capture.settings.mihomoBlockQuicLabel') }}</span>
+                  </label>
+                  <div class="inline-row">
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      :disabled="mihomoBusy"
+                      @click="handleGenerateMihomoYaml"
+                    >
+                      {{ t('capture.settings.mihomoGenerateBtn') }}
+                    </button>
+                    <button
+                      v-if="mihomoGeneratedYaml"
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      @click="handleCopyMihomoYaml"
+                    >
+                      <Copy :size="12" aria-hidden="true" />
+                      <span>{{ t('capture.settings.mihomoCopyBtn') }}</span>
+                    </button>
+                    <button
+                      v-if="mihomoGeneratedReturnUrl"
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      @click="handleApplyTunCandidate(mihomoGeneratedReturnUrl)"
+                    >
+                      {{ t('capture.settings.mihomoApplyReturnBtn', { url: mihomoGeneratedReturnUrl }) }}
+                    </button>
+                  </div>
+                  <pre v-if="mihomoGeneratedYaml" class="mihomo-yaml-preview sm-mono">{{ mihomoGeneratedYaml }}</pre>
+
+                  <div class="domain-block">
+                    <label class="check-row">
+                      <input v-model="captureDraft.mihomo_controller_enabled" type="checkbox" />
+                      <span>{{ t('capture.settings.mihomoControllerEnableLabel') }}</span>
+                    </label>
+                    <p class="section-hint sm-mono">{{ t('capture.settings.mihomoSecretHint') }}</p>
+                    <div class="inline-row">
+                      <input
+                        v-model="captureDraft.mihomo_controller_url"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        placeholder="http://127.0.0.1:9097"
+                      />
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="mihomoControllerBusy"
+                        @click="handleTestMihomoController"
+                      >
+                        {{ t('capture.settings.mihomoTestControllerBtn') }}
+                      </button>
+                    </div>
+                    <div class="inline-row">
+                      <input
+                        v-model="captureDraft.mihomo_switch_group"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.mihomoGroupPlaceholder')"
+                      />
+                      <input
+                        v-model="captureDraft.mihomo_fallback_proxy_name"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.mihomoFallbackPlaceholder')"
+                      />
+                      <input
+                        v-model="captureDraft.mihomo_capture_proxy_name"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.mihomoCaptureProxyPlaceholder')"
+                      />
+                    </div>
+                    <p v-if="mihomoControllerHint" class="section-hint sm-mono">
+                      {{ mihomoControllerHint }}
+                    </p>
+                    <p
+                      v-if="capture.status.mihomo_controller_error"
+                      class="upstream-probe-warn"
+                      role="alert"
+                    >
+                      {{ capture.status.mihomo_controller_error }}
+                    </p>
+                  </div>
+                </section>
+
+                <section class="settings-section">
                   <h3 class="section-title">{{ t('capture.settings.sectionThrottle') }}</h3>
                   <div class="setting-row">
                     <span class="setting-label">{{ t('capture.settings.throttleProfileLabel') }}</span>
@@ -2487,6 +2732,19 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 11.5px;
   color: var(--sm-wb-text-secondary);
+}
+
+.mihomo-yaml-preview {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--sm-wb-bg);
+  border: 1px solid var(--sm-wb-border-subtle);
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre;
 }
 
 .upstream-probe-warn {

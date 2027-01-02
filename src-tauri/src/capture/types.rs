@@ -239,6 +239,28 @@ pub struct CaptureSettings {
     pub hidden_apps: Vec<String>,
     #[serde(default)]
     pub pinned_bookmarks: Vec<CaptureBookmark>,
+    #[serde(default)]
+    pub mihomo_controller_enabled: bool,
+    #[serde(default)]
+    pub mihomo_controller_url: Option<String>,
+    #[serde(default = "default_mihomo_switch_group_setting")]
+    pub mihomo_switch_group: String,
+    #[serde(default = "default_mihomo_capture_proxy_setting")]
+    pub mihomo_capture_proxy_name: String,
+    #[serde(default = "default_mihomo_fallback_proxy_setting")]
+    pub mihomo_fallback_proxy_name: String,
+}
+
+fn default_mihomo_switch_group_setting() -> String {
+    crate::capture::mihomo::MIHOMO_SWITCH_GROUP_NAME.to_string()
+}
+
+fn default_mihomo_capture_proxy_setting() -> String {
+    crate::capture::mihomo::MIHOMO_CAPTURE_PROXY_NAME.to_string()
+}
+
+fn default_mihomo_fallback_proxy_setting() -> String {
+    "DIRECT".to_string()
 }
 
 impl Default for CaptureSettings {
@@ -279,6 +301,11 @@ impl Default for CaptureSettings {
             identify_client_app: true,
             hidden_apps: Vec::new(),
             pinned_bookmarks: Vec::new(),
+            mihomo_controller_enabled: false,
+            mihomo_controller_url: None,
+            mihomo_switch_group: default_mihomo_switch_group_setting(),
+            mihomo_capture_proxy_name: default_mihomo_capture_proxy_setting(),
+            mihomo_fallback_proxy_name: default_mihomo_fallback_proxy_setting(),
         }
     }
 }
@@ -643,6 +670,37 @@ impl CaptureSettings {
             }
         }
 
+        let ctrl_url_trimmed = self
+            .mihomo_controller_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if self.mihomo_controller_enabled || !ctrl_url_trimmed.is_empty() {
+            crate::capture::mihomo::validate_controller_url(ctrl_url_trimmed)?;
+            let switch_group = crate::capture::mihomo::validate_mihomo_token(
+                &self.mihomo_switch_group,
+                "Mihomo 切换组名称",
+                "Mihomo switch group name",
+            )?;
+            let capture_proxy = crate::capture::mihomo::validate_mihomo_token(
+                &self.mihomo_capture_proxy_name,
+                "Mihomo 抓包代理名称",
+                "Mihomo capture proxy name",
+            )?;
+            let fallback_proxy = crate::capture::mihomo::validate_mihomo_token(
+                &self.mihomo_fallback_proxy_name,
+                "Mihomo 默认出口名称",
+                "Mihomo fallback proxy name",
+            )?;
+            if capture_proxy == fallback_proxy {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_mihomo_config",
+                    format!("Mihomo 切换组「{switch_group}」的抓包代理与默认出口名称不能相同"),
+                    format!("Mihomo switch group '{switch_group}' capture proxy and fallback proxy must differ"),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
@@ -725,6 +783,10 @@ pub struct CaptureStatus {
     pub active_reverse_proxy_ports: Vec<u16>,
     #[serde(default)]
     pub reverse_proxy_errors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mihomo_controller_active: bool,
+    #[serde(default)]
+    pub mihomo_controller_error: Option<String>,
     #[serde(default)]
     pub can_undo: bool,
     #[serde(default)]

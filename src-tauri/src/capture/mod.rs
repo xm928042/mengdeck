@@ -5,6 +5,7 @@ pub mod app_resolver;
 pub mod breakpoints;
 pub mod capture_store;
 pub mod manager;
+pub mod mihomo;
 pub mod mitm_ca;
 pub mod proxy_server;
 pub mod replay;

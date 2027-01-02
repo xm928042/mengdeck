@@ -45,6 +45,9 @@ import {
   type CaptureSettings,
   type CaptureStatus,
   type DetectedLocalProxyCandidate,
+  type MihomoControllerProbeResult,
+  type MihomoMergeRequest,
+  type MihomoMergeResult,
   type CaptureUndoActionKind,
   type CaptureUndoMeta,
   type CaptureUndoResult,
@@ -265,6 +268,8 @@ export const HOST_IPC_COMMANDS = {
   captureSetSystemProxy: 'capture_set_system_proxy',
   captureDetectUpstreamProxy: 'capture_detect_upstream_proxy',
   captureDetectTunUpstreamProxies: 'capture_detect_tun_upstream_proxies',
+  captureGenerateMihomoMergeYaml: 'capture_generate_mihomo_merge_yaml',
+  captureTestMihomoController: 'capture_test_mihomo_controller',
   captureProbeUpstreamProxy: 'capture_probe_upstream_proxy',
   captureCheckStaleProxySnapshot: 'capture_check_stale_proxy_snapshot',
   captureRestoreStaleProxy: 'capture_restore_stale_proxy',
@@ -1621,6 +1626,11 @@ export function createBrowserDemoTransport(): HostTransport {
     strip_alt_svc_header: true,
     pac_whitelist_domains: [],
     reverse_proxy_rules: [],
+    mihomo_controller_enabled: false,
+    mihomo_controller_url: null,
+    mihomo_switch_group: 'MengDeck-Switch',
+    mihomo_capture_proxy_name: 'MengDeck-Capture',
+    mihomo_fallback_proxy_name: 'DIRECT',
     allow_insecure_upstream: false,
     auto_bypass_https_when_ca_untrusted: true,
     breakpoint_timeout_secs: 120,
@@ -1666,6 +1676,8 @@ export function createBrowserDemoTransport(): HostTransport {
     detected_os_pac_url: null,
     active_reverse_proxy_ports: [],
     reverse_proxy_errors: {},
+    mihomo_controller_active: false,
+    mihomo_controller_error: null,
     can_undo: false,
     can_redo: false,
     next_undo: null,
@@ -3832,6 +3844,27 @@ export function createBrowserDemoTransport(): HostTransport {
         return demoCaptureStatus.active_upstream_proxy
       case HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies:
         return [...(demoCaptureStatus.tun_detected_upstream_candidates ?? [])]
+      case HOST_IPC_COMMANDS.captureGenerateMihomoMergeYaml: {
+        const req = (args.request ?? {}) as Partial<MihomoMergeRequest>
+        const returnPort = req.return_listener_port ?? 17891
+        const switchGroup = req.switch_group_name?.trim() || 'MengDeck-Switch'
+        const fallback = req.fallback_proxy_name?.trim() || 'DIRECT'
+        return {
+          yaml: `# Demo Mihomo Merge YAML\nlisteners:\n  - name: 'mengdeck-return'\n    type: http\n    listen: 127.0.0.1\n    port: ${returnPort}\nprepend-proxy-groups:\n  - name: '${switchGroup}'\n    type: select\n    proxies:\n      - '${fallback}'\n      - 'MengDeck-Capture'\n`,
+          return_upstream_url: `http://127.0.0.1:${returnPort}`,
+          switch_group_name: switchGroup,
+          capture_proxy_name: 'MengDeck-Capture',
+          exclude_filter_hint: '^MengDeck-Capture$',
+        } satisfies MihomoMergeResult
+      }
+      case HOST_IPC_COMMANDS.captureTestMihomoController:
+        return {
+          reachable: false,
+          group_found: false,
+          current_proxy: null,
+          available_proxies: [],
+          error: 'Demo mode does not connect to external Mihomo controllers',
+        } satisfies MihomoControllerProbeResult
       case HOST_IPC_COMMANDS.captureProbeUpstreamProxy: {
         const proxyUrl = typeof args.proxyUrl === 'string' && args.proxyUrl.trim()
           ? args.proxyUrl.trim()
@@ -5907,6 +5940,22 @@ export class HostClient {
   captureDetectTunUpstreamProxies(): Promise<DetectedLocalProxyCandidate[]> {
     return this.invoke<DetectedLocalProxyCandidate[]>(
       HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies,
+    )
+  }
+
+  captureGenerateMihomoMergeYaml(request: MihomoMergeRequest): Promise<MihomoMergeResult> {
+    return this.invoke<MihomoMergeResult>(HOST_IPC_COMMANDS.captureGenerateMihomoMergeYaml, {
+      request,
+    })
+  }
+
+  captureTestMihomoController(
+    controllerUrl: string,
+    groupName: string,
+  ): Promise<MihomoControllerProbeResult> {
+    return this.invoke<MihomoControllerProbeResult>(
+      HOST_IPC_COMMANDS.captureTestMihomoController,
+      { controllerUrl, groupName },
     )
   }
 

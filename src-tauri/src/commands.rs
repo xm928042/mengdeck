@@ -1628,6 +1628,23 @@ pub async fn capture_detect_tun_upstream_proxies(
 }
 
 #[tauri::command]
+pub fn capture_generate_mihomo_merge_yaml(
+    capture: State<'_, CaptureManager>,
+    request: crate::capture::mihomo::MihomoMergeRequest,
+) -> Result<crate::capture::mihomo::MihomoMergeResult, DesktopHostError> {
+    capture.generate_mihomo_merge_yaml(request)
+}
+
+#[tauri::command]
+pub async fn capture_test_mihomo_controller(
+    capture: State<'_, CaptureManager>,
+    controller_url: String,
+    group_name: String,
+) -> Result<crate::capture::mihomo::MihomoControllerProbeResult, DesktopHostError> {
+    Ok(capture.test_mihomo_controller(controller_url, group_name).await)
+}
+
+#[tauri::command]
 pub async fn capture_probe_upstream_proxy(
     capture: State<'_, CaptureManager>,
     proxy_url: Option<String>,

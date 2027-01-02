@@ -22,6 +22,10 @@ use crate::capture::mitm_ca::MitmCaManager;
 use crate::capture::proxy_server::{
     ProxyServerHandle, ProxySharedContext, ReverseProxyServerHandle, CAPTURE_CHANNEL_CAPACITY,
 };
+use crate::capture::mihomo::{
+    generate_mihomo_merge_yaml as build_mihomo_merge_yaml, probe_controller,
+    switch_controller_group, MihomoControllerProbeResult, MihomoMergeRequest, MihomoMergeResult,
+};
 use crate::capture::replay::{
     get_or_build_replay_client, replay_advanced as run_replay_advanced,
     replay_single_entry_with_options, ReplayAdvancedOptions, ReplayClientCacheKey,
@@ -252,6 +256,13 @@ pub struct InterceptPendingEvent {
     pub pending_count: usize,
 }
 
+#[derive(Debug, Clone)]
+struct MihomoActiveBinding {
+    controller_url: String,
+    switch_group: String,
+    restore_target: String,
+}
+
 struct CaptureManagerInner {
     store: CaptureStore,
     os_backend: Arc<dyn OsProxyBackend>,
@@ -270,6 +281,9 @@ struct CaptureManagerInner {
     tun_detected_upstream_candidates: RwLock<Vec<DetectedLocalProxyCandidate>>,
     proxy_restore_skipped_reason: RwLock<Option<String>>,
     detected_os_pac_url: RwLock<Option<String>>,
+    mihomo_active_binding: RwLock<Option<MihomoActiveBinding>>,
+    mihomo_controller_active: AtomicBool,
+    mihomo_controller_error: RwLock<Option<String>>,
     ca_trust_cache: RwLock<CaTrustState>,
     shutdown_started: AtomicBool,
     ingest_shutdown_tx: watch::Sender<bool>,
@@ -445,6 +459,9 @@ impl CaptureManager {
             tun_detected_upstream_candidates: RwLock::new(Vec::new()),
             proxy_restore_skipped_reason: RwLock::new(None),
             detected_os_pac_url: RwLock::new(None),
+            mihomo_active_binding: RwLock::new(None),
+            mihomo_controller_active: AtomicBool::new(false),
+            mihomo_controller_error: RwLock::new(None),
             ca_trust_cache: RwLock::new(initial_trust),
             shutdown_started: AtomicBool::new(false),
             ingest_shutdown_tx,
@@ -574,6 +591,16 @@ impl CaptureManager {
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_default(),
+            mihomo_controller_active: self
+                .inner
+                .mihomo_controller_active
+                .load(Ordering::Relaxed),
+            mihomo_controller_error: self
+                .inner
+                .mihomo_controller_error
+                .read()
+                .ok()
+                .and_then(|g| g.clone()),
             can_undo: undo_cache.can_undo,
             can_redo: undo_cache.can_redo,
             next_undo: undo_cache.next_undo,
@@ -648,6 +675,7 @@ impl CaptureManager {
         }
 
         self.reconcile_reverse_proxies(true).await;
+        self.sync_mihomo_controller_on_start().await;
         self.spawn_active_upstream_probe();
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
@@ -709,6 +737,7 @@ impl CaptureManager {
             server.stop().await;
         }
         self.reconcile_reverse_proxies(false).await;
+        self.restore_mihomo_controller_on_stop().await;
         self.inner.shared.bound_port.store(0, Ordering::SeqCst);
         self.inner
             .shared
@@ -925,6 +954,21 @@ impl CaptureManager {
         let rev_changed = old_settings.reverse_proxy_rules != new_settings.reverse_proxy_rules;
         if rev_changed || (bind_changed && is_running) {
             self.reconcile_reverse_proxies(is_running).await;
+        }
+
+        let mihomo_changed = old_settings.mihomo_controller_enabled
+            != new_settings.mihomo_controller_enabled
+            || old_settings.mihomo_controller_url != new_settings.mihomo_controller_url
+            || old_settings.mihomo_switch_group != new_settings.mihomo_switch_group
+            || old_settings.mihomo_capture_proxy_name != new_settings.mihomo_capture_proxy_name
+            || old_settings.mihomo_fallback_proxy_name != new_settings.mihomo_fallback_proxy_name;
+        if mihomo_changed {
+            self.restore_mihomo_controller_on_stop().await;
+            if is_running {
+                self.sync_mihomo_controller_on_start().await;
+            } else if let Ok(mut w) = self.inner.mihomo_controller_error.write() {
+                *w = None;
+            }
         }
 
         self.broadcast_status_and_sync_shell();
@@ -1179,6 +1223,119 @@ impl CaptureManager {
 
     /// Scans common local HTTP/mixed proxy ports (excluding MengDeck's own listener port)
     /// and caches verified candidates on `CaptureStatus.tun_detected_upstream_candidates`.
+    async fn sync_mihomo_controller_on_start(&self) {
+        let settings = self.get_settings();
+        if !settings.mihomo_controller_enabled {
+            self.inner
+                .mihomo_controller_active
+                .store(false, Ordering::Release);
+            if let Ok(mut w) = self.inner.mihomo_controller_error.write() {
+                *w = None;
+            }
+            return;
+        }
+        let Some(url) = settings
+            .mihomo_controller_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.inner
+                .mihomo_controller_active
+                .store(false, Ordering::Release);
+            if let Ok(mut w) = self.inner.mihomo_controller_error.write() {
+                *w = Some("Mihomo controller URL is empty".to_string());
+            }
+            return;
+        };
+        let group = settings.mihomo_switch_group.clone();
+        let target = settings.mihomo_capture_proxy_name.clone();
+        let probe = probe_controller(&url, &group, &self.inner.shared.vault).await;
+        let restore_target = probe
+            .current_proxy
+            .filter(|now| now != &target && !now.trim().is_empty())
+            .unwrap_or_else(|| settings.mihomo_fallback_proxy_name.clone());
+        match switch_controller_group(&url, &group, &target, &self.inner.shared.vault).await {
+            Ok(()) => {
+                if let Ok(mut binding) = self.inner.mihomo_active_binding.write() {
+                    *binding = Some(MihomoActiveBinding {
+                        controller_url: url,
+                        switch_group: group,
+                        restore_target,
+                    });
+                }
+                self.inner
+                    .mihomo_controller_active
+                    .store(true, Ordering::Release);
+                if let Ok(mut w) = self.inner.mihomo_controller_error.write() {
+                    *w = None;
+                }
+            }
+            Err(err) => {
+                if let Ok(mut binding) = self.inner.mihomo_active_binding.write() {
+                    *binding = None;
+                }
+                self.inner
+                    .mihomo_controller_active
+                    .store(false, Ordering::Release);
+                if let Ok(mut w) = self.inner.mihomo_controller_error.write() {
+                    *w = Some(err);
+                }
+            }
+        }
+    }
+
+    async fn restore_mihomo_controller_on_stop(&self) {
+        let was_active = self
+            .inner
+            .mihomo_controller_active
+            .swap(false, Ordering::AcqRel);
+        let binding = self
+            .inner
+            .mihomo_active_binding
+            .write()
+            .ok()
+            .and_then(|mut g| g.take());
+        if !was_active {
+            return;
+        }
+        let Some(binding) = binding else {
+            return;
+        };
+        let res = switch_controller_group(
+            &binding.controller_url,
+            &binding.switch_group,
+            &binding.restore_target,
+            &self.inner.shared.vault,
+        )
+        .await;
+        if let Ok(mut w) = self.inner.mihomo_controller_error.write() {
+            *w = res.err();
+        }
+    }
+
+    pub fn generate_mihomo_merge_yaml(
+        &self,
+        req: MihomoMergeRequest,
+    ) -> Result<MihomoMergeResult, DesktopHostError> {
+        let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+        let port = if bound > 0 {
+            bound
+        } else {
+            self.get_settings().port
+        };
+        build_mihomo_merge_yaml(&req, port)
+    }
+
+    pub async fn test_mihomo_controller(
+        &self,
+        controller_url: String,
+        group_name: String,
+    ) -> MihomoControllerProbeResult {
+        probe_controller(&controller_url, &group_name, &self.inner.shared.vault).await
+    }
+
     pub async fn detect_tun_upstream_candidates(&self) -> Vec<DetectedLocalProxyCandidate> {
         let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
         let configured = self.get_settings().port;
@@ -2406,6 +2563,7 @@ impl CaptureManager {
             server.stop().await;
         }
         self.reconcile_reverse_proxies(false).await;
+        self.restore_mihomo_controller_on_stop().await;
         self.inner.shared.bound_port.store(0, Ordering::SeqCst);
         self.inner
             .shared

@@ -1165,6 +1165,11 @@ export interface CaptureSettings {
   strip_alt_svc_header?: boolean
   pac_whitelist_domains?: string[]
   reverse_proxy_rules?: ReverseProxyRule[]
+  mihomo_controller_enabled?: boolean
+  mihomo_controller_url?: string | null
+  mihomo_switch_group?: string
+  mihomo_capture_proxy_name?: string
+  mihomo_fallback_proxy_name?: string
   allow_insecure_upstream: boolean
   auto_bypass_https_when_ca_untrusted: boolean
   breakpoint_timeout_secs: number
@@ -1261,10 +1266,38 @@ export interface CaptureStatus {
   detected_os_pac_url?: string | null
   active_reverse_proxy_ports?: number[]
   reverse_proxy_errors?: Record<string, string>
+  mihomo_controller_active?: boolean
+  mihomo_controller_error?: string | null
   can_undo?: boolean
   can_redo?: boolean
   next_undo?: CaptureUndoMeta | null
   next_redo?: CaptureUndoMeta | null
+}
+
+export interface MihomoMergeRequest {
+  domains: string[]
+  process_names?: string[]
+  ports?: number[]
+  return_listener_port?: number
+  fallback_proxy_name?: string
+  switch_group_name?: string
+  block_quic_udp_443?: boolean
+}
+
+export interface MihomoMergeResult {
+  yaml: string
+  return_upstream_url: string
+  switch_group_name: string
+  capture_proxy_name: string
+  exclude_filter_hint: string
+}
+
+export interface MihomoControllerProbeResult {
+  reachable: boolean
+  group_found: boolean
+  current_proxy: string | null
+  available_proxies: string[]
+  error: string | null
 }
 
 export interface UpstreamProxyProbeResult {
