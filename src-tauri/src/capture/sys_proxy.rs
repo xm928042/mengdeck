@@ -351,14 +351,46 @@ pub(crate) fn parse_networksetup_autoproxy_info(stdout: &str) -> (bool, Option<S
     (enabled, url)
 }
 
+/// Computes `(state, host, port)` arguments for restoring a macOS `networksetup` proxy slot.
+/// Clears stale cached `Server`/`Port` when the baseline snapshot had no host configured.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_restore_slot_params(
+    enabled: bool,
+    host: &str,
+    port: u16,
+) -> (&'static str, &str, String) {
+    if enabled && !host.is_empty() && port > 0 {
+        ("on", host, port.to_string())
+    } else if host.is_empty() {
+        ("off", "", "0".to_string())
+    } else {
+        ("off", host, port.to_string())
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{
-        parse_networksetup_autoproxy_info, parse_networksetup_proxy_info,
-        parse_networksetup_services, NetworkServiceProxyState, SystemProxyState,
+        macos_restore_slot_params, parse_networksetup_autoproxy_info,
+        parse_networksetup_proxy_info, parse_networksetup_services, NetworkServiceProxyState,
+        SystemProxyState,
     };
     use crate::error::DesktopHostError;
     use crate::process_util::background_std_command;
+
+    fn restore_proxy_slot(
+        service: &str,
+        set_cmd: &str,
+        state_cmd: &str,
+        enabled: bool,
+        host: &str,
+        port: u16,
+    ) -> Result<(), DesktopHostError> {
+        let (state, reset_host, reset_port) = macos_restore_slot_params(enabled, host, port);
+        let _ = run_networksetup(&[set_cmd, service, reset_host, &reset_port]);
+        run_networksetup(&[state_cmd, service, state])?;
+        Ok(())
+    }
 
     fn run_networksetup(args: &[&str]) -> Result<String, DesktopHostError> {
         let out = background_std_command("networksetup")
@@ -474,20 +506,15 @@ mod macos {
                                 run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"])
                             })
                     } else if snapshot.took_over_socks {
-                        if svc.socks_enabled && !svc.socks_host.is_empty() && svc.socks_port > 0 {
-                            let p = svc.socks_port.to_string();
-                            run_networksetup(&[
-                                "-setsocksfirewallproxy",
-                                &svc.name,
-                                &svc.socks_host,
-                                &p,
-                            ])
-                            .and_then(|_| {
-                                run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"])
-                            })
-                        } else {
-                            run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "off"])
-                        }
+                        restore_proxy_slot(
+                            &svc.name,
+                            "-setsocksfirewallproxy",
+                            "-setsocksfirewallproxystate",
+                            svc.socks_enabled,
+                            &svc.socks_host,
+                            svc.socks_port,
+                        )
+                        .map(|()| String::new())
                     } else {
                         Ok(String::new())
                     }
@@ -515,34 +542,37 @@ mod macos {
     pub fn restore_snapshot(snapshot: &SystemProxyState) -> Result<(), DesktopHostError> {
         let mut first_err: Option<DesktopHostError> = None;
         for svc in &snapshot.services {
-            if svc.http_enabled && !svc.http_host.is_empty() && svc.http_port > 0 {
-                let p = svc.http_port.to_string();
-                let _ = run_networksetup(&["-setwebproxy", &svc.name, &svc.http_host, &p]);
-                if let Err(err) = run_networksetup(&["-setwebproxystate", &svc.name, "on"]) {
-                    first_err.get_or_insert(err);
-                }
-            } else if let Err(err) = run_networksetup(&["-setwebproxystate", &svc.name, "off"]) {
+            if let Err(err) = restore_proxy_slot(
+                &svc.name,
+                "-setwebproxy",
+                "-setwebproxystate",
+                svc.http_enabled,
+                &svc.http_host,
+                svc.http_port,
+            ) {
                 first_err.get_or_insert(err);
             }
 
-            if svc.https_enabled && !svc.https_host.is_empty() && svc.https_port > 0 {
-                let p = svc.https_port.to_string();
-                let _ = run_networksetup(&["-setsecurewebproxy", &svc.name, &svc.https_host, &p]);
-                if let Err(err) = run_networksetup(&["-setsecurewebproxystate", &svc.name, "on"]) {
-                    first_err.get_or_insert(err);
-                }
-            } else if let Err(err) = run_networksetup(&["-setsecurewebproxystate", &svc.name, "off"]) {
+            if let Err(err) = restore_proxy_slot(
+                &svc.name,
+                "-setsecurewebproxy",
+                "-setsecurewebproxystate",
+                svc.https_enabled,
+                &svc.https_host,
+                svc.https_port,
+            ) {
                 first_err.get_or_insert(err);
             }
 
-            if svc.socks_enabled && !svc.socks_host.is_empty() && svc.socks_port > 0 {
-                let p = svc.socks_port.to_string();
-                let _ = run_networksetup(&["-setsocksfirewallproxy", &svc.name, &svc.socks_host, &p]);
-                if let Err(err) = run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"]) {
-                    first_err.get_or_insert(err);
-                }
-            } else if snapshot.took_over_socks {
-                if let Err(err) = run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "off"]) {
+            if svc.socks_enabled || snapshot.took_over_socks {
+                if let Err(err) = restore_proxy_slot(
+                    &svc.name,
+                    "-setsocksfirewallproxy",
+                    "-setsocksfirewallproxystate",
+                    svc.socks_enabled,
+                    &svc.socks_host,
+                    svc.socks_port,
+                ) {
                     first_err.get_or_insert(err);
                 }
             }
@@ -1434,6 +1464,26 @@ mod tests {
         assert_eq!(
             extract_detected_pac_url(&mk_pac("http://corp.internal/wpad.dat")),
             Some("http://corp.internal/wpad.dat".to_string())
+        );
+    }
+
+    #[test]
+    fn macos_restore_slot_params_clears_empty_disabled_and_preserves_existing() {
+        assert_eq!(
+            macos_restore_slot_params(true, "127.0.0.1", 7890),
+            ("on", "127.0.0.1", "7890".to_string())
+        );
+        assert_eq!(
+            macos_restore_slot_params(false, "", 0),
+            ("off", "", "0".to_string())
+        );
+        assert_eq!(
+            macos_restore_slot_params(true, "", 7890),
+            ("off", "", "0".to_string())
+        );
+        assert_eq!(
+            macos_restore_slot_params(false, "10.0.0.1", 8080),
+            ("off", "10.0.0.1", "8080".to_string())
         );
     }
 }
