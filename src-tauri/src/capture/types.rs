@@ -180,6 +180,12 @@ pub struct CaptureSettings {
     pub decrypt_whitelist: Vec<String>,
     pub decrypt_blacklist: Vec<String>,
     pub bypass_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub always_bypass_upstream_for_local: bool,
+    #[serde(default)]
+    pub upstream_bypass_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub strip_alt_svc_header: bool,
     pub allow_insecure_upstream: bool,
     #[serde(default = "default_true")]
     pub auto_bypass_https_when_ca_untrusted: bool,
@@ -226,6 +232,9 @@ impl Default for CaptureSettings {
             decrypt_whitelist: Vec::new(),
             decrypt_blacklist: Vec::new(),
             bypass_domains: DEFAULT_BYPASS_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+            always_bypass_upstream_for_local: true,
+            upstream_bypass_domains: Vec::new(),
+            strip_alt_svc_header: true,
             allow_insecure_upstream: false,
             auto_bypass_https_when_ca_untrusted: true,
             breakpoint_timeout_secs: DEFAULT_BREAKPOINT_TIMEOUT_SECS,
@@ -298,6 +307,33 @@ impl CaptureSettings {
                     "capture.invalid_bypass_domain",
                     format!("绕过代理域名规则非法：{entry}"),
                     format!("Invalid proxy bypass domain pattern: {entry}"),
+                ));
+            }
+        }
+
+        if self.upstream_bypass_domains.len() > 200 {
+            return Err(DesktopHostError::new(
+                "capture.invalid_upstream_bypass_domain",
+                "上游绕行域名规则最多保留 200 项",
+                "Upstream bypass domain list supports at most 200 entries",
+            ));
+        }
+        for entry in &self.upstream_bypass_domains {
+            let trimmed = entry.trim();
+            let has_bad_char = trimmed.chars().any(|ch| {
+                ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(ch, '\'' | '"' | '\\' | ';')
+            });
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.eq_ignore_ascii_case("empty")
+                || has_bad_char
+            {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_upstream_bypass_domain",
+                    format!("上游绕行域名规则非法：{entry}"),
+                    format!("Invalid upstream bypass domain pattern: {entry}"),
                 ));
             }
         }
@@ -473,6 +509,15 @@ pub struct CaptureUndoResult {
     pub next_redo: Option<CaptureUndoMeta>,
 }
 
+/// Candidate local HTTP/mixed proxy port discovered during TUN override auto-probing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedLocalProxyCandidate {
+    pub url: String,
+    pub port: u16,
+    pub label: String,
+    pub protocol: String,
+}
+
 /// Live status snapshot emitted to the frontend StatusBar, ActivityRail, tray, and menus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureStatus {
@@ -495,6 +540,10 @@ pub struct CaptureStatus {
     pub ca_trust_state: CaTrustState,
     pub https_mitm_active: bool,
     pub sys_proxy_override_interface: Option<String>,
+    #[serde(default)]
+    pub tun_detected_upstream_candidates: Vec<DetectedLocalProxyCandidate>,
+    #[serde(default)]
+    pub proxy_restore_skipped_reason: Option<String>,
     #[serde(default)]
     pub can_undo: bool,
     #[serde(default)]
@@ -561,6 +610,8 @@ pub struct CaptureEntrySummary {
     pub client_pid: Option<u32>,
     #[serde(default)]
     pub client_app_kind: ClientAppKind,
+    #[serde(default)]
+    pub outbound_route: Option<String>,
 }
 
 /// Decoded RFC 6455 WebSocket frame recorded passively for inspection.
@@ -861,6 +912,56 @@ pub fn matches_domain_pattern(host: &str, pattern: &str) -> bool {
         return h == suffix || h.ends_with(&format!(".{suffix}"));
     }
     h == p
+}
+
+/// Returns `true` when `host` identifies a loopback, link-local, RFC1918 private, IPv6 ULA/link-local,
+/// unspecified, `localhost`, `*.localhost`, or `*.local` destination.
+#[must_use]
+pub fn is_local_or_private_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "localhost" || trimmed.ends_with(".localhost") || trimmed.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return mapped.is_loopback()
+                        || mapped.is_private()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified();
+                }
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+/// Returns `true` when outbound traffic for `host` should bypass the configured upstream proxy.
+#[must_use]
+pub fn should_bypass_upstream_proxy(host: &str, settings: &CaptureSettings) -> bool {
+    if settings.always_bypass_upstream_for_local && is_local_or_private_host(host) {
+        return true;
+    }
+    settings
+        .upstream_bypass_domains
+        .iter()
+        .any(|pattern| matches_domain_pattern(host, pattern))
 }
 
 /// Evaluates whether an HTTPS CONNECT target host should be decrypted (MITM) or bypassed.
@@ -1605,5 +1706,69 @@ mod tests {
             vec!["doc", "document", "html"]
         );
         assert_eq!(expand_resource_type_filter_tokens("font"), vec!["font"]);
+    }
+
+    #[test]
+    fn local_or_private_host_and_upstream_bypass_validation() {
+        for local in [
+            "localhost",
+            "api.localhost",
+            "printer.local",
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "[::1]",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_local_or_private_host(local), "expected local/private: {local}");
+        }
+
+        for public in [
+            "example.com",
+            "8.8.8.8",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!is_local_or_private_host(public), "expected public: {public}");
+        }
+
+        // Backwards-compatible serde defaults for pre-existing settings JSON.
+        let legacy: CaptureSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.always_bypass_upstream_for_local);
+        assert!(legacy.strip_alt_svc_header);
+        assert!(legacy.upstream_bypass_domains.is_empty());
+
+        let mut settings = CaptureSettings {
+            always_bypass_upstream_for_local: true,
+            upstream_bypass_domains: vec!["*.corp.internal".to_string()],
+            ..Default::default()
+        };
+        assert!(should_bypass_upstream_proxy("127.0.0.1", &settings));
+        assert!(should_bypass_upstream_proxy("auth.corp.internal", &settings));
+        assert!(!should_bypass_upstream_proxy("api.example.com", &settings));
+
+        settings.always_bypass_upstream_for_local = false;
+        assert!(!should_bypass_upstream_proxy("127.0.0.1", &settings));
+        assert!(should_bypass_upstream_proxy("auth.corp.internal", &settings));
+
+        settings.upstream_bypass_domains = vec!["bad domain".to_string()];
+        assert_eq!(
+            settings.validate().unwrap_err().code,
+            "capture.invalid_upstream_bypass_domain"
+        );
+        settings.upstream_bypass_domains = (0..201).map(|i| format!("d{i}.internal")).collect();
+        assert_eq!(
+            settings.validate().unwrap_err().code,
+            "capture.invalid_upstream_bypass_domain"
+        );
     }
 }

@@ -1621,6 +1621,13 @@ pub async fn capture_detect_upstream_proxy(
 }
 
 #[tauri::command]
+pub async fn capture_detect_tun_upstream_proxies(
+    capture: State<'_, CaptureManager>,
+) -> Result<Vec<crate::capture::types::DetectedLocalProxyCandidate>, DesktopHostError> {
+    Ok(capture.detect_tun_upstream_candidates().await)
+}
+
+#[tauri::command]
 pub async fn capture_probe_upstream_proxy(
     capture: State<'_, CaptureManager>,
     proxy_url: Option<String>,
@@ -1905,6 +1912,13 @@ pub async fn capture_launch_terminal(
     capture: State<'_, CaptureManager>,
 ) -> Result<String, DesktopHostError> {
     capture.launch_capture_terminal().await
+}
+
+#[tauri::command]
+pub async fn capture_get_terminal_env_command(
+    capture: State<'_, CaptureManager>,
+) -> Result<String, DesktopHostError> {
+    capture.get_terminal_env_command().await
 }
 
 #[tauri::command]

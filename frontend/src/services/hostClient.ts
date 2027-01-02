@@ -44,6 +44,7 @@ import {
   type CaptureRewriteRule,
   type CaptureSettings,
   type CaptureStatus,
+  type DetectedLocalProxyCandidate,
   type CaptureUndoActionKind,
   type CaptureUndoMeta,
   type CaptureUndoResult,
@@ -263,6 +264,7 @@ export const HOST_IPC_COMMANDS = {
   captureUpdateSettings: 'capture_update_settings',
   captureSetSystemProxy: 'capture_set_system_proxy',
   captureDetectUpstreamProxy: 'capture_detect_upstream_proxy',
+  captureDetectTunUpstreamProxies: 'capture_detect_tun_upstream_proxies',
   captureProbeUpstreamProxy: 'capture_probe_upstream_proxy',
   captureCheckStaleProxySnapshot: 'capture_check_stale_proxy_snapshot',
   captureRestoreStaleProxy: 'capture_restore_stale_proxy',
@@ -296,6 +298,7 @@ export const HOST_IPC_COMMANDS = {
   captureImportHar: 'capture_import_har',
   captureLaunchBrowser: 'capture_launch_browser',
   captureLaunchTerminal: 'capture_launch_terminal',
+  captureGetTerminalEnvCommand: 'capture_get_terminal_env_command',
   captureListRewriteRules: 'capture_list_rewrite_rules',
   captureSaveRewriteRule: 'capture_save_rewrite_rule',
   captureDeleteRewriteRule: 'capture_delete_rewrite_rule',
@@ -1613,6 +1616,9 @@ export function createBrowserDemoTransport(): HostTransport {
     decrypt_whitelist: [],
     decrypt_blacklist: [],
     bypass_domains: ['localhost', '127.0.0.1', '::1', '*.local'],
+    always_bypass_upstream_for_local: true,
+    upstream_bypass_domains: [],
+    strip_alt_svc_header: true,
     allow_insecure_upstream: false,
     auto_bypass_https_when_ca_untrusted: true,
     breakpoint_timeout_secs: 120,
@@ -1653,6 +1659,8 @@ export function createBrowserDemoTransport(): HostTransport {
     ca_trust_state: 'untrusted',
     https_mitm_active: false,
     sys_proxy_override_interface: null,
+    tun_detected_upstream_candidates: [],
+    proxy_restore_skipped_reason: null,
     can_undo: false,
     can_redo: false,
     next_undo: null,
@@ -3817,6 +3825,8 @@ export function createBrowserDemoTransport(): HostTransport {
       }
       case HOST_IPC_COMMANDS.captureDetectUpstreamProxy:
         return demoCaptureStatus.active_upstream_proxy
+      case HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies:
+        return [...(demoCaptureStatus.tun_detected_upstream_candidates ?? [])]
       case HOST_IPC_COMMANDS.captureProbeUpstreamProxy: {
         const proxyUrl = typeof args.proxyUrl === 'string' && args.proxyUrl.trim()
           ? args.proxyUrl.trim()
@@ -4351,6 +4361,29 @@ export function createBrowserDemoTransport(): HostTransport {
           emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
         }
         return 'Terminal'
+      case HOST_IPC_COMMANDS.captureGetTerminalEnvCommand: {
+        const proxyUrl = `http://${demoCaptureStatus.bind_host}:${demoCaptureStatus.port}`
+        const noProxy = demoCaptureSettings.capture_loopback ? '' : 'localhost,127.0.0.1,::1'
+        const lines = [
+          `export HTTP_PROXY='${proxyUrl}'`,
+          `export HTTPS_PROXY='${proxyUrl}'`,
+          `export ALL_PROXY='${proxyUrl}'`,
+          `export http_proxy='${proxyUrl}'`,
+          `export https_proxy='${proxyUrl}'`,
+          `export NO_PROXY='${noProxy}'`,
+          `export no_proxy='${noProxy}'`,
+        ]
+        if (demoCaInfo.cert_path) {
+          lines.push(
+            `export SSL_CERT_FILE='${demoCaInfo.cert_path}'`,
+            `export REQUESTS_CA_BUNDLE='${demoCaInfo.cert_path}'`,
+            `export NODE_EXTRA_CA_CERTS='${demoCaInfo.cert_path}'`,
+            `export CURL_CA_BUNDLE='${demoCaInfo.cert_path}'`,
+            `export DENO_CERT='${demoCaInfo.cert_path}'`,
+          )
+        }
+        return lines.join('\n')
+      }
       case HOST_IPC_COMMANDS.captureListRewriteRules:
         return demoCaptureRewriteRules.map((r) => ({ ...r }))
       case HOST_IPC_COMMANDS.captureSaveRewriteRule: {
@@ -5866,6 +5899,12 @@ export class HostClient {
     return this.invoke<string | null>(HOST_IPC_COMMANDS.captureDetectUpstreamProxy)
   }
 
+  captureDetectTunUpstreamProxies(): Promise<DetectedLocalProxyCandidate[]> {
+    return this.invoke<DetectedLocalProxyCandidate[]>(
+      HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies,
+    )
+  }
+
   captureProbeUpstreamProxy(proxyUrl?: string | null): Promise<UpstreamProxyProbeResult> {
     return this.invoke<UpstreamProxyProbeResult>(HOST_IPC_COMMANDS.captureProbeUpstreamProxy, {
       proxyUrl: proxyUrl ?? null,
@@ -6035,6 +6074,10 @@ export class HostClient {
 
   captureLaunchTerminal(): Promise<string> {
     return this.invoke<string>(HOST_IPC_COMMANDS.captureLaunchTerminal)
+  }
+
+  captureGetTerminalEnvCommand(): Promise<string> {
+    return this.invoke<string>(HOST_IPC_COMMANDS.captureGetTerminalEnvCommand)
   }
 
   captureListRewriteRules(): Promise<CaptureRewriteRule[]> {

@@ -1149,6 +1149,9 @@ export interface CaptureSettings {
   decrypt_whitelist: string[]
   decrypt_blacklist: string[]
   bypass_domains: string[]
+  always_bypass_upstream_for_local?: boolean
+  upstream_bypass_domains?: string[]
+  strip_alt_svc_header?: boolean
   allow_insecure_upstream: boolean
   auto_bypass_https_when_ca_untrusted: boolean
   breakpoint_timeout_secs: number
@@ -1214,6 +1217,13 @@ export interface CaptureUndoResult {
   next_redo: CaptureUndoMeta | null
 }
 
+export interface DetectedLocalProxyCandidate {
+  url: string
+  port: number
+  label: string
+  protocol: string
+}
+
 export interface CaptureStatus {
   running: boolean
   port: number
@@ -1233,6 +1243,8 @@ export interface CaptureStatus {
   ca_trust_state: CaTrustState
   https_mitm_active: boolean
   sys_proxy_override_interface: string | null
+  tun_detected_upstream_candidates?: DetectedLocalProxyCandidate[]
+  proxy_restore_skipped_reason?: string | null
   can_undo?: boolean
   can_redo?: boolean
   next_undo?: CaptureUndoMeta | null
@@ -1283,6 +1295,7 @@ export interface CaptureEntrySummary {
   client_app_name?: string | null
   client_pid?: number | null
   client_app_kind?: ClientAppKind
+  outbound_route?: string | null
 }
 
 export interface CapturedWsFrame {

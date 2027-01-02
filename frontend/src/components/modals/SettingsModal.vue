@@ -90,9 +90,11 @@ const captureDraftDirty = ref(false)
 const whitelistInput = ref('')
 const blacklistInput = ref('')
 const bypassInput = ref('')
+const upstreamBypassInput = ref('')
 const detectedUpstream = ref<string | null>(null)
 const upstreamProbeWarning = ref('')
 const upstreamProbeBusy = ref(false)
+const localProxyScanBusy = ref(false)
 
 // OS Keychain Credentials State (NEVER caches or echoes secret values)
 const secretScope = ref('server-sync')
@@ -282,6 +284,9 @@ function syncCaptureDraft(): void {
     decrypt_whitelist: [...capture.settings.decrypt_whitelist],
     decrypt_blacklist: [...capture.settings.decrypt_blacklist],
     bypass_domains: [...capture.settings.bypass_domains],
+    always_bypass_upstream_for_local: capture.settings.always_bypass_upstream_for_local ?? true,
+    upstream_bypass_domains: [...(capture.settings.upstream_bypass_domains ?? [])],
+    strip_alt_svc_header: capture.settings.strip_alt_svc_header ?? true,
     hidden_hosts: [...(capture.settings.hidden_hosts ?? [])],
     hidden_apps: [...(capture.settings.hidden_apps ?? [])],
     pinned_bookmarks: [...(capture.settings.pinned_bookmarks ?? [])],
@@ -804,20 +809,64 @@ async function handleDetectUpstream(): Promise<void> {
   }
 }
 
-function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass'): void {
-  const inputRef = kind === 'whitelist' ? whitelistInput : kind === 'blacklist' ? blacklistInput : bypassInput
+async function handleScanLocalProxies(): Promise<void> {
+  if (localProxyScanBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  localProxyScanBusy.value = true
+  try {
+    const found = await capture.detectTunUpstreamProxies()
+    if (found.length === 0) {
+      statusMessage.value = t('capture.settings.tunCandidatesEmpty')
+    }
+  } finally {
+    localProxyScanBusy.value = false
+  }
+}
+
+async function handleApplyTunCandidate(proxyUrl: string): Promise<void> {
+  captureDraft.value.upstream_proxy_mode = 'manual'
+  captureDraft.value.manual_upstream_proxy = proxyUrl
+  captureDraftDirty.value = true
+  await handleSaveCaptureSettings()
+}
+
+function addLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass'): void {
+  const inputRef =
+    kind === 'whitelist'
+      ? whitelistInput
+      : kind === 'blacklist'
+        ? blacklistInput
+        : kind === 'upstreamBypass'
+          ? upstreamBypassInput
+          : bypassInput
   const val = inputRef.value.trim()
   if (!val) return
-  const key = kind === 'whitelist' ? 'decrypt_whitelist' : kind === 'blacklist' ? 'decrypt_blacklist' : 'bypass_domains'
-  if (!captureDraft.value[key].includes(val)) {
-    captureDraft.value[key].push(val)
+  const key =
+    kind === 'whitelist'
+      ? 'decrypt_whitelist'
+      : kind === 'blacklist'
+        ? 'decrypt_blacklist'
+        : kind === 'upstreamBypass'
+          ? 'upstream_bypass_domains'
+          : 'bypass_domains'
+  const list = captureDraft.value[key] ?? []
+  if (!list.includes(val)) {
+    captureDraft.value[key] = [...list, val]
   }
   inputRef.value = ''
 }
 
-function removeLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass', domain: string): void {
-  const key = kind === 'whitelist' ? 'decrypt_whitelist' : kind === 'blacklist' ? 'decrypt_blacklist' : 'bypass_domains'
-  captureDraft.value[key] = captureDraft.value[key].filter((d) => d !== domain)
+function removeLocalDomain(kind: 'whitelist' | 'blacklist' | 'bypass' | 'upstreamBypass', domain: string): void {
+  const key =
+    kind === 'whitelist'
+      ? 'decrypt_whitelist'
+      : kind === 'blacklist'
+        ? 'decrypt_blacklist'
+        : kind === 'upstreamBypass'
+          ? 'upstream_bypass_domains'
+          : 'bypass_domains'
+  captureDraft.value[key] = (captureDraft.value[key] ?? []).filter((d) => d !== domain)
 }
 
 function importPinningSuggestions(): void {
@@ -1614,6 +1663,18 @@ onBeforeUnmount(() => {
                       {{ t('capture.settings.detectUpstreamBtn') }}
                     </button>
                     <button
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      :disabled="localProxyScanBusy"
+                      @click="handleScanLocalProxies"
+                    >
+                      {{
+                        localProxyScanBusy
+                          ? t('capture.settings.scanningLocalProxies')
+                          : t('capture.settings.scanLocalProxiesBtn')
+                      }}
+                    </button>
+                    <button
                       v-if="(captureDraft.upstream_proxy_mode === 'manual' && captureDraft.manual_upstream_proxy?.trim()) || detectedUpstream"
                       type="button"
                       class="sm-btn sm-btn--sm"
@@ -1625,6 +1686,57 @@ onBeforeUnmount(() => {
                     <span v-if="detectedUpstream" class="section-hint sm-mono">
                       {{ t('capture.sysProxy.detectedUpstream', { proxy: detectedUpstream }) }}
                     </span>
+                  </div>
+                  <div
+                    v-if="(capture.status.tun_detected_upstream_candidates ?? []).length > 0"
+                    class="domain-block"
+                  >
+                    <span class="field-label">{{ t('capture.settings.tunCandidatesTitle') }}</span>
+                    <div class="chip-wrap">
+                      <button
+                        v-for="cand in capture.status.tun_detected_upstream_candidates"
+                        :key="cand.url"
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="capture.busy"
+                        @click="handleApplyTunCandidate(cand.url)"
+                      >
+                        <span class="sm-mono">{{ cand.url }}</span>
+                        <span>· {{ cand.label }} · {{ t('capture.settings.applyCandidateBtn') }}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <label class="check-row">
+                    <input v-model="captureDraft.always_bypass_upstream_for_local" type="checkbox" />
+                    <span>{{ t('capture.settings.alwaysBypassLocalLabel') }}</span>
+                  </label>
+                  <div class="domain-block">
+                    <span class="field-label">{{ t('capture.settings.upstreamBypassTitle') }}</span>
+                    <div class="inline-row">
+                      <input
+                        v-model="upstreamBypassInput"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.domainPlaceholder')"
+                        @keydown.enter.prevent="addLocalDomain('upstreamBypass')"
+                      />
+                      <button type="button" class="sm-btn sm-btn--sm" @click="addLocalDomain('upstreamBypass')">
+                        <Plus :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.addDomainBtn') }}</span>
+                      </button>
+                    </div>
+                    <div class="chip-wrap">
+                      <button
+                        v-for="d in captureDraft.upstream_bypass_domains ?? []"
+                        :key="d"
+                        type="button"
+                        class="scope-chip sm-mono"
+                        @click="removeLocalDomain('upstreamBypass', d)"
+                      >
+                        <span>{{ d }}</span>
+                        <span>×</span>
+                      </button>
+                    </div>
                   </div>
                   <p v-if="upstreamProbeWarning" class="upstream-probe-warn" role="alert">
                     {{ upstreamProbeWarning }}
@@ -1709,6 +1821,11 @@ onBeforeUnmount(() => {
                   <label class="check-row">
                     <input v-model="captureDraft.auto_bypass_https_when_ca_untrusted" type="checkbox" />
                     <span>{{ t('capture.settings.autoBypassUntrustedLabel') }}</span>
+                  </label>
+
+                  <label class="check-row">
+                    <input v-model="captureDraft.strip_alt_svc_header" type="checkbox" />
+                    <span>{{ t('capture.settings.stripAltSvcLabel') }}</span>
                   </label>
 
                   <label class="check-row">

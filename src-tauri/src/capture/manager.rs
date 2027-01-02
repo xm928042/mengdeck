@@ -28,14 +28,16 @@ use crate::capture::replay::{
     UpstreamErrorCallback,
 };
 use crate::capture::rewrite::RewriteEngine;
-use crate::capture::sys_proxy::{extract_detected_upstream_proxy, OsProxyBackend, SystemProxyState};
+use crate::capture::sys_proxy::{
+    extract_detected_upstream_proxy, is_proxy_owned_by_port, OsProxyBackend, SystemProxyState,
+};
 use crate::capture::types::{
     effective_bypass_domains, normalize_host, BreakpointScope, CaInfo, CaTrustState,
     CaptureBreakpointRule, CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary,
     CaptureLanInfo, CaptureListFilter, CaptureRewriteRule, CaptureSettings, CaptureStatus,
-    CaptureUndoActionKind, CaptureUndoMeta, CaptureUndoResult, InterceptResolution,
-    PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest, ReplayProgressEvent,
-    SysProxySnapshot, UpstreamProxyMode, UpstreamProxyProbeResult,
+    CaptureUndoActionKind, CaptureUndoMeta, CaptureUndoResult, DetectedLocalProxyCandidate,
+    InterceptResolution, PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest,
+    ReplayProgressEvent, SysProxySnapshot, UpstreamProxyMode, UpstreamProxyProbeResult,
 };
 use crate::error::DesktopHostError;
 use crate::keyring::KeyringVault;
@@ -262,6 +264,8 @@ struct CaptureManagerInner {
     active_snapshot: RwLock<Option<SysProxySnapshot>>,
     stale_snapshot: RwLock<Option<SysProxySnapshot>>,
     sys_proxy_override_interface: RwLock<Option<String>>,
+    tun_detected_upstream_candidates: RwLock<Vec<DetectedLocalProxyCandidate>>,
+    proxy_restore_skipped_reason: RwLock<Option<String>>,
     ca_trust_cache: RwLock<CaTrustState>,
     shutdown_started: AtomicBool,
     ingest_shutdown_tx: watch::Sender<bool>,
@@ -432,6 +436,8 @@ impl CaptureManager {
             active_snapshot: RwLock::new(None),
             stale_snapshot: RwLock::new(stale),
             sys_proxy_override_interface: RwLock::new(None),
+            tun_detected_upstream_candidates: RwLock::new(Vec::new()),
+            proxy_restore_skipped_reason: RwLock::new(None),
             ca_trust_cache: RwLock::new(initial_trust),
             shutdown_started: AtomicBool::new(false),
             ingest_shutdown_tx,
@@ -528,6 +534,18 @@ impl CaptureManager {
             sys_proxy_override_interface: self
                 .inner
                 .sys_proxy_override_interface
+                .read()
+                .ok()
+                .and_then(|g| g.clone()),
+            tun_detected_upstream_candidates: self
+                .inner
+                .tun_detected_upstream_candidates
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            proxy_restore_skipped_reason: self
+                .inner
+                .proxy_restore_skipped_reason
                 .read()
                 .ok()
                 .and_then(|g| g.clone()),
@@ -992,13 +1010,19 @@ impl CaptureManager {
             .ok()
             .flatten();
             if let Ok(mut w) = self.inner.sys_proxy_override_interface.write() {
-                *w = override_iface;
+                *w = override_iface.clone();
+            }
+            if let Ok(mut w) = self.inner.proxy_restore_skipped_reason.write() {
+                *w = None;
             }
             self.inner.sys_proxy_enabled.store(true, Ordering::SeqCst);
             self.inner
                 .sys_proxy_taken_over_by_session
                 .store(true, Ordering::SeqCst);
             self.spawn_active_upstream_probe();
+            if override_iface.is_some() && self.inner.shared.active_upstream_proxy().is_none() {
+                self.spawn_tun_upstream_probe();
+            }
         } else {
             let snap_opt = self
                 .inner
@@ -1011,7 +1035,7 @@ impl CaptureManager {
                 None => self.inner.store.get_active_proxy_snapshot().await?,
             };
             if let Some(snap) = snap_opt {
-                self.restore_snapshot_internal(&snap).await?;
+                let _ = self.restore_snapshot_internal(&snap, true).await?;
             }
             if let Ok(mut w) = self.inner.active_snapshot.write() {
                 *w = None;
@@ -1070,6 +1094,30 @@ impl CaptureManager {
                 inner.shared.report_upstream_proxy_error(probe_err);
             }
         });
+    }
+
+    fn spawn_tun_upstream_probe(&self) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            if mgr.inner.shutdown_started.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = mgr.detect_tun_upstream_candidates().await;
+        });
+    }
+
+    /// Scans common local HTTP/mixed proxy ports (excluding MengDeck's own listener port)
+    /// and caches verified candidates on `CaptureStatus.tun_detected_upstream_candidates`.
+    pub async fn detect_tun_upstream_candidates(&self) -> Vec<DetectedLocalProxyCandidate> {
+        let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+        let configured = self.get_settings().port;
+        let candidates =
+            probe_local_proxy_candidates(LOCAL_PROXY_PROBE_CANDIDATES, bound, configured).await;
+        if let Ok(mut w) = self.inner.tun_detected_upstream_candidates.write() {
+            *w = candidates.clone();
+        }
+        self.broadcast_status_and_sync_shell();
+        candidates
     }
 
     pub async fn probe_upstream_proxy(
@@ -1149,7 +1197,10 @@ impl CaptureManager {
             None => self.inner.store.get_active_proxy_snapshot().await?,
         };
         if let Some(snap) = snap_opt {
-            self.restore_snapshot_internal(&snap).await?;
+            let _ = self.restore_snapshot_internal(&snap, false).await?;
+        }
+        if let Ok(mut w) = self.inner.proxy_restore_skipped_reason.write() {
+            *w = None;
         }
         if let Ok(mut w) = self.inner.stale_snapshot.write() {
             *w = None;
@@ -1239,7 +1290,10 @@ impl CaptureManager {
         .ok()
         .flatten();
         if let Ok(mut w) = self.inner.sys_proxy_override_interface.write() {
-            *w = override_iface;
+            *w = override_iface.clone();
+        }
+        if override_iface.is_some() && self.inner.shared.active_upstream_proxy().is_none() {
+            self.spawn_tun_upstream_probe();
         }
         Ok(())
     }
@@ -2155,13 +2209,14 @@ impl CaptureManager {
     }
 
     /// Ensures the capture proxy is listening and opens a native terminal window preconfigured
-    /// with `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` pointing at the capture proxy.
+    /// with `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` and root CA env vars.
     pub async fn launch_capture_terminal(&self) -> Result<String, DesktopHostError> {
         let status = if self.inner.shared.bound_port.load(Ordering::Relaxed) == 0 {
             self.start().await?
         } else {
             self.get_status()
         };
+        let _ = self.inner.shared.ca.ensure_loaded();
         let settings = self.get_settings();
         let proxy_url = format!("http://{}:{}", local_proxy_host(&status.bind_host), status.port);
         let no_proxy = if settings.capture_loopback {
@@ -2169,6 +2224,8 @@ impl CaptureManager {
         } else {
             "localhost,127.0.0.1,::1"
         };
+        let cert_path = self.inner.shared.ca.cert_path();
+        let ca_cert_opt = cert_path.is_file().then_some(cert_path.as_path());
 
         #[cfg(target_os = "macos")]
         {
@@ -2181,7 +2238,7 @@ impl CaptureManager {
                 )
             })?;
             let script_path = capture_root.join("mengdeck-proxy-shell.command");
-            let script_content = build_proxy_terminal_script(&proxy_url, no_proxy);
+            let script_content = build_proxy_terminal_script(&proxy_url, no_proxy, ca_cert_opt);
             write_executable_script(&script_path, &script_content)?;
             crate::process_util::background_std_command("open")
                 .args(["-a", "Terminal"])
@@ -2201,9 +2258,7 @@ impl CaptureManager {
         }
         #[cfg(target_os = "windows")]
         {
-            let cmd_line = format!(
-                "set HTTP_PROXY={proxy_url}&& set HTTPS_PROXY={proxy_url}&& set ALL_PROXY={proxy_url}&& set NO_PROXY={no_proxy}&& echo MengDeck Capture Proxy Terminal -^> {proxy_url}"
-            );
+            let cmd_line = build_windows_terminal_cmd_line(&proxy_url, no_proxy, ca_cert_opt);
             crate::process_util::background_std_command("cmd")
                 .args(["/C", "start", "MengDeck Proxy Terminal", "cmd", "/K", &cmd_line])
                 .spawn()
@@ -2227,7 +2282,7 @@ impl CaptureManager {
                 )
             })?;
             let script_path = capture_root.join("mengdeck-proxy-shell.sh");
-            let script_content = build_proxy_terminal_script(&proxy_url, no_proxy);
+            let script_content = build_proxy_terminal_script(&proxy_url, no_proxy, ca_cert_opt);
             write_executable_script(&script_path, &script_content)?;
             let script_str = script_path.to_string_lossy().to_string();
             for (term, args) in [
@@ -2245,6 +2300,22 @@ impl CaptureManager {
                 "No supported terminal emulator found; copy the env command and run it manually",
             ))
         }
+    }
+
+    /// Returns a copy-pasteable shell snippet configuring proxy and root CA trust env vars.
+    pub async fn get_terminal_env_command(&self) -> Result<String, DesktopHostError> {
+        let _ = self.inner.shared.ca.ensure_loaded();
+        let status = self.get_status();
+        let settings = self.get_settings();
+        let proxy_url = format!("http://{}:{}", local_proxy_host(&status.bind_host), status.port);
+        let no_proxy = if settings.capture_loopback {
+            ""
+        } else {
+            "localhost,127.0.0.1,::1"
+        };
+        let cert_path = self.inner.shared.ca.cert_path();
+        let ca_cert_opt = cert_path.is_file().then_some(cert_path.as_path());
+        Ok(build_terminal_env_copy_command(&proxy_url, no_proxy, ca_cert_opt))
     }
 
     /// Graceful host shutdown: releases breakpoints, stops proxy, flushes DB queue, restores OS
@@ -2289,7 +2360,7 @@ impl CaptureManager {
             if let Some(snap) = snap_opt {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    self.restore_snapshot_internal(&snap),
+                    self.restore_snapshot_internal(&snap, true),
                 )
                 .await;
             }
@@ -2314,7 +2385,8 @@ impl CaptureManager {
     async fn restore_snapshot_internal(
         &self,
         snapshot: &SysProxySnapshot,
-    ) -> Result<(), DesktopHostError> {
+        check_ownership: bool,
+    ) -> Result<bool, DesktopHostError> {
         let os_state: SystemProxyState = serde_json::from_str(&snapshot.original_state_json)
             .map_err(|err| {
                 DesktopHostError::internal(
@@ -2322,6 +2394,37 @@ impl CaptureManager {
                     format!("Failed to parse stored system proxy snapshot: {err}"),
                 )
             })?;
+        if check_ownership {
+            let backend_check = Arc::clone(&self.inner.os_backend);
+            let current_opt = tokio::task::spawn_blocking(move || backend_check.snapshot_current())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some(current) = current_opt {
+                if !is_proxy_owned_by_port(&current, snapshot.captured_port) {
+                    let observed = extract_detected_upstream_proxy(&current, snapshot.captured_port);
+                    let reason = match observed {
+                        Some(proxy) => format!(
+                            "OS system proxy is now managed by {proxy} instead of MengDeck (:{}); restore skipped to avoid overwriting it",
+                            snapshot.captured_port
+                        ),
+                        None => format!(
+                            "OS system proxy no longer points to MengDeck (:{}); restore skipped to avoid overwriting external changes",
+                            snapshot.captured_port
+                        ),
+                    };
+                    if let Ok(mut w) = self.inner.proxy_restore_skipped_reason.write() {
+                        *w = Some(reason);
+                    }
+                    self.inner
+                        .store
+                        .mark_proxy_snapshot_inactive(Some(&snapshot.id))
+                        .await?;
+                    self.broadcast_status_and_sync_shell();
+                    return Ok(false);
+                }
+            }
+        }
         let backend = Arc::clone(&self.inner.os_backend);
         tokio::task::spawn_blocking(move || backend.restore_snapshot(&os_state))
             .await
@@ -2331,11 +2434,14 @@ impl CaptureManager {
                     format!("System proxy restore task panicked: {e}"),
                 )
             })??;
+        if let Ok(mut w) = self.inner.proxy_restore_skipped_reason.write() {
+            *w = None;
+        }
         self.inner
             .store
             .mark_proxy_snapshot_inactive(Some(&snapshot.id))
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     fn broadcast_status_and_sync_shell(&self) {
@@ -2645,28 +2751,176 @@ fn detect_capture_browser() -> Option<(String, String)> {
     }
 }
 
+const LOCAL_PROXY_PROBE_CANDIDATES: &[(u16, &str)] = &[
+    (7897, "Clash Verge / Mihomo"),
+    (7890, "Clash / Mihomo"),
+    (7891, "Clash / Mihomo (7891)"),
+    (10809, "v2rayN / Xray"),
+    (10808, "v2ray / Xray"),
+    (7893, "Mihomo Mixed"),
+    (20171, "v2rayA"),
+];
+
+pub(crate) async fn probe_local_proxy_candidates(
+    candidates: &[(u16, &str)],
+    exclude_bound_port: u16,
+    exclude_configured_port: u16,
+) -> Vec<DetectedLocalProxyCandidate> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut handles = Vec::with_capacity(candidates.len());
+    for &(port, label) in candidates {
+        if port == 0 || port == exclude_bound_port || port == exclude_configured_port {
+            continue;
+        }
+        let label_owned = label.to_string();
+        handles.push(tokio::spawn(async move {
+            let addr = format!("127.0.0.1:{port}");
+            let probe = async {
+                let mut stream = tokio::net::TcpStream::connect(&addr).await.ok()?;
+                let req = b"GET http://mengdeck-probe.invalid/ HTTP/1.1\r\nHost: mengdeck-probe.invalid\r\nConnection: close\r\n\r\n";
+                stream.write_all(req).await.ok()?;
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).await.ok()?;
+                if n >= 7 && buf[..n].starts_with(b"HTTP/1.") {
+                    Some(DetectedLocalProxyCandidate {
+                        url: format!("http://127.0.0.1:{port}"),
+                        port,
+                        label: label_owned,
+                        protocol: "http".to_string(),
+                    })
+                } else {
+                    None
+                }
+            };
+            tokio::time::timeout(Duration::from_millis(300), probe)
+                .await
+                .ok()
+                .flatten()
+        }));
+    }
+
+    let mut found = Vec::new();
+    for handle in handles {
+        if let Ok(Some(cand)) = handle.await {
+            found.push(cand);
+        }
+    }
+    found
+}
+
 #[cfg(unix)]
 fn shell_single_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
 }
 
 #[cfg(unix)]
-fn build_proxy_terminal_script(proxy_url: &str, no_proxy: &str) -> String {
+fn build_proxy_terminal_script(
+    proxy_url: &str,
+    no_proxy: &str,
+    ca_cert_path: Option<&Path>,
+) -> String {
+    let env_block = build_unix_env_exports(proxy_url, no_proxy, ca_cert_path);
     let q_proxy = shell_single_quote(proxy_url);
     let q_no_proxy = shell_single_quote(no_proxy);
+    let ca_notice = match ca_cert_path {
+        Some(path) => format!(
+            "printf 'CA_CERT=%s\\n' {}\n",
+            shell_single_quote(&path.to_string_lossy())
+        ),
+        None => String::new(),
+    };
     format!(
         "#!/bin/sh\n\
-export HTTP_PROXY={q_proxy}\n\
-export HTTPS_PROXY={q_proxy}\n\
-export ALL_PROXY={q_proxy}\n\
-export http_proxy={q_proxy}\n\
-export https_proxy={q_proxy}\n\
-export NO_PROXY={q_no_proxy}\n\
-export no_proxy={q_no_proxy}\n\
+{env_block}\n\
 printf 'MengDeck Capture Proxy Terminal -> %s\\n' {q_proxy}\n\
 printf 'NO_PROXY=%s\\n' {q_no_proxy}\n\
-exec \"${{SHELL:-/bin/sh}}\" -l\n"
+{ca_notice}exec \"${{SHELL:-/bin/sh}}\" -l\n"
     )
+}
+
+#[cfg(unix)]
+fn build_unix_env_exports(
+    proxy_url: &str,
+    no_proxy: &str,
+    ca_cert_path: Option<&Path>,
+) -> String {
+    let q_proxy = shell_single_quote(proxy_url);
+    let q_no_proxy = shell_single_quote(no_proxy);
+    let mut lines = vec![
+        format!("export HTTP_PROXY={q_proxy}"),
+        format!("export HTTPS_PROXY={q_proxy}"),
+        format!("export ALL_PROXY={q_proxy}"),
+        format!("export http_proxy={q_proxy}"),
+        format!("export https_proxy={q_proxy}"),
+        format!("export NO_PROXY={q_no_proxy}"),
+        format!("export no_proxy={q_no_proxy}"),
+    ];
+    if let Some(path) = ca_cert_path {
+        let q_ca = shell_single_quote(&path.to_string_lossy());
+        lines.push(format!("export SSL_CERT_FILE={q_ca}"));
+        lines.push(format!("export REQUESTS_CA_BUNDLE={q_ca}"));
+        lines.push(format!("export NODE_EXTRA_CA_CERTS={q_ca}"));
+        lines.push(format!("export CURL_CA_BUNDLE={q_ca}"));
+        lines.push(format!("export DENO_CERT={q_ca}"));
+    }
+    lines.join("\n")
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_terminal_cmd_line(
+    proxy_url: &str,
+    no_proxy: &str,
+    ca_cert_path: Option<&Path>,
+) -> String {
+    let mut parts = vec![
+        format!("set HTTP_PROXY={proxy_url}"),
+        format!("set HTTPS_PROXY={proxy_url}"),
+        format!("set ALL_PROXY={proxy_url}"),
+        format!("set NO_PROXY={no_proxy}"),
+    ];
+    if let Some(path) = ca_cert_path {
+        let ca_str = path.to_string_lossy();
+        parts.push(format!("set SSL_CERT_FILE={ca_str}"));
+        parts.push(format!("set REQUESTS_CA_BUNDLE={ca_str}"));
+        parts.push(format!("set NODE_EXTRA_CA_CERTS={ca_str}"));
+        parts.push(format!("set CURL_CA_BUNDLE={ca_str}"));
+        parts.push(format!("set DENO_CERT={ca_str}"));
+    }
+    parts.push(format!("echo MengDeck Capture Proxy Terminal -^> {proxy_url}"));
+    parts.join("&& ")
+}
+
+fn build_terminal_env_copy_command(
+    proxy_url: &str,
+    no_proxy: &str,
+    ca_cert_path: Option<&Path>,
+) -> String {
+    #[cfg(unix)]
+    {
+        build_unix_env_exports(proxy_url, no_proxy, ca_cert_path)
+    }
+    #[cfg(not(unix))]
+    {
+        let escape_ps = |v: &str| format!("'{}'", v.replace('\'', "''"));
+        let q_proxy = escape_ps(proxy_url);
+        let q_no_proxy = escape_ps(no_proxy);
+        let mut lines = vec![
+            format!("$env:HTTP_PROXY={q_proxy}"),
+            format!("$env:HTTPS_PROXY={q_proxy}"),
+            format!("$env:ALL_PROXY={q_proxy}"),
+            format!("$env:NO_PROXY={q_no_proxy}"),
+        ];
+        if let Some(path) = ca_cert_path {
+            let q_ca = escape_ps(&path.to_string_lossy());
+            lines.push(format!("$env:SSL_CERT_FILE={q_ca}"));
+            lines.push(format!("$env:REQUESTS_CA_BUNDLE={q_ca}"));
+            lines.push(format!("$env:NODE_EXTRA_CA_CERTS={q_ca}"));
+            lines.push(format!("$env:CURL_CA_BUNDLE={q_ca}"));
+            lines.push(format!("$env:DENO_CERT={q_ca}"));
+        }
+        lines.join("\n")
+    }
 }
 
 #[cfg(unix)]
@@ -3600,12 +3854,30 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let script = build_proxy_terminal_script("http://127.0.0.1:8888", "localhost,127.0.0.1,::1");
+            let ca_path = Path::new("/tmp/mengdeck's root-ca.crt");
+            let script = build_proxy_terminal_script(
+                "http://127.0.0.1:8888",
+                "localhost,127.0.0.1,::1",
+                Some(ca_path),
+            );
             assert!(script.starts_with("#!/bin/sh\n"));
             assert!(script.contains("export HTTP_PROXY='http://127.0.0.1:8888'"));
             assert!(script.contains("export HTTPS_PROXY='http://127.0.0.1:8888'"));
             assert!(script.contains("export NO_PROXY='localhost,127.0.0.1,::1'"));
+            assert!(script.contains("export SSL_CERT_FILE='/tmp/mengdeck'\\''s root-ca.crt'"));
+            assert!(script.contains("export REQUESTS_CA_BUNDLE='/tmp/mengdeck'\\''s root-ca.crt'"));
+            assert!(script.contains("export NODE_EXTRA_CA_CERTS='/tmp/mengdeck'\\''s root-ca.crt'"));
+            assert!(script.contains("export CURL_CA_BUNDLE='/tmp/mengdeck'\\''s root-ca.crt'"));
+            assert!(script.contains("export DENO_CERT='/tmp/mengdeck'\\''s root-ca.crt'"));
             assert!(script.contains("exec \"${SHELL:-/bin/sh}\" -l"));
+
+            let copy_cmd = build_terminal_env_copy_command(
+                "http://127.0.0.1:8888",
+                "",
+                Some(ca_path),
+            );
+            assert!(copy_cmd.contains("export SSL_CERT_FILE='/tmp/mengdeck'\\''s root-ca.crt'"));
+            assert!(copy_cmd.contains("export NO_PROXY=''"));
         }
     }
 
@@ -3999,6 +4271,7 @@ mod tests {
                     client_app_name: None,
                     client_pid: None,
                     client_app_kind: crate::capture::types::ClientAppKind::Unknown,
+                    outbound_route: None,
                 },
                 reason: "OK".to_string(),
                 protocol: "HTTP/1.1".to_string(),
@@ -4491,7 +4764,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let script = build_proxy_terminal_script("http://127.0.0.1:8888", "a'b$(whoami)");
+            let script = build_proxy_terminal_script("http://127.0.0.1:8888", "a'b$(whoami)", None);
             assert!(script.starts_with("#!/bin/sh\n"));
             assert!(script.contains("'a'\\''b$(whoami)'"));
             assert!(script.contains("exec \"${SHELL:-/bin/sh}\" -l"));
@@ -5011,5 +5284,105 @@ mod tests {
         );
 
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ownership_check_skips_restore_when_external_proxy_took_over() {
+        let (_dir, mgr, backend, _ca) = build_test_manager().await;
+        let status = mgr.start_on_port(0).await.unwrap();
+        let own_port = status.port;
+        mgr.set_system_proxy(true).await.unwrap();
+        assert_eq!(backend.snapshot_current().unwrap().services[0].http_port, own_port);
+
+        // Simulate Clash / another proxy taking over the OS proxy mid-session.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.services[0].http_enabled = true;
+            st.services[0].http_host = "127.0.0.1".to_string();
+            st.services[0].http_port = 7890;
+            st.services[0].https_enabled = true;
+            st.services[0].https_host = "127.0.0.1".to_string();
+            st.services[0].https_port = 7890;
+        }
+        let restore_before = backend.restore_calls.load(Ordering::SeqCst);
+
+        let after = mgr.set_system_proxy(false).await.unwrap();
+        assert_eq!(backend.restore_calls.load(Ordering::SeqCst), restore_before);
+        assert_eq!(backend.snapshot_current().unwrap().services[0].http_port, 7890);
+        assert!(
+            after
+                .proxy_restore_skipped_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("7890"),
+            "expected skipped reason mentioning 7890, got {:?}",
+            after.proxy_restore_skipped_reason
+        );
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn probe_local_proxy_candidates_accepts_only_http_proxies_and_excludes_self() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Mock HTTP proxy listener replying HTTP/1.1 502.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        // 2. Non-HTTP raw TCP listener (SSH banner).
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_port = raw_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = raw_listener.accept().await else {
+                    break;
+                };
+                let _ = s.write_all(b"SSH-2.0-Test\r\n").await;
+            }
+        });
+
+        // 3. Excluded self port (even if it responds with HTTP/1.1).
+        let self_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let self_port = self_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = self_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let found = probe_local_proxy_candidates(
+            &[
+                (http_port, "Mock HTTP Proxy"),
+                (raw_port, "Raw SSH"),
+                (self_port, "Self Port"),
+            ],
+            self_port,
+            0,
+        )
+        .await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].port, http_port);
+        assert_eq!(found[0].url, format!("http://127.0.0.1:{http_port}"));
+        assert_eq!(found[0].protocol, "http");
     }
 }

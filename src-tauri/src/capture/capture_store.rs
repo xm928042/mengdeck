@@ -80,7 +80,8 @@ impl CaptureStore {
                 client_app_id TEXT,
                 client_app_name TEXT,
                 client_pid INTEGER,
-                client_app_kind TEXT NOT NULL DEFAULT 'unknown'
+                client_app_kind TEXT NOT NULL DEFAULT 'unknown',
+                outbound_route TEXT
             )",
             "CREATE INDEX IF NOT EXISTS idx_capture_entries_seq ON capture_entries (seq_no DESC)",
             "CREATE INDEX IF NOT EXISTS idx_capture_entries_started ON capture_entries (started_at_ms DESC)",
@@ -163,6 +164,9 @@ impl CaptureStore {
         let has_client_app_kind = cols
             .iter()
             .any(|r| r.get::<String, _>("name") == "client_app_kind");
+        let has_outbound_route = cols
+            .iter()
+            .any(|r| r.get::<String, _>("name") == "outbound_route");
         if !has_matched_rule {
             sqlx::query("ALTER TABLE capture_entries ADD COLUMN matched_rule TEXT")
                 .execute(&self.pool)
@@ -213,6 +217,15 @@ impl CaptureStore {
             .execute(&self.pool)
             .await
             .map_err(map_db_err("升级 client_app_kind 列失败", "Failed to add client_app_kind column"))?;
+        }
+        if !has_outbound_route {
+            sqlx::query("ALTER TABLE capture_entries ADD COLUMN outbound_route TEXT")
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err(
+                    "升级 outbound_route 列失败",
+                    "Failed to add outbound_route column",
+                ))?;
         }
         // Ensure index exists after migrating pre-existing databases lacking client_app_id.
         sqlx::query(
@@ -312,7 +325,7 @@ impl CaptureStore {
                         is_replay, intercepted_phase, error_code,
                         request_size, response_size, duration_ms, started_at_ms,
                         req_truncated, resp_truncated, is_binary, matched_rule, ws_frame_count,
-                        client_app_id, client_app_name, client_pid, client_app_kind
+                        client_app_id, client_app_name, client_pid, client_app_kind, outbound_route
                  FROM capture_entries WHERE 1 = 1",
             );
             if !push_common_list_filters(&mut qb, filter) {
@@ -343,7 +356,7 @@ impl CaptureStore {
                         is_replay, intercepted_phase, error_code,
                         request_size, response_size, duration_ms, started_at_ms,
                         req_truncated, resp_truncated, is_binary, matched_rule, ws_frame_count,
-                        client_app_id, client_app_name, client_pid, client_app_kind",
+                        client_app_id, client_app_name, client_pid, client_app_kind, outbound_route",
             );
             if filter.search_body {
                 qb.push(", request_body_blob, response_body_blob");
@@ -1328,7 +1341,7 @@ async fn insert_entries_in_tx(
                 request_body_is_base64, response_body_is_base64,
                 req_truncated, resp_truncated, is_binary,
                 matched_rule, ws_frames_json, ws_frame_count,
-                client_app_id, client_app_name, client_pid, client_app_kind
+                client_app_id, client_app_name, client_pid, client_app_kind, outbound_route
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
@@ -1340,7 +1353,7 @@ async fn insert_entries_in_tx(
                 ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?, ?
+                ?, ?, ?, ?, ?
             )",
         )
         .bind(&s.id)
@@ -1385,6 +1398,7 @@ async fn insert_entries_in_tx(
         .bind(s.client_app_name.as_deref())
         .bind(s.client_pid.map(i64::from))
         .bind(client_app_kind_to_str(s.client_app_kind))
+        .bind(s.outbound_route.as_deref())
         .execute(&mut **tx)
         .await
         .map_err(map_db_err("写入抓包记录失败", "Failed to insert capture entry"))?;
@@ -1698,6 +1712,7 @@ fn har_entry_to_record(entry: &Value, seq_no: i64) -> Result<CaptureEntryRecord,
         client_app_name: None,
         client_pid: None,
         client_app_kind: ClientAppKind::Unknown,
+        outbound_route: None,
     };
 
     let detail = CaptureEntryDetail {
@@ -1944,6 +1959,7 @@ fn row_to_summary(row: &sqlx::sqlite::SqliteRow) -> CaptureEntrySummary {
             .as_deref()
             .map(parse_client_app_kind)
             .unwrap_or(ClientAppKind::Unknown),
+        outbound_route: row.try_get("outbound_route").ok().flatten(),
     }
 }
 
@@ -2162,6 +2178,7 @@ mod tests {
                     client_app_name: None,
                     client_pid: None,
                     client_app_kind: ClientAppKind::Unknown,
+                    outbound_route: None,
                 },
                 reason: "OK".to_string(),
                 protocol: "HTTP/1.1".to_string(),
@@ -2530,6 +2547,7 @@ mod tests {
         chrome.detail.summary.client_app_name = Some("Google Chrome".to_string());
         chrome.detail.summary.client_pid = Some(1234);
         chrome.detail.summary.client_app_kind = ClientAppKind::LocalApp;
+        chrome.detail.summary.outbound_route = Some("upstream".to_string());
 
         let mut cursor = sample_record("c2", 2, "api.bar.com", 200);
         cursor.detail.summary.client_app_id = Some("com.todesktop.cursor".to_string());
@@ -2555,6 +2573,9 @@ mod tests {
         assert_eq!(chrome_only[0].client_app_name.as_deref(), Some("Google Chrome"));
         assert_eq!(chrome_only[0].client_pid, Some(1234));
         assert_eq!(chrome_only[0].client_app_kind, ClientAppKind::LocalApp);
+        assert_eq!(chrome_only[0].outbound_route.as_deref(), Some("upstream"));
+        let chrome_detail = store.get_entry_detail("c1").await.unwrap().unwrap();
+        assert_eq!(chrome_detail.summary.outbound_route.as_deref(), Some("upstream"));
 
         let unknown_only = store
             .list_entries(&CaptureListFilter {

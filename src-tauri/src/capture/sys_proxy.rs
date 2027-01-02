@@ -89,6 +89,23 @@ pub fn extract_detected_upstream_proxy(
     None
 }
 
+/// Returns `true` when the current OS proxy state still points at MengDeck's loopback listener port.
+#[must_use]
+pub fn is_proxy_owned_by_port(current: &SystemProxyState, expected_port: u16) -> bool {
+    if expected_port == 0 {
+        return false;
+    }
+    current.services.iter().any(|svc| {
+        let http_owned = svc.http_enabled
+            && is_loopback_host(&svc.http_host)
+            && svc.http_port == expected_port;
+        let https_owned = svc.https_enabled
+            && is_loopback_host(&svc.https_host)
+            && svc.https_port == expected_port;
+        http_owned || https_owned
+    })
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let lower = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
     if lower == "localhost" {
@@ -1037,5 +1054,35 @@ mod tests {
         );
         let without_loopback = vec!["*.local".to_string()];
         assert_eq!(build_windows_proxy_override(&without_loopback), "*.local");
+    }
+
+    #[test]
+    fn proxy_ownership_check_detects_mengdeck_vs_external_takeover() {
+        let state = |http_enabled, http_host: &str, http_port, https_enabled, https_host: &str, https_port| {
+            SystemProxyState {
+                platform: "macos".to_string(),
+                services: vec![NetworkServiceProxyState {
+                    name: "Wi-Fi".to_string(),
+                    http_enabled,
+                    http_host: http_host.to_string(),
+                    http_port,
+                    https_enabled,
+                    https_host: https_host.to_string(),
+                    https_port,
+                    bypass_domains: Vec::new(),
+                }],
+                auto_config_url: None,
+                raw_proxy_server: None,
+                raw_proxy_override: None,
+                linux_mode: None,
+                linux_ignore_hosts: None,
+            }
+        };
+
+        assert!(is_proxy_owned_by_port(&state(true, "127.0.0.1", 8888, false, "", 0), 8888));
+        assert!(is_proxy_owned_by_port(&state(false, "", 0, true, "[::1]", 8888), 8888));
+        assert!(!is_proxy_owned_by_port(&state(true, "127.0.0.1", 7890, true, "127.0.0.1", 7890), 8888));
+        assert!(!is_proxy_owned_by_port(&state(false, "127.0.0.1", 8888, false, "127.0.0.1", 8888), 8888));
+        assert!(!is_proxy_owned_by_port(&state(true, "127.0.0.1", 8888, false, "", 0), 0));
     }
 }

@@ -870,6 +870,23 @@ function detailAppSummaryText(detail: CaptureEntryDetail): string {
   return parts.join(' · ')
 }
 
+function outboundRouteLabel(route?: string | null): string {
+  switch (route) {
+    case 'direct':
+      return t('capture.inspector.routeDirect')
+    case 'upstream':
+      return t('capture.inspector.routeUpstream')
+    case 'map_local_mock':
+      return t('capture.inspector.routeMapLocalMock')
+    case 'bypass_tunnel':
+      return t('capture.inspector.routeBypassTunnel')
+    case 'raw_tcp_fallback':
+      return t('capture.inspector.routeRawTcpFallback')
+    default:
+      return route || '—'
+  }
+}
+
 const activeWsFrames = computed(() => activeDetail.value?.ws_frames ?? [])
 const showWsTab = computed<boolean>(
   () =>
@@ -3490,6 +3507,9 @@ onBeforeUnmount(() => {
             <button type="button" class="sm-btn sm-btn--sm" :disabled="capture.busy" @click="handleLaunchCaptureTerminal">
               {{ t('capture.toolbar.launchTerminal') }}
             </button>
+            <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="handleCopyTerminalProxyCmd">
+              {{ t('capture.guide.copyEnvBtn') }}
+            </button>
             <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" :disabled="capture.busy" @click="handleToggleCaptureLoopback">
               {{
                 capture.settings.capture_loopback
@@ -4481,6 +4501,10 @@ onBeforeUnmount(() => {
                 <div v-if="activeDetail.upstream_proxy_used" class="meta-row">
                   <span class="meta-k">{{ t('capture.inspector.fieldUpstreamProxy') }}</span>
                   <span class="meta-v sm-mono">{{ activeDetail.upstream_proxy_used }}</span>
+                </div>
+                <div v-if="activeDetail.summary.outbound_route" class="meta-row">
+                  <span class="meta-k">{{ t('capture.inspector.fieldOutboundRoute') }}</span>
+                  <span class="meta-v sm-mono">{{ outboundRouteLabel(activeDetail.summary.outbound_route) }}</span>
                 </div>
                 <div class="meta-row">
                   <span class="meta-k">{{ t('capture.inspector.fieldDuration') }}</span>

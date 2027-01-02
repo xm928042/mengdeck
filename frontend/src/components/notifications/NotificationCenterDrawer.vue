@@ -35,6 +35,7 @@ import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import {
+  executeApplyTunUpstream,
   executeCopyTerminalProxyCmd,
   executeDismissStaleProxy,
   executeLaunchCaptureBrowser,
@@ -230,6 +231,14 @@ const hasTunOverride = computed(
     Boolean(capture.status.sys_proxy_override_interface) &&
     !capture.tunBannerDismissed,
 )
+const topTunCandidate = computed(() =>
+  capture.settings.upstream_proxy_mode !== 'manual'
+    ? (capture.status.tun_detected_upstream_candidates?.[0] ?? null)
+    : null,
+)
+const hasProxyRestoreSkipped = computed(() =>
+  Boolean(capture.status.proxy_restore_skipped_reason),
+)
 const hasSysProxyOff = computed(
   () =>
     capture.status.running &&
@@ -251,6 +260,7 @@ const activeIssueTotal = computed(() => {
   if (hasStaleProxy.value) count += 1
   if (hasUpstreamError.value) count += 1
   if (hasTunOverride.value) count += 1
+  if (hasProxyRestoreSkipped.value) count += 1
   if (hasSysProxyOff.value) count += 1
   if (hasHttpOnly.value) count += 1
   if (hasExternalConflict.value) count += 1
@@ -690,6 +700,15 @@ onBeforeUnmount(() => {
                         <p class="row-desc">{{ t('capture.guide.tunOverrideDesc') }}</p>
                         <div class="row-actions">
                           <button
+                            v-if="topTunCandidate"
+                            type="button"
+                            class="notif-action-btn"
+                            :disabled="capture.busy"
+                            @click="executeApplyTunUpstream(topTunCandidate.url, t)"
+                          >
+                            <span>{{ t('capture.guide.applyTunUpstreamBtn', { proxy: topTunCandidate.url }) }}</span>
+                          </button>
+                          <button
                             type="button"
                             class="notif-action-btn"
                             :disabled="capture.busy"
@@ -706,6 +725,36 @@ onBeforeUnmount(() => {
                           >
                             <Terminal :size="11" aria-hidden="true" />
                             <span>{{ t('capture.guide.launchTerminalNowBtn') }}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+
+                    <!-- 3b. Proxy Restore Ownership Skipped Notice -->
+                    <article
+                      v-if="hasProxyRestoreSkipped"
+                      class="live-row"
+                      data-testid="notif-live-proxy-restore-skipped"
+                    >
+                      <Globe :size="14" class="row-icon row-icon--info" aria-hidden="true" />
+                      <div class="row-body">
+                        <div class="row-head">
+                          <span class="row-title">{{ t('capture.guide.proxyRestoreSkippedTitle') }}</span>
+                        </div>
+                        <p class="row-desc">
+                          {{
+                            t('capture.toast.proxyRestoreSkipped', {
+                              reason: capture.status.proxy_restore_skipped_reason ?? '',
+                            })
+                          }}
+                        </p>
+                        <div class="row-actions">
+                          <button
+                            type="button"
+                            class="notif-action-btn"
+                            @click="openCaptureSettings()"
+                          >
+                            {{ t('capture.guide.openProxySettingsBtn') }}
                           </button>
                         </div>
                       </div>
