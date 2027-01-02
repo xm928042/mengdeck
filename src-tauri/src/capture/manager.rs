@@ -5751,4 +5751,331 @@ mod tests {
         assert_eq!(found[0].url, format!("http://127.0.0.1:{http_port}"));
         assert_eq!(found[0].protocol, "http");
     }
+
+    #[tokio::test]
+    async fn istqb_socks_takeover_state_transitions_and_ownership_guard() {
+        let (_dir, mgr, os, _ca) = build_test_manager().await;
+        let orig = os.state.lock().unwrap().clone();
+        assert!(!orig.services[0].socks_enabled);
+
+        // 1. Enable SOCKS takeover -> start + set_system_proxy(true) applies SOCKS on port.
+        let mut s = mgr.get_settings();
+        s.port = 18910;
+        s.takeover_system_socks_proxy = true;
+        mgr.update_settings(s.clone()).await.unwrap();
+        mgr.start().await.unwrap();
+        mgr.set_system_proxy(true).await.unwrap();
+        {
+            let cur = os.state.lock().unwrap();
+            assert!(cur.services[0].socks_enabled);
+            assert_eq!(cur.services[0].socks_port, 18910);
+            assert!(cur.took_over_socks);
+        }
+
+        // 2. Clean stop restores original OS proxy services (socks_enabled = false).
+        mgr.stop().await.unwrap();
+        assert_eq!(os.state.lock().unwrap().services, orig.services);
+        assert!(!os.state.lock().unwrap().services[0].socks_enabled);
+
+        // 3. Re-enable takeover, then externally hijack OS proxy -> stop skips restore.
+        mgr.start().await.unwrap();
+        mgr.set_system_proxy(true).await.unwrap();
+        {
+            let mut cur = os.state.lock().unwrap();
+            cur.services[0].http_port = 7890;
+            cur.services[0].https_port = 7890;
+            cur.services[0].socks_port = 7890;
+        }
+        let stopped = mgr.stop().await.unwrap();
+        assert!(
+            stopped.proxy_restore_skipped_reason.is_some(),
+            "expected ownership skip reason"
+        );
+        assert_eq!(os.state.lock().unwrap().services[0].socks_port, 7890);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_reverse_proxy_lifecycle_and_fault_isolation() {
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        let origin_port = spawn_http_upstream().await;
+
+        // Pre-bind a busy port to trigger fault isolation on rule #2.
+        let busy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_port = busy_listener.local_addr().unwrap().port();
+        let probe_free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free_port = probe_free.local_addr().unwrap().port();
+        drop(probe_free);
+
+        let mut s = mgr.get_settings();
+        s.port = 18911;
+        s.reverse_proxy_rules = vec![
+            crate::capture::types::ReverseProxyRule {
+                id: "rp-good".to_string(),
+                name: "Good".to_string(),
+                enabled: true,
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: free_port,
+                target_base_url: format!("http://127.0.0.1:{origin_port}"),
+                listen_tls: false,
+                tls_host: None,
+            },
+            crate::capture::types::ReverseProxyRule {
+                id: "rp-busy".to_string(),
+                name: "Busy".to_string(),
+                enabled: true,
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: busy_port,
+                target_base_url: format!("http://127.0.0.1:{origin_port}"),
+                listen_tls: false,
+                tls_host: None,
+            },
+        ];
+        mgr.update_settings(s.clone()).await.unwrap();
+        let st = mgr.start().await.unwrap();
+        assert!(st.running);
+        assert!(st.active_reverse_proxy_ports.contains(&free_port));
+        assert!(st.reverse_proxy_errors.contains_key("rp-busy"));
+        assert!(!st.reverse_proxy_errors.contains_key("rp-good"));
+
+        // Disable both rules while running -> active list empties.
+        for r in &mut s.reverse_proxy_rules {
+            r.enabled = false;
+        }
+        let st2 = mgr.update_settings(s).await.unwrap();
+        assert!(st2.active_reverse_proxy_ports.is_empty());
+        assert!(st2.reverse_proxy_errors.is_empty());
+
+        drop(busy_listener);
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_mihomo_controller_lifecycle_switch_rebind_restore_and_offline_tolerance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        mgr.inner
+            .shared
+            .vault
+            .set_secret(
+                crate::capture::mihomo::MIHOMO_CONTROLLER_SECRET_SCOPE,
+                crate::capture::mihomo::MIHOMO_CONTROLLER_SECRET_KEY,
+                "ctrl-secret",
+            )
+            .unwrap();
+
+        let current = Arc::new(StdMutex::new("ProxyA".to_string()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_port = listener.local_addr().unwrap().port();
+        let cur_srv = Arc::clone(&current);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur_req = Arc::clone(&cur_srv);
+                tokio::spawn(async move {
+                    let mut acc = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let hdr_end = loop {
+                        let Ok(n) = s.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        acc.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&acc[..hdr_end]).to_string();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                        })
+                        .unwrap_or(0);
+                    while acc.len() < hdr_end + cl {
+                        let Ok(n) = s.read(&mut chunk).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        acc.extend_from_slice(&chunk[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&acc).to_string();
+                    if !req.to_ascii_lowercase().contains("authorization: bearer ctrl-secret") {
+                        let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    let line = req.lines().next().unwrap_or_default();
+                    if line.starts_with("GET /proxies/") {
+                        let now = cur_req.lock().unwrap().clone();
+                        let body = serde_json::json!({ "now": now, "all": ["ProxyA", "MengDeck-Capture"] }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if line.starts_with("PUT /proxies/") {
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                                *cur_req.lock().unwrap() = name.to_string();
+                            }
+                        }
+                        let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        // 1. start() switches group to MengDeck-Capture.
+        let mut s = mgr.get_settings();
+        s.port = 18912;
+        s.mihomo_controller_enabled = true;
+        s.mihomo_controller_url = Some(format!("http://127.0.0.1:{ctrl_port}"));
+        mgr.update_settings(s.clone()).await.unwrap();
+        let st = mgr.start().await.unwrap();
+        assert!(st.mihomo_controller_active);
+        assert_eq!(st.mihomo_controller_error, None);
+        assert_eq!(*current.lock().unwrap(), "MengDeck-Capture");
+
+        // 2. Disabling via update_settings() restores remembered ProxyA immediately.
+        s.mihomo_controller_enabled = false;
+        let st2 = mgr.update_settings(s.clone()).await.unwrap();
+        assert!(!st2.mihomo_controller_active);
+        assert_eq!(*current.lock().unwrap(), "ProxyA");
+
+        // 3. Re-enable while running -> switches again; stop() restores ProxyA.
+        s.mihomo_controller_enabled = true;
+        let st3 = mgr.update_settings(s.clone()).await.unwrap();
+        assert!(st3.mihomo_controller_active);
+        assert_eq!(*current.lock().unwrap(), "MengDeck-Capture");
+        let st4 = mgr.stop().await.unwrap();
+        assert!(!st4.mihomo_controller_active);
+        assert_eq!(*current.lock().unwrap(), "ProxyA");
+
+        // 4. Dead controller port is non-fatal on start() and populates mihomo_controller_error.
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        s.mihomo_controller_url = Some(format!("http://127.0.0.1:{dead_port}"));
+        mgr.update_settings(s).await.unwrap();
+        let st5 = mgr.start().await.unwrap();
+        assert!(st5.running);
+        assert!(!st5.mihomo_controller_active);
+        assert!(st5.mihomo_controller_error.is_some());
+
+        srv.abort();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_pac_candidate_extractor_http_and_limits_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or_default();
+                let resp = if line.starts_with("GET /ok.pac ") {
+                    let b = "function FindProxyForURL(u,h){ return 'PROXY 10.1.2.3:8080; SOCKS5 127.0.0.1:1080'; }";
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else if line.starts_with("GET /big.pac ") {
+                    let b = "a".repeat(256 * 1024 + 10);
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        assert!(mgr.extract_pac_candidates("   ".to_string()).await.unwrap().is_empty());
+        let ok = mgr
+            .extract_pac_candidates(format!("http://127.0.0.1:{port}/ok.pac"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok.iter().map(|c| c.url.as_str()).collect::<Vec<_>>(),
+            vec!["http://10.1.2.3:8080", "socks5://127.0.0.1:1080"]
+        );
+        assert_eq!(
+            mgr.extract_pac_candidates(format!("http://127.0.0.1:{port}/err.pac"))
+                .await
+                .unwrap_err()
+                .code,
+            "capture.pac_fetch_failed"
+        );
+        assert_eq!(
+            mgr.extract_pac_candidates(format!("http://127.0.0.1:{port}/big.pac"))
+                .await
+                .unwrap_err()
+                .code,
+            "capture.pac_too_large"
+        );
+        assert_eq!(
+            mgr.extract_pac_candidates("x".repeat(512 * 1024 + 1))
+                .await
+                .unwrap_err()
+                .code,
+            "capture.pac_too_large"
+        );
+        assert_eq!(
+            mgr.extract_pac_candidates("http://u:p@127.0.0.1:8080/a.pac".to_string())
+                .await
+                .unwrap_err()
+                .code,
+            "capture.invalid_pac_url"
+        );
+
+        srv.abort();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_terminal_env_command_reflects_loopback_and_ca_vars() {
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        mgr.inner.shared.ca.ensure_loaded().unwrap();
+
+        let mut s = mgr.get_settings();
+        s.port = 18913;
+        s.capture_loopback = false;
+        mgr.update_settings(s.clone()).await.unwrap();
+        let cmd_no_loop = mgr.get_terminal_env_command().await.unwrap();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "DENO_CERT",
+        ] {
+            assert!(cmd_no_loop.contains(key), "missing {key} in: {cmd_no_loop}");
+        }
+        assert!(cmd_no_loop.contains("127.0.0.1"), "expected loopback in NO_PROXY: {cmd_no_loop}");
+
+        s.capture_loopback = true;
+        mgr.update_settings(s).await.unwrap();
+        let cmd_with_loop = mgr.get_terminal_env_command().await.unwrap();
+        assert!(
+            cmd_with_loop.contains("NO_PROXY=\"\"")
+                || cmd_with_loop.contains("NO_PROXY=''")
+                || !cmd_with_loop.contains("NO_PROXY=localhost,127.0.0.1"),
+            "expected loopback stripped from NO_PROXY: {cmd_with_loop}"
+        );
+
+        mgr.shutdown().await;
+    }
 }

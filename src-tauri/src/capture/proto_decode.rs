@@ -544,4 +544,117 @@ service Greeter {
         assert_eq!(result.request_frames[0].json["name"], "MengDeck");
         assert_eq!(result.response_frames[0].json["message"], "hi MengDeck");
     }
+
+    #[test]
+    fn istqb_grpc_framing_wire_types_and_schema_fallback_matrix() {
+        // Multi-frame streaming (including 0-byte empty message).
+        let mut multi = encode_grpc_frame(b"\x08\x01");
+        multi.extend_from_slice(&encode_grpc_frame(b""));
+        multi.extend_from_slice(&encode_grpc_frame(b"\x08\x02"));
+        let frames = unpack_grpc_or_protobuf_frames(&multi, "application/grpc", None).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(frames[1].1.is_empty());
+
+        // Truncated header, truncated body, unsupported compression flag & encoding.
+        assert!(unpack_grpc_or_protobuf_frames(&[0, 0, 1], "application/grpc", None).is_err());
+        assert!(
+            unpack_grpc_or_protobuf_frames(&[0, 0, 0, 0, 10, 1, 2, 3, 4], "application/grpc", None)
+                .is_err()
+        );
+        assert!(
+            unpack_grpc_or_protobuf_frames(&[2, 0, 0, 0, 0], "application/grpc", None).is_err()
+        );
+        assert!(
+            unpack_grpc_or_protobuf_frames(&[1, 0, 0, 0, 1, 0], "application/grpc", Some("snappy"))
+                .is_err()
+        );
+        assert!(
+            unpack_grpc_or_protobuf_frames(&[1, 0, 0, 0, 1, 0], "application/grpc", None).is_err()
+        );
+
+        // Wire types: varint u64::MAX, fixed64, empty string, binary base64, fixed32.
+        let mut wire = vec![0x08];
+        wire.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        wire.push(0x11); // field 2 wire type 1 (fixed64)
+        wire.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        wire.extend_from_slice(&[0x1a, 0x00]); // field 3 empty string
+        wire.extend_from_slice(&[0x22, 0x03, 0xff, 0xfe, 0xfd]); // field 4 raw non-UTF8 bytes
+        wire.push(0x2d); // field 5 wire type 5 (fixed32)
+        wire.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        let decoded = decode_protobuf_wire_to_json(&wire, 0).unwrap();
+        assert_eq!(decoded["field_1"], serde_json::json!(u64::MAX));
+        assert_eq!(decoded["field_2"]["hex"], "0x0102030405060708");
+        assert_eq!(decoded["field_3"], "");
+        assert_eq!(decoded["field_4"]["bytes_len"], 3);
+        assert!(decoded["field_4"]["base64"].is_string());
+        assert_eq!(decoded["field_5"]["fixed32"], 0x1122_3344u32);
+
+        // Negative wire decode cases: varint overflow, field 0, invalid wire types, truncations, field cap.
+        let mut overflow = vec![0x08];
+        overflow.extend_from_slice(&[0xff; 10]);
+        overflow.push(0x01);
+        assert!(decode_protobuf_wire_to_json(&overflow, 0).is_err());
+        assert!(decode_protobuf_wire_to_json(&[0x00, 0x01], 0).is_err());
+        for wt in [3u8, 4, 6, 7] {
+            assert!(decode_protobuf_wire_to_json(&[(1 << 3) | wt], 0).is_err());
+        }
+        assert!(decode_protobuf_wire_to_json(&[0x11, 1, 2, 3, 4], 0).is_err());
+        assert!(decode_protobuf_wire_to_json(&[0x1d, 1, 2], 0).is_err());
+        assert!(decode_protobuf_wire_to_json(&[0x12, 0x05, b'a'], 0).is_err());
+
+        let mut too_many = Vec::with_capacity((MAX_WIRE_FIELDS + 1) * 2);
+        for _ in 0..=MAX_WIRE_FIELDS {
+            too_many.extend_from_slice(&[0x08, 0x01]);
+        }
+        assert!(decode_protobuf_wire_to_json(&too_many, 0).is_err());
+
+        // Schema fallback decision table.
+        let mut req_h = BTreeMap::new();
+        req_h.insert("content-type".to_string(), "application/grpc".to_string());
+        let mut protos = BTreeMap::new();
+        protos.insert(
+            "svc.proto".to_string(),
+            "syntax = \"proto3\"; package p; message A { string s = 1; } service S { rpc M(A) returns (A); }".to_string(),
+        );
+        let unmatched = decode_grpc_entry_payload(
+            "e-unmatched".to_string(),
+            "/other.Svc/Call",
+            &req_h,
+            &req_h,
+            &encode_grpc_frame(b"\x0a\x02ok"),
+            &[],
+            Some(&protos),
+        );
+        assert_eq!(unmatched.mode, "wire_blackbox");
+        assert!(unmatched.notice.as_deref().unwrap_or("").contains("did not match"));
+        assert_eq!(unmatched.request_frames[0].json["field_1"], "ok");
+
+        let mut bad_protos = BTreeMap::new();
+        bad_protos.insert("bad.proto".to_string(), "not valid proto!!!".to_string());
+        let invalid_schema = decode_grpc_entry_payload(
+            "e-bad-proto".to_string(),
+            "/p.S/M",
+            &req_h,
+            &req_h,
+            &encode_grpc_frame(b"\x0a\x02hi"),
+            &[],
+            Some(&bad_protos),
+        );
+        assert_eq!(invalid_schema.mode, "wire_blackbox");
+        assert!(invalid_schema.notice.as_deref().unwrap_or("").contains("Failed to compile"));
+        assert_eq!(invalid_schema.request_frames[0].json["field_1"], "hi");
+
+        // Malformed payload under valid schema degrades per frame with decode_error.
+        let bad_frame = decode_grpc_entry_payload(
+            "e-bad-frame".to_string(),
+            "/p.S/M",
+            &req_h,
+            &req_h,
+            &encode_grpc_frame(b"\x0a\x09short"),
+            &[],
+            Some(&protos),
+        );
+        assert_eq!(bad_frame.mode, "schema");
+        assert!(bad_frame.request_frames[0].decode_error.is_some());
+    }
 }

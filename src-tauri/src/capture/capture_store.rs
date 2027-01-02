@@ -2724,4 +2724,94 @@ mod tests {
         assert_eq!(imported[1].resource_type, "font");
         assert_eq!(imported[2].resource_type, "sse");
     }
+
+    #[tokio::test]
+    async fn istqb_outbound_route_migration_and_persistence_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = RuntimeDb::open(&dir.path().join("legacy_route.db"))
+            .await
+            .expect("open db");
+        // Seed a pre-migration capture_entries table missing outbound_route column.
+        sqlx::query(
+            r#"
+            CREATE TABLE capture_entries (
+                id TEXT PRIMARY KEY,
+                seq_no INTEGER NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                query_string TEXT NOT NULL DEFAULT '',
+                status_code INTEGER,
+                content_type TEXT NOT NULL DEFAULT '',
+                resource_type TEXT NOT NULL DEFAULT 'other',
+                tls_state TEXT NOT NULL,
+                is_replay INTEGER NOT NULL DEFAULT 0,
+                intercepted_phase TEXT,
+                error_code TEXT,
+                request_size INTEGER NOT NULL DEFAULT 0,
+                response_size INTEGER NOT NULL DEFAULT 0,
+                duration_ms REAL NOT NULL DEFAULT 0,
+                started_at_ms INTEGER NOT NULL,
+                req_truncated INTEGER NOT NULL DEFAULT 0,
+                resp_truncated INTEGER NOT NULL DEFAULT 0,
+                is_binary INTEGER NOT NULL DEFAULT 0,
+                matched_rule TEXT,
+                reason TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT 'HTTP/1.1',
+                client_addr TEXT NOT NULL DEFAULT '',
+                remote_ip TEXT NOT NULL DEFAULT '',
+                upstream_proxy_used TEXT,
+                timing_json TEXT NOT NULL,
+                request_headers_json TEXT NOT NULL,
+                response_headers_json TEXT NOT NULL,
+                request_body_preview TEXT NOT NULL DEFAULT '',
+                response_body_preview TEXT NOT NULL DEFAULT '',
+                request_body_is_base64 INTEGER NOT NULL DEFAULT 0,
+                response_body_is_base64 INTEGER NOT NULL DEFAULT 0,
+                request_body_blob BLOB NOT NULL DEFAULT X'',
+                response_body_blob BLOB NOT NULL DEFAULT X'',
+                error_message TEXT
+            );
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("create legacy table");
+
+        // Init runs idempotent ALTER TABLE migration for outbound_route (plus app/ws columns).
+        let store = CaptureStore::init(db.pool().clone())
+            .await
+            .expect("migrate capture store");
+        let _store2 = CaptureStore::init(db.pool().clone())
+            .await
+            .expect("idempotent second init");
+
+        let mut recs = Vec::new();
+        for (idx, (id, route)) in [
+            ("r-rev", Some("reverse_proxy")),
+            ("r-raw", Some("raw_tcp_fallback")),
+            ("r-dir", Some("direct")),
+            ("r-none", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = sample_record(id, (idx + 1) as i64, "route.test", 200);
+            r.detail.summary.outbound_route = route.map(str::to_string);
+            recs.push(r);
+        }
+        store.insert_entries_batch(&recs, 100).await.unwrap();
+
+        for (id, expected) in [
+            ("r-rev", Some("reverse_proxy")),
+            ("r-raw", Some("raw_tcp_fallback")),
+            ("r-dir", Some("direct")),
+            ("r-none", None),
+        ] {
+            let loaded = store.get_entry_record(id).await.unwrap().unwrap();
+            assert_eq!(loaded.detail.summary.outbound_route.as_deref(), expected);
+        }
+    }
 }

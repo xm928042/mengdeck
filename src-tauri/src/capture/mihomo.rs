@@ -842,4 +842,99 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn istqb_mihomo_yaml_boundaries_and_options() {
+        // Ports BVA: 16 pass, 17 and 0 rejected.
+        let base = MihomoMergeRequest {
+            domains: vec!["api.example.com".to_string()],
+            ports: (1..=16).collect(),
+            return_listener_port: 1024,
+            ..Default::default()
+        };
+        assert!(generate_mihomo_merge_yaml(&base, 8888).is_ok());
+        assert!(generate_mihomo_merge_yaml(
+            &MihomoMergeRequest {
+                return_listener_port: 65535,
+                ports: (1..=17).collect(),
+                ..base.clone()
+            },
+            8888
+        )
+        .is_err());
+        assert!(generate_mihomo_merge_yaml(
+            &MihomoMergeRequest {
+                ports: vec![443, 0],
+                ..base.clone()
+            },
+            8888
+        )
+        .is_err());
+        assert!(generate_mihomo_merge_yaml(
+            &MihomoMergeRequest {
+                return_listener_port: 1023,
+                ..base.clone()
+            },
+            8888
+        )
+        .is_err());
+        assert!(generate_mihomo_merge_yaml(
+            &MihomoMergeRequest {
+                return_listener_port: 65535,
+                ..base.clone()
+            },
+            8888
+        )
+        .is_ok());
+
+        // Selector count BVA: 64 pass, 65 rejected.
+        let s64 = MihomoMergeRequest {
+            domains: (0..64).map(|i| format!("s{i}.example.com")).collect(),
+            ports: vec![443],
+            ..Default::default()
+        };
+        assert!(generate_mihomo_merge_yaml(&s64, 8888).is_ok());
+        let mut s65 = s64;
+        s65.domains.push("s64.example.com".to_string());
+        assert!(generate_mihomo_merge_yaml(&s65, 8888).is_err());
+
+        // block_quic_udp_443 = false emits zero UDP REJECT rules; spaced process name stays balanced.
+        let no_quic = generate_mihomo_merge_yaml(
+            &MihomoMergeRequest {
+                domains: vec![],
+                process_names: vec!["Google Chrome".to_string()],
+                ports: vec![443],
+                block_quic_udp_443: false,
+                ..Default::default()
+            },
+            8888,
+        )
+        .unwrap();
+        assert!(!no_quic.yaml.contains("NETWORK,udp"));
+        assert!(no_quic.yaml.contains("(PROCESS-NAME,Google Chrome)"));
+        for line in no_quic.yaml.lines() {
+            if line.trim_start().starts_with("- 'AND,") {
+                assert!(has_balanced_parens(line), "unbalanced rule: {line}");
+            }
+        }
+
+        // Unsafe token rejections.
+        for bad in ["-lead", "?ask", "a'b", "a\"b", "a\nb", "a,b", "a(b)"] {
+            assert!(
+                validate_mihomo_token(bad, "字段", "Field").is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Controller probe error handling on unreachable loopback port and 404 group.
+        let dir = tempfile::tempdir().unwrap();
+        let vault = KeyringVault::new(dir.path().to_path_buf(), KeyringBackendMode::EncryptedFileOnly);
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = unused.local_addr().unwrap().port();
+        drop(unused);
+        let dead_probe = probe_controller(&format!("http://127.0.0.1:{dead_port}"), "MengDeck-Switch", &vault).await;
+        assert!(!dead_probe.reachable);
+        assert!(!dead_probe.group_found);
+        assert!(dead_probe.error.is_some());
+    }
 }

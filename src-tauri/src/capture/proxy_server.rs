@@ -7085,4 +7085,586 @@ mod tests {
 
         server.stop().await;
     }
+
+    #[tokio::test]
+    async fn istqb_multi_upstream_routing_decision_table_e2e() {
+        let (origin_port, origin_task) = spawn_echo_upstream().await;
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let live_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_proxy_port = live_proxy_listener.local_addr().unwrap().port();
+        let live_proxy_task = tokio::spawn(async move {
+            let (mut s, _) = live_proxy_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with(&format!("GET http://127.0.0.1:{origin_port}/via-rule")));
+            let body = "from-rule-proxy";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+
+        // Case 1: explicit DIRECT rule overrides dead global upstream even with always_bypass_local=false.
+        let (ctx, mut rx) = make_test_shared_context();
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.always_bypass_upstream_for_local = false;
+            s.upstream_proxy_mode = UpstreamProxyMode::Manual;
+            s.manual_upstream_proxy = Some(format!("http://127.0.0.1:{dead_port}"));
+            s.upstream_routing_rules = vec![crate::capture::types::UpstreamRouteRule {
+                id: "direct-127".to_string(),
+                name: "Direct local".to_string(),
+                enabled: true,
+                domains: vec!["127.0.0.1".to_string()],
+                proxy_url: None,
+            }];
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        let (code1, _, body1) = send_via_proxy(
+            proxy_port,
+            "GET",
+            &format!("http://127.0.0.1:{origin_port}/direct-rule"),
+            "",
+        )
+        .await;
+        assert_eq!(code1, 200);
+        assert!(body1.contains("/direct-rule"));
+        let rec1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec1.detail.summary.outbound_route.as_deref(), Some("direct"));
+
+        // Case 2: explicit proxy rule overrides always_bypass_upstream_for_local=true.
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.always_bypass_upstream_for_local = true;
+            s.upstream_routing_rules = vec![crate::capture::types::UpstreamRouteRule {
+                id: "proxy-127".to_string(),
+                name: "Rule upstream".to_string(),
+                enabled: true,
+                domains: vec!["127.0.0.1".to_string()],
+                proxy_url: Some(format!("http://127.0.0.1:{live_proxy_port}")),
+            }];
+        }
+        let (code2, _, body2) = send_via_proxy(
+            proxy_port,
+            "GET",
+            &format!("http://127.0.0.1:{origin_port}/via-rule"),
+            "",
+        )
+        .await;
+        assert_eq!(code2, 200);
+        assert_eq!(body2, "from-rule-proxy");
+        let rec2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec2.detail.summary.outbound_route.as_deref(), Some("upstream"));
+        assert_eq!(
+            rec2.detail.upstream_proxy_used.as_deref(),
+            Some(format!("http://127.0.0.1:{live_proxy_port}").as_str())
+        );
+
+        // Case 3: unmatched non-local host fails with 502 capture.upstream_proxy_failed (no silent direct fallback).
+        let (code3, _, body3) =
+            send_via_proxy(proxy_port, "GET", "http://unmatched.example.invalid/fail", "").await;
+        assert_eq!(code3, 502);
+        assert!(body3.contains("capture.upstream_proxy_failed"), "got: {body3}");
+
+        live_proxy_task.abort();
+        origin_task.abort();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_socks5_inbound_negative_and_upstream_auth_e2e() {
+        let (ctx, mut rx) = make_test_shared_context();
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. Inbound negative: no NO-AUTH (0x00) method -> [0x05, 0xFF].
+        let mut s1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s1.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut r1 = [0u8; 2];
+        s1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(r1, [0x05, 0xFF]);
+
+        // 2. Inbound negative: CMD=0x02 (BIND) unsupported -> rep=0x07.
+        let mut s2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        s2.read_exact(&mut r1).await.unwrap();
+        s2.write_all(&[0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        s2.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x07);
+
+        // 3. Inbound negative: unknown ATYP=0x09 -> rep=0x08.
+        let mut s3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s3.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        s3.read_exact(&mut r1).await.unwrap();
+        s3.write_all(&[0x05, 0x01, 0x00, 0x09]).await.unwrap();
+        s3.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x08);
+
+        // 4. Inbound negative: self-port loopback target -> rep=0x02 + loop_detected entry.
+        let mut s4 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s4.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        s4.read_exact(&mut r1).await.unwrap();
+        let mut creq = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        creq.extend_from_slice(&proxy_port.to_be_bytes());
+        s4.write_all(&creq).await.unwrap();
+        s4.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x02);
+        let loop_rec = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loop_rec.detail.summary.error_code.as_deref(), Some("capture.loop_detected"));
+
+        // 5. Upstream RFC 1929 auth: valid credentials succeed, invalid credentials fail with 502.
+        let (origin_port, origin_task) = spawn_echo_upstream().await;
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let socks_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = socks_listener.accept().await else {
+                    break;
+                };
+                let mut g = [0u8; 4];
+                let _ = s.read_exact(&mut g[..2]).await;
+                let n = g[1] as usize;
+                let mut ms = vec![0u8; n];
+                let _ = s.read_exact(&mut ms).await;
+                let _ = s.write_all(&[0x05, 0x02]).await; // require RFC 1929 user/pass
+                let mut ver_ulen = [0u8; 2];
+                let _ = s.read_exact(&mut ver_ulen).await;
+                let mut u = vec![0u8; ver_ulen[1] as usize];
+                let _ = s.read_exact(&mut u).await;
+                let mut plen = [0u8; 1];
+                let _ = s.read_exact(&mut plen).await;
+                let mut p = vec![0u8; plen[0] as usize];
+                let _ = s.read_exact(&mut p).await;
+                if u == b"alice" && p == b"s3cr3t" {
+                    let _ = s.write_all(&[0x01, 0x00]).await;
+                    let mut h = [0u8; 4];
+                    let _ = s.read_exact(&mut h).await;
+                    let mut dlen = [0u8; 1];
+                    let _ = s.read_exact(&mut dlen).await;
+                    let mut dom = vec![0u8; dlen[0] as usize];
+                    let _ = s.read_exact(&mut dom).await;
+                    let mut pbuf = [0u8; 2];
+                    let _ = s.read_exact(&mut pbuf).await;
+                    let _ = s
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await;
+                    if let Ok(mut orig) = TcpStream::connect(("127.0.0.1", origin_port)).await {
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut orig).await;
+                    }
+                } else {
+                    let _ = s.write_all(&[0x01, 0x01]).await;
+                }
+            }
+        });
+
+        {
+            let mut st = ctx.settings.write().unwrap();
+            st.always_bypass_upstream_for_local = false;
+            st.upstream_proxy_mode = UpstreamProxyMode::Manual;
+            st.manual_upstream_proxy = Some(format!("socks5h://127.0.0.1:{socks_port}"));
+        }
+        ctx.vault
+            .set_secret(UPSTREAM_PROXY_SECRET_SCOPE, "auth", "alice:s3cr3t")
+            .unwrap();
+        let (ok_code, _, ok_body) =
+            send_via_proxy(proxy_port, "GET", "http://auth.example.test/ok", "").await;
+        assert_eq!(ok_code, 200);
+        assert!(ok_body.contains("/ok"));
+
+        ctx.vault
+            .set_secret(UPSTREAM_PROXY_SECRET_SCOPE, "auth", "alice:wrong")
+            .unwrap();
+        let (bad_code, _, bad_body) =
+            send_via_proxy(proxy_port, "GET", "http://auth.example.test/bad", "").await;
+        assert_eq!(bad_code, 502);
+        assert!(bad_body.contains("capture.upstream_proxy_failed"), "got: {bad_body}");
+
+        socks_task.abort();
+        origin_task.abort();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_host_port_decrypt_whitelist_and_tls_pinning_e2e() {
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        *ctx.ca_trust_state.write().unwrap() = CaTrustState::Trusted;
+
+        let base_cfg = ctx.ca.issue_leaf_config("127.0.0.1").unwrap();
+        let mut h1_cfg = (*base_cfg).clone();
+        h1_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h1_cfg));
+
+        let spawn_tls_echo = |acc: tokio_rustls::TlsAcceptor| async move {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = l.local_addr().unwrap().port();
+            let t = tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = l.accept().await else {
+                        break;
+                    };
+                    let a = acc.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = a.accept(tcp).await else {
+                            return;
+                        };
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let body = req.uri().path().to_string();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-length", body.len().to_string())
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = server_http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                }
+            });
+            (p, t)
+        };
+
+        let (port_a, task_a) = spawn_tls_echo(acceptor.clone()).await;
+        let (port_b, task_b) = spawn_tls_echo(acceptor).await;
+
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.https_decrypt_mode = HttpsDecryptMode::Whitelist;
+            s.decrypt_whitelist = vec![format!("127.0.0.1:{port_a}")];
+            s.always_bypass_upstream_for_local = true;
+            s.allow_insecure_upstream = true;
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. Whitelisted host:port -> MitmDecrypted.
+        let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c1.write_all(
+            format!("CONNECT 127.0.0.1:{port_a} HTTP/1.1\r\nHost: 127.0.0.1:{port_a}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (h1, _) = read_http_response_head(&mut c1).await.unwrap();
+        assert_eq!(parse_raw_response_head(&h1).0, StatusCode::OK);
+        let insecure = build_tls_client_connector(true, vec![b"http/1.1".to_vec()]);
+        let tls1 = insecure
+            .connect(parse_server_name("127.0.0.1").unwrap(), c1)
+            .await
+            .unwrap();
+        let r1 = send_hyper_http1(
+            TokioIo::new(tls1),
+            Request::builder()
+                .method("GET")
+                .uri("/wl-hit")
+                .header(HOST, format!("127.0.0.1:{port_a}"))
+                .body(full_box_body(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let rec1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec1.detail.summary.tls_state, TlsCaptureState::MitmDecrypted);
+
+        // 2. Same host, non-whitelisted portB -> BypassTunnel.
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c2.write_all(
+            format!("CONNECT 127.0.0.1:{port_b} HTTP/1.1\r\nHost: 127.0.0.1:{port_b}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (h2, _) = read_http_response_head(&mut c2).await.unwrap();
+        assert_eq!(parse_raw_response_head(&h2).0, StatusCode::OK);
+        let tls2 = insecure
+            .connect(parse_server_name("127.0.0.1").unwrap(), c2)
+            .await
+            .unwrap();
+        let r2 = send_hyper_http1(
+            TokioIo::new(tls2),
+            Request::builder()
+                .method("GET")
+                .uri("/wl-bypass")
+                .header(HOST, format!("127.0.0.1:{port_b}"))
+                .body(full_box_body(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        drop(r2);
+        let rec2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec2.detail.summary.tls_state, TlsCaptureState::BypassTunnel);
+
+        // 3. Strict TLS client (simulating SSL Pinning / untrusted CA) triggers tls_pinning_suspected.
+        let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c3.write_all(
+            format!("CONNECT 127.0.0.1:{port_a} HTTP/1.1\r\nHost: 127.0.0.1:{port_a}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (h3, _) = read_http_response_head(&mut c3).await.unwrap();
+        assert_eq!(parse_raw_response_head(&h3).0, StatusCode::OK);
+        let strict = build_tls_client_connector(false, vec![b"http/1.1".to_vec()]);
+        let err = strict
+            .connect(parse_server_name("127.0.0.1").unwrap(), c3)
+            .await;
+        assert!(err.is_err());
+        let rec3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec3.detail.summary.error_code.as_deref(),
+            Some("capture.tls_pinning_suspected")
+        );
+
+        task_a.abort();
+        task_b.abort();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_raw_tcp_preview_exact_64kib_boundary_and_eof() {
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        *ctx.ca_trust_state.write().unwrap() = CaTrustState::Trusted;
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.https_decrypt_mode = HttpsDecryptMode::All;
+            s.always_bypass_upstream_for_local = true;
+            s.capture_raw_tcp_preview = true;
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        // 1. Exact 64 KiB boundary: NOT truncated.
+        let exact_len = 64 * 1024usize;
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l1.accept().await.unwrap();
+            let mut buf = vec![0u8; exact_len];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&vec![b'Y'; exact_len]).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+        let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c1.write_all(
+            format!("CONNECT 127.0.0.1:{p1} HTTP/1.1\r\nHost: 127.0.0.1:{p1}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (h1, _) = read_http_response_head(&mut c1).await.unwrap();
+        assert_eq!(parse_raw_response_head(&h1).0, StatusCode::OK);
+        c1.write_all(&vec![b'X'; exact_len]).await.unwrap();
+        let mut resp1 = Vec::new();
+        c1.read_to_end(&mut resp1).await.unwrap();
+        drop(c1);
+        assert_eq!(resp1.len(), exact_len);
+        let rec1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!rec1.detail.summary.req_truncated);
+        assert!(!rec1.detail.summary.resp_truncated);
+        assert_eq!(rec1.request_body_blob.len(), exact_len);
+        assert_eq!(rec1.response_body_blob.len(), exact_len);
+
+        // 2. Preview disabled with 70 KiB: blobs empty, sizes exact.
+        ctx.settings.write().unwrap().capture_raw_tcp_preview = false;
+        let big_len = 70 * 1024usize;
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2 = l2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l2.accept().await.unwrap();
+            let mut buf = vec![0u8; big_len];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&vec![b'Z'; big_len]).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c2.write_all(
+            format!("CONNECT 127.0.0.1:{p2} HTTP/1.1\r\nHost: 127.0.0.1:{p2}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (h2, _) = read_http_response_head(&mut c2).await.unwrap();
+        assert_eq!(parse_raw_response_head(&h2).0, StatusCode::OK);
+        c2.write_all(&vec![b'W'; big_len]).await.unwrap();
+        let mut resp2 = Vec::new();
+        c2.read_to_end(&mut resp2).await.unwrap();
+        drop(c2);
+        assert_eq!(resp2.len(), big_len);
+        let rec2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rec2.request_body_blob.is_empty());
+        assert!(!rec2.detail.request_body_is_base64);
+        assert_eq!(rec2.detail.summary.request_size, big_len as u64);
+        assert_eq!(rec2.detail.summary.response_size, big_len as u64);
+
+        // 3. Immediate EOF after CONNECT exits cleanly with no hang.
+        let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c3.write_all(
+            format!("CONNECT 127.0.0.1:{p2} HTTP/1.1\r\nHost: 127.0.0.1:{p2}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (h3, _) = read_http_response_head(&mut c3).await.unwrap();
+        assert_eq!(parse_raw_response_head(&h3).0, StatusCode::OK);
+        drop(c3);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn istqb_h2c_non_zero_grpc_status_and_loop_guard() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("14"));
+                        trailers.insert("grpc-message", HeaderValue::from_static("unavailable"));
+                        let body = Full::new(Bytes::new())
+                            .with_trailers(async move { Some(Ok::<_, Infallible>(trailers)) })
+                            .map_err(|never| match never {})
+                            .boxed();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/grpc")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let (ctx, mut rx) = make_test_shared_context();
+        let proxy = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = proxy.port();
+
+        let c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req1 = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{origin_port}/svc.Api/Down"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp1 = send_hyper_http2(TokioIo::new(c1), req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let col1 = resp1.into_body().collect().await.unwrap();
+        let tr = col1.trailers().expect("non-zero trailers preserved");
+        assert_eq!(tr.get("grpc-status").and_then(|v| v.to_str().ok()), Some("14"));
+        assert_eq!(tr.get("grpc-message").and_then(|v| v.to_str().ok()), Some("unavailable"));
+        let rec1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec1.detail.protocol, "HTTP/2 (h2c)");
+        assert_eq!(rec1.detail.response_headers.get("grpc-status").map(String::as_str), Some("14"));
+
+        // Hop header loop guard under h2c returns 508 Loop Detected.
+        let c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req2 = Request::builder()
+            .method("GET")
+            .uri(format!("http://127.0.0.1:{origin_port}/loop"))
+            .version(Version::HTTP_2)
+            .header(CAPTURE_HOP_HEADER, "1")
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp2 = send_hyper_http2(TokioIo::new(c2), req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::LOOP_DETECTED);
+
+        proxy.stop().await;
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn istqb_pac_endpoint_wildcard_bind_and_socks5_fallback() {
+        let (ctx, _rx) = make_test_shared_context();
+        {
+            let mut s = ctx.settings.write().unwrap();
+            s.bind_host = "0.0.0.0".to_string();
+            s.upstream_proxy_mode = UpstreamProxyMode::Manual;
+            s.manual_upstream_proxy = Some("socks5://127.0.0.1:1080".to_string());
+        }
+        let server = ProxyServerHandle::start("127.0.0.1", 0, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let proxy_port = server.port();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            resp.contains(&format!("PROXY 127.0.0.1:{proxy_port}; SOCKS5 127.0.0.1:1080; DIRECT")),
+            "got: {resp}"
+        );
+        assert!(!resp.contains("PROXY 0.0.0.0:"));
+
+        server.stop().await;
+    }
 }

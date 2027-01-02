@@ -2548,4 +2548,167 @@ function FindProxyForURL(url, host) {
             ]
         );
     }
+
+    #[test]
+    fn istqb_upstream_routing_pac_and_reverse_proxy_boundaries() {
+        // upstream_routing_rules BVA: 50 rules pass, 51 rejected.
+        let mk_route = |i: usize| UpstreamRouteRule {
+            id: format!("r-{i}"),
+            name: format!("Route {i}"),
+            enabled: true,
+            domains: vec![format!("svc-{i}.test")],
+            proxy_url: None,
+        };
+        let s50 = CaptureSettings {
+            upstream_routing_rules: (0..50).map(mk_route).collect(),
+            ..Default::default()
+        };
+        assert!(s50.validate().is_ok());
+        let s51 = CaptureSettings {
+            upstream_routing_rules: (0..51).map(mk_route).collect(),
+            ..Default::default()
+        };
+        assert_eq!(s51.validate().unwrap_err().code, "capture.invalid_upstream_route");
+
+        // Domain count BVA per rule: 50 pass, 0 and 51 rejected.
+        let mut r_dom = mk_route(0);
+        r_dom.domains = (0..50).map(|i| format!("d{i}.example.com")).collect();
+        assert!(CaptureSettings {
+            upstream_routing_rules: vec![r_dom.clone()],
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        r_dom.domains.push("d50.example.com".to_string());
+        assert!(CaptureSettings {
+            upstream_routing_rules: vec![r_dom.clone()],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        r_dom.domains.clear();
+        assert!(CaptureSettings {
+            upstream_routing_rules: vec![r_dom.clone()],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        r_dom.domains = vec!["bad/domain.test".to_string()];
+        assert!(CaptureSettings {
+            upstream_routing_rules: vec![r_dom],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        // pac_whitelist_domains BVA: 200 pass, 201 rejected.
+        assert!(CaptureSettings {
+            pac_whitelist_domains: (0..200).map(|i| format!("h{i}.test")).collect(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(CaptureSettings {
+            pac_whitelist_domains: (0..201).map(|i| format!("h{i}.test")).collect(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        // reverse_proxy_rules BVA: 20 pass, 21 rejected; port 1023 rejected, 1024 & 65535 pass.
+        let mk_rp = |i: usize, port: u16| ReverseProxyRule {
+            id: format!("rp-{i}"),
+            name: format!("RP {i}"),
+            enabled: true,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: port,
+            target_base_url: "http://127.0.0.1:9000".to_string(),
+            listen_tls: false,
+            tls_host: None,
+        };
+        assert!(CaptureSettings {
+            reverse_proxy_rules: (0..20).map(|i| mk_rp(i, 18000 + i as u16)).collect(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(CaptureSettings {
+            reverse_proxy_rules: (0..21).map(|i| mk_rp(i, 18000 + i as u16)).collect(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CaptureSettings {
+            reverse_proxy_rules: vec![mk_rp(0, 1023)],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CaptureSettings {
+            reverse_proxy_rules: vec![mk_rp(0, 1024), mk_rp(1, 65535)],
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        // Disabled rule colliding with main port is allowed; enabled is rejected.
+        let mut disabled_same = mk_rp(0, 8888);
+        disabled_same.enabled = false;
+        assert!(CaptureSettings {
+            port: 8888,
+            reverse_proxy_rules: vec![disabled_same],
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        // 0.0.0.0 listener colliding with localhost target on same port is rejected.
+        assert!(CaptureSettings {
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                listen_host: "0.0.0.0".to_string(),
+                listen_port: 18080,
+                target_base_url: "http://localhost:18080/api".to_string(),
+                ..mk_rp(0, 18080)
+            }],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        // tls_host length BVA: 253 pass, 254 rejected.
+        assert!(CaptureSettings {
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                listen_tls: true,
+                tls_host: Some("a".repeat(253)),
+                ..mk_rp(0, 18080)
+            }],
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(CaptureSettings {
+            reverse_proxy_rules: vec![ReverseProxyRule {
+                listen_tls: true,
+                tls_host: Some("a".repeat(254)),
+                ..mk_rp(0, 18080)
+            }],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        // extract_pac_proxy_candidates BVA + IPv6 + invalid ports + cap 20.
+        let mut many_pac = String::new();
+        for p in 10000..10025 {
+            many_pac.push_str(&format!("PROXY 10.0.0.1:{p}; "));
+        }
+        many_pac.push_str("PROXY 10.0.0.1:0; PROXY 10.0.0.1:99999; SOCKS5 [::1]:7890; PROXY 127.0.0.1:8888");
+        let capped = extract_pac_proxy_candidates(&many_pac, 8888);
+        assert_eq!(capped.len(), 20);
+        let ipv6 = extract_pac_proxy_candidates(
+            "/* PROXY 127.0.0.1:8888 */ SOCKS5 [::1]:7890; PROXY [::1]:7891",
+            8888,
+        );
+        assert_eq!(
+            ipv6.iter().map(|c| c.url.as_str()).collect::<Vec<_>>(),
+            vec!["socks5://[::1]:7890", "http://[::1]:7891"]
+        );
+    }
 }

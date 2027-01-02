@@ -586,6 +586,49 @@ pub fn build_windows_proxy_override(bypass_domains: &[String]) -> String {
     override_list.join(";")
 }
 
+/// Parses the HTTP/HTTPS endpoint from a Windows `ProxyServer` registry string.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub fn parse_windows_proxy_server(raw: &str) -> (String, u16) {
+    let target = raw
+        .split(';')
+        .find(|part| part.trim().to_ascii_lowercase().starts_with("https="))
+        .or_else(|| {
+            raw.split(';')
+                .find(|part| part.trim().to_ascii_lowercase().starts_with("http="))
+        })
+        .or_else(|| {
+            raw.split(';')
+                .find(|part| !part.contains('='))
+        })
+        .unwrap_or("");
+    let stripped = target
+        .split_once('=')
+        .map(|(_, v)| v)
+        .unwrap_or(target)
+        .trim();
+    if let Some((h, p)) = stripped.rsplit_once(':') {
+        let host = h.trim().trim_matches(|c| c == '[' || c == ']');
+        let port = p.trim().parse::<u16>().unwrap_or(0);
+        return (host.to_string(), port);
+    }
+    (stripped.to_string(), 0)
+}
+
+/// Parses an optional `socks=<host>:<port>` entry from a Windows `ProxyServer` registry string.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub fn parse_windows_proxy_server_socks(raw: &str) -> Option<(String, u16)> {
+    let target = raw
+        .split(';')
+        .find(|part| part.trim().to_ascii_lowercase().starts_with("socks="))?;
+    let val = target.split_once('=')?.1.trim();
+    let (h, p) = val.rsplit_once(':')?;
+    let host = h.trim().trim_matches(|c| c == '[' || c == ']');
+    let port = p.trim().parse::<u16>().ok()?;
+    (!host.is_empty() && port > 0).then(|| (host.to_string(), port))
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use super::{NetworkServiceProxyState, SystemProxyState};
@@ -615,33 +658,6 @@ mod windows {
         None
     }
 
-    fn parse_proxy_server(raw: &str) -> (String, u16) {
-        let target = raw
-            .split(';')
-            .find(|part| part.to_ascii_lowercase().starts_with("https="))
-            .or_else(|| raw.split(';').next())
-            .unwrap_or("");
-        let stripped = target
-            .split_once('=')
-            .map(|(_, v)| v)
-            .unwrap_or(target)
-            .trim();
-        if let Some((h, p)) = stripped.rsplit_once(':') {
-            return (h.to_string(), p.parse::<u16>().unwrap_or(0));
-        }
-        (stripped.to_string(), 0)
-    }
-
-    fn parse_proxy_server_socks(raw: &str) -> Option<(String, u16)> {
-        let target = raw
-            .split(';')
-            .find(|part| part.trim().to_ascii_lowercase().starts_with("socks="))?;
-        let val = target.split_once('=')?.1.trim();
-        let (h, p) = val.rsplit_once(':')?;
-        let port = p.parse::<u16>().ok()?;
-        (!h.is_empty() && port > 0).then(|| (h.to_string(), port))
-    }
-
     fn notify_wininet_refresh() {
         let ps = r#"
 $sig = '[DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'
@@ -668,11 +684,11 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
         let raw_proxy_server = reg_query_value("ProxyServer");
         let (host, port) = raw_proxy_server
             .as_deref()
-            .map(parse_proxy_server)
+            .map(super::parse_windows_proxy_server)
             .unwrap_or_default();
         let (socks_enabled, socks_host, socks_port) = raw_proxy_server
             .as_deref()
-            .and_then(parse_proxy_server_socks)
+            .and_then(super::parse_windows_proxy_server_socks)
             .map(|(h, p)| (enabled, h, p))
             .unwrap_or((false, String::new(), 0));
         let raw_proxy_override = reg_query_value("ProxyOverride");
@@ -758,7 +774,11 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
     pub fn restore_snapshot(snapshot: &SystemProxyState) -> Result<(), DesktopHostError> {
         let mut first_err: Option<DesktopHostError> = None;
         if let Some(svc) = snapshot.services.first() {
-            let enable_val = if svc.http_enabled || svc.https_enabled { "1" } else { "0" };
+            let enable_val = if svc.http_enabled || svc.https_enabled || svc.socks_enabled {
+                "1"
+            } else {
+                "0"
+            };
             match background_std_command("reg")
                 .args(["add", REG_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", enable_val, "/f"])
                 .output()
@@ -993,7 +1013,7 @@ mod linux {
             .linux_mode
             .as_deref()
             .filter(|m| matches!(*m, "none" | "manual" | "auto"))
-            .unwrap_or(if svc.http_enabled || svc.https_enabled {
+            .unwrap_or(if svc.http_enabled || svc.https_enabled || svc.socks_enabled {
                 "manual"
             } else {
                 "none"
@@ -1327,5 +1347,62 @@ mod tests {
             took_over_socks: false,
         };
         assert_eq!(extract_detected_pac_url(&self_pac), None);
+    }
+
+    #[test]
+    fn istqb_windows_proxy_server_parser_and_pac_url_edge_cases() {
+        // EP + BVA + EG for Windows ProxyServer parsing.
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890"),
+            ("127.0.0.1".to_string(), 7890)
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080"),
+            ("127.0.0.1".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;socks=127.0.0.1:1080"),
+            ("127.0.0.1".to_string(), 8080)
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080"),
+            (String::new(), 0)
+        );
+        assert_eq!(
+            parse_windows_proxy_server_socks("http=127.0.0.1:8080;socks=[::1]:1080"),
+            Some(("::1".to_string(), 1080))
+        );
+        assert_eq!(parse_windows_proxy_server_socks("socks=127.0.0.1:0"), None);
+        assert_eq!(parse_windows_proxy_server_socks("socks=127.0.0.1:99999"), None);
+        assert_eq!(parse_windows_proxy_server_socks("socks=:1080"), None);
+        assert_eq!(parse_windows_proxy_server_socks("127.0.0.1:7890"), None);
+
+        // PAC URL extraction edge cases.
+        let mk_pac = |u: &str| SystemProxyState {
+            platform: "macos".to_string(),
+            services: vec![],
+            auto_config_url: Some(u.to_string()),
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
+            took_over_socks: false,
+        };
+        assert_eq!(extract_detected_pac_url(&mk_pac("")), None);
+        assert_eq!(extract_detected_pac_url(&mk_pac("   ")), None);
+        assert_eq!(extract_detected_pac_url(&mk_pac("(null)")), None);
+        assert_eq!(extract_detected_pac_url(&mk_pac("ftp://corp.test/a.pac")), None);
+        assert_eq!(
+            extract_detected_pac_url(&mk_pac("http://localhost:8888/mengdeck.pac")),
+            None
+        );
+        assert_eq!(
+            extract_detected_pac_url(&mk_pac("file:///etc/corp.pac")),
+            Some("file:///etc/corp.pac".to_string())
+        );
+        assert_eq!(
+            extract_detected_pac_url(&mk_pac("http://corp.internal/wpad.dat")),
+            Some("http://corp.internal/wpad.dat".to_string())
+        );
     }
 }
