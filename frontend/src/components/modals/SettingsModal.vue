@@ -43,6 +43,7 @@ import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
   BreakpointScope,
   CaptureSettings,
+  DetectedLocalProxyCandidate,
   HttpsDecryptMode,
   KeyringStatus,
   PkceStartResult,
@@ -50,6 +51,7 @@ import type {
   ReverseProxyRule,
   ServerProfileSummary,
   UpstreamProxyMode,
+  UpstreamRouteRule,
 } from '../../types/host.ts'
 import { suggestedPinningDomains } from '../../utils/captureHelpers.ts'
 import { formatHostError, parseHostError } from '../../utils/hostError.ts'
@@ -93,6 +95,9 @@ const blacklistInput = ref('')
 const bypassInput = ref('')
 const upstreamBypassInput = ref('')
 const pacWhitelistInput = ref('')
+const pacExtractInput = ref('')
+const pacExtractBusy = ref(false)
+const pacExtractedCandidates = ref<DetectedLocalProxyCandidate[]>([])
 const detectedUpstream = ref<string | null>(null)
 const upstreamProbeWarning = ref('')
 const upstreamProbeBusy = ref(false)
@@ -301,6 +306,11 @@ function syncCaptureDraft(): void {
     upstream_bypass_domains: [...(capture.settings.upstream_bypass_domains ?? [])],
     strip_alt_svc_header: capture.settings.strip_alt_svc_header ?? true,
     pac_whitelist_domains: [...(capture.settings.pac_whitelist_domains ?? [])],
+    takeover_system_socks_proxy: capture.settings.takeover_system_socks_proxy ?? false,
+    upstream_routing_rules: (capture.settings.upstream_routing_rules ?? []).map((r) => ({
+      ...r,
+      domains: [...r.domains],
+    })),
     reverse_proxy_rules: (capture.settings.reverse_proxy_rules ?? []).map((r) => ({ ...r })),
     mihomo_controller_enabled: capture.settings.mihomo_controller_enabled ?? false,
     mihomo_controller_url: capture.settings.mihomo_controller_url ?? null,
@@ -750,12 +760,21 @@ async function handleSaveCaptureSettings(): Promise<void> {
     pac_whitelist_domains: [...(captureDraft.value.pac_whitelist_domains ?? [])]
       .map((d) => d.trim())
       .filter(Boolean),
+    takeover_system_socks_proxy: Boolean(captureDraft.value.takeover_system_socks_proxy),
+    upstream_routing_rules: (captureDraft.value.upstream_routing_rules ?? []).map((r) => ({
+      ...r,
+      name: r.name.trim(),
+      domains: r.domains.map((d) => d.trim()).filter(Boolean),
+      proxy_url: r.proxy_url?.trim() || null,
+    })),
     reverse_proxy_rules: (captureDraft.value.reverse_proxy_rules ?? []).map((r) => ({
       ...r,
       name: r.name.trim(),
       listen_host: r.listen_host.trim() || '127.0.0.1',
       listen_port: Math.round(Number(r.listen_port)),
       target_base_url: r.target_base_url.trim(),
+      listen_tls: Boolean(r.listen_tls),
+      tls_host: r.tls_host?.trim() || null,
     })),
     mihomo_controller_enabled: Boolean(captureDraft.value.mihomo_controller_enabled),
     mihomo_controller_url: captureDraft.value.mihomo_controller_url?.trim() || null,
@@ -897,8 +916,55 @@ function addReverseProxyRule(): void {
     listen_host: '127.0.0.1',
     listen_port: candidatePort,
     target_base_url: 'http://127.0.0.1:8080',
+    listen_tls: false,
+    tls_host: null,
   }
   captureDraft.value.reverse_proxy_rules = [...current, nextRule]
+}
+
+function addUpstreamRouteRule(): void {
+  const current = captureDraft.value.upstream_routing_rules ?? []
+  const id = globalThis.crypto?.randomUUID?.() ?? `ur-${Date.now()}-${current.length}`
+  const nextRule: UpstreamRouteRule = {
+    id,
+    name: `Route ${current.length + 1}`,
+    enabled: true,
+    domains: [],
+    proxy_url: null,
+  }
+  captureDraft.value.upstream_routing_rules = [...current, nextRule]
+}
+
+function removeUpstreamRouteRule(id: string): void {
+  captureDraft.value.upstream_routing_rules = (
+    captureDraft.value.upstream_routing_rules ?? []
+  ).filter((r) => r.id !== id)
+}
+
+function updateUpstreamRouteDomains(rule: UpstreamRouteRule, raw: string): void {
+  rule.domains = splitCsvOrLines(raw)
+}
+
+async function handleExtractPacCandidates(overrideSource?: string): Promise<void> {
+  if (pacExtractBusy.value) return
+  const source = (overrideSource ?? pacExtractInput.value).trim()
+  if (!source) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  pacExtractBusy.value = true
+  try {
+    const found = await capture.extractPacCandidates(source)
+    pacExtractedCandidates.value = found
+    if (capture.lastError) {
+      errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+    } else if (found.length === 0) {
+      statusMessage.value = t('capture.settings.pacExtractEmpty')
+    } else {
+      statusMessage.value = t('capture.settings.pacExtractFound', { count: found.length })
+    }
+  } finally {
+    pacExtractBusy.value = false
+  }
 }
 
 function removeReverseProxyRule(id: string): void {
@@ -1808,6 +1874,10 @@ onBeforeUnmount(() => {
                     <span>{{ t('capture.settings.autoSystemProxyLabel') }}</span>
                   </label>
                   <label class="check-row">
+                    <input v-model="captureDraft.takeover_system_socks_proxy" type="checkbox" />
+                    <span>{{ t('capture.settings.takeoverSocksLabel') }}</span>
+                  </label>
+                  <label class="check-row">
                     <input v-model="captureDraft.capture_loopback" type="checkbox" />
                     <span>{{ t('capture.settings.captureLoopbackLabel') }}</span>
                   </label>
@@ -1925,6 +1995,99 @@ onBeforeUnmount(() => {
                   >
                     {{ t('capture.settings.detectedOsPacHint', { url: capture.status.detected_os_pac_url }) }}
                   </p>
+                  <div class="domain-block">
+                    <div class="domain-head">
+                      <span class="setting-label">{{ t('capture.settings.upstreamRoutesTitle') }}</span>
+                      <button type="button" class="sm-btn sm-btn--sm" @click="addUpstreamRouteRule">
+                        <Plus :size="12" aria-hidden="true" />
+                        <span>{{ t('capture.settings.upstreamRouteAddBtn') }}</span>
+                      </button>
+                    </div>
+                    <span class="section-hint">{{ t('capture.settings.upstreamRoutesHint') }}</span>
+                    <div
+                      v-for="rule in captureDraft.upstream_routing_rules ?? []"
+                      :key="rule.id"
+                      class="domain-block"
+                    >
+                      <div class="inline-row">
+                        <label class="check-row">
+                          <input v-model="rule.enabled" type="checkbox" />
+                          <span>{{ t('capture.settings.reverseProxyEnabledLabel') }}</span>
+                        </label>
+                        <input
+                          v-model="rule.name"
+                          type="text"
+                          class="sm-input grow-input"
+                          :placeholder="t('capture.settings.upstreamRouteNamePlaceholder')"
+                        />
+                        <button
+                          type="button"
+                          class="sm-btn sm-btn--sm"
+                          :aria-label="t('capture.settings.upstreamRouteRemoveBtn')"
+                          @click="removeUpstreamRouteRule(rule.id)"
+                        >
+                          <Trash2 :size="12" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div class="inline-row">
+                        <input
+                          type="text"
+                          class="sm-input sm-mono grow-input"
+                          :value="rule.domains.join(', ')"
+                          :placeholder="t('capture.settings.upstreamRouteDomainsPlaceholder')"
+                          @change="updateUpstreamRouteDomains(rule, ($event.target as HTMLInputElement).value)"
+                        />
+                        <input
+                          v-model="rule.proxy_url"
+                          type="text"
+                          class="sm-input sm-mono grow-input"
+                          :placeholder="t('capture.settings.upstreamRouteProxyPlaceholder')"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <div class="domain-block">
+                    <span class="setting-label">{{ t('capture.settings.pacExtractTitle') }}</span>
+                    <span class="section-hint">{{ t('capture.settings.pacExtractHint') }}</span>
+                    <div class="inline-row">
+                      <input
+                        v-model="pacExtractInput"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.pacExtractPlaceholder')"
+                        @keydown.enter.prevent="handleExtractPacCandidates()"
+                      />
+                      <button
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="pacExtractBusy"
+                        @click="handleExtractPacCandidates()"
+                      >
+                        {{ t('capture.settings.pacExtractBtn') }}
+                      </button>
+                      <button
+                        v-if="capture.status.detected_os_pac_url"
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        :disabled="pacExtractBusy"
+                        @click="handleExtractPacCandidates(capture.status.detected_os_pac_url)"
+                      >
+                        {{ t('capture.settings.pacExtractOsBtn') }}
+                      </button>
+                    </div>
+                    <div v-if="pacExtractedCandidates.length > 0" class="chip-wrap">
+                      <button
+                        v-for="cand in pacExtractedCandidates"
+                        :key="cand.url"
+                        type="button"
+                        class="sm-btn sm-btn--sm"
+                        @click="handleApplyTunCandidate(cand.url)"
+                      >
+                        <span class="sm-mono">{{ cand.url }}</span>
+                        <span>· {{ t('capture.settings.applyCandidateBtn') }}</span>
+                      </button>
+                    </div>
+                  </div>
                   <p v-if="upstreamProbeWarning" class="upstream-probe-warn" role="alert">
                     {{ upstreamProbeWarning }}
                   </p>
@@ -2123,6 +2286,19 @@ onBeforeUnmount(() => {
                         type="text"
                         class="sm-input sm-mono grow-input"
                         :placeholder="t('capture.settings.reverseProxyTargetPlaceholder')"
+                      />
+                    </div>
+                    <div class="inline-row">
+                      <label class="check-row">
+                        <input v-model="rule.listen_tls" type="checkbox" />
+                        <span>{{ t('capture.settings.reverseProxyTlsLabel') }}</span>
+                      </label>
+                      <input
+                        v-if="rule.listen_tls"
+                        v-model="rule.tls_host"
+                        type="text"
+                        class="sm-input sm-mono grow-input"
+                        :placeholder="t('capture.settings.reverseProxyTlsHostPlaceholder')"
                       />
                     </div>
                     <p

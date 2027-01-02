@@ -718,6 +718,7 @@ pub fn run() {
             commands::capture_set_system_proxy,
             commands::capture_detect_upstream_proxy,
             commands::capture_detect_tun_upstream_proxies,
+            commands::capture_extract_pac_candidates,
             commands::capture_generate_mihomo_merge_yaml,
             commands::capture_test_mihomo_controller,
             commands::capture_probe_upstream_proxy,

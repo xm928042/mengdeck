@@ -1147,15 +1147,27 @@ export interface ReverseProxyRule {
   listen_host: string
   listen_port: number
   target_base_url: string
+  listen_tls?: boolean
+  tls_host?: string | null
+}
+
+export interface UpstreamRouteRule {
+  id: string
+  name: string
+  enabled: boolean
+  domains: string[]
+  proxy_url?: string | null
 }
 
 export interface CaptureSettings {
   port: number
   bind_host: string
   auto_system_proxy: boolean
+  takeover_system_socks_proxy?: boolean
   capture_loopback: boolean
   upstream_proxy_mode: UpstreamProxyMode
   manual_upstream_proxy: string | null
+  upstream_routing_rules?: UpstreamRouteRule[]
   https_decrypt_mode: HttpsDecryptMode
   decrypt_whitelist: string[]
   decrypt_blacklist: string[]

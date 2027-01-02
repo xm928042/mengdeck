@@ -32,7 +32,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -52,7 +53,8 @@ use crate::capture::mitm_ca::MitmCaManager;
 use crate::capture::rewrite::{infer_content_type_for_path, RewriteEngine, MAX_MAP_LOCAL_FILE_BYTES};
 use crate::capture::types::{
     classify_resource_type_with_context, effective_throttle_params, generate_pac_script,
-    normalize_host, should_bypass_upstream_proxy, should_decrypt_host_port, CaTrustState,
+    normalize_host, resolve_upstream_route_for_host, should_bypass_upstream_proxy,
+    should_decrypt_host_port, CaTrustState,
     CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary, CaptureSettings, CaptureTiming,
     CapturedWsFrame, HttpsDecryptMode, InterceptAction, InterceptPhase, PendingIntercept,
     ReverseProxyRule, RewriteRuleKind, TlsCaptureState, UpstreamProxyMode,
@@ -149,11 +151,16 @@ impl ProxySharedContext {
         }
     }
 
-    /// Returns the effective upstream proxy for `host`, returning `None` when local/private
-    /// or `upstream_bypass_domains` rules match.
+    /// Returns the effective upstream proxy for `host`:
+    /// 1. Explicit `upstream_routing_rules` (first enabled matching rule wins; empty URL = direct);
+    /// 2. Local/private & `upstream_bypass_domains` bypass (`None`);
+    /// 3. Active global upstream proxy.
     #[must_use]
     pub fn effective_upstream_proxy_for_host(&self, host: &str) -> Option<String> {
         let settings = self.snapshot_settings();
+        if let Some(routed) = resolve_upstream_route_for_host(host, &settings) {
+            return routed;
+        }
         if should_bypass_upstream_proxy(host, &settings) {
             return None;
         }
@@ -410,6 +417,28 @@ impl ReverseProxyServerHandle {
             rule_name: rule.name.clone(),
         };
 
+        let tls_acceptor = if rule.listen_tls {
+            ctx.ca.ensure_loaded()?;
+            let cert_host = rule
+                .tls_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let h = rule.listen_host.trim().trim_matches(|c| c == '[' || c == ']');
+                    if h == "0.0.0.0" || h == "::" {
+                        "localhost".to_string()
+                    } else {
+                        h.to_string()
+                    }
+                });
+            let server_cfg = ctx.ca.issue_leaf_config(&cert_host)?;
+            Some(tokio_rustls::TlsAcceptor::from(server_cfg))
+        } else {
+            None
+        };
+
         let addr_str = format_host_port(&rule.listen_host, rule.listen_port);
         let listener = TcpListener::bind(&addr_str).await.map_err(|err| {
             DesktopHostError::new(
@@ -446,6 +475,7 @@ impl ReverseProxyServerHandle {
                                 };
                                 let conn_ctx = Arc::clone(&ctx);
                                 let conn_target = target.clone();
+                                let conn_tls = tls_acceptor.clone();
                                 let local_addr = stream.local_addr().unwrap_or(bound_addr);
                                 let conn_app = conn_ctx.app_resolver.resolve_connection_async(
                                     client_addr,
@@ -454,39 +484,87 @@ impl ReverseProxyServerHandle {
                                 );
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let svc = service_fn(move |req: Request<Incoming>| {
-                                        let req_ctx = Arc::clone(&conn_ctx);
-                                        let req_target = conn_target.clone();
-                                        let req_app = conn_app.clone();
-                                        async move {
-                                            if req.method() == Method::CONNECT {
-                                                return Ok::<_, Infallible>(build_error_response(
-                                                    StatusCode::METHOD_NOT_ALLOWED,
-                                                    "capture.reverse_proxy_connect_unsupported",
-                                                    "CONNECT is not supported on a reverse proxy capture listener",
-                                                ));
-                                            }
-                                            Ok::<_, Infallible>(
-                                                handle_http_forward(
-                                                    req,
-                                                    client_addr,
-                                                    req_ctx,
-                                                    req_app,
-                                                    "http",
-                                                    None,
-                                                    TlsCaptureState::PlainHttp,
-                                                    Some(req_target),
+                                    if let Some(acceptor) = conn_tls {
+                                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                                            TLS_HANDSHAKE_TIMEOUT,
+                                            acceptor.accept(stream),
+                                        )
+                                        .await
+                                        else {
+                                            return;
+                                        };
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let req_ctx = Arc::clone(&conn_ctx);
+                                            let req_target = conn_target.clone();
+                                            let req_app = conn_app.clone();
+                                            async move {
+                                                if req.method() == Method::CONNECT {
+                                                    return Ok::<_, Infallible>(build_error_response(
+                                                        StatusCode::METHOD_NOT_ALLOWED,
+                                                        "capture.reverse_proxy_connect_unsupported",
+                                                        "CONNECT is not supported on a reverse proxy capture listener",
+                                                    ));
+                                                }
+                                                Ok::<_, Infallible>(
+                                                    handle_http_forward(
+                                                        req,
+                                                        client_addr,
+                                                        req_ctx,
+                                                        req_app,
+                                                        "https",
+                                                        None,
+                                                        TlsCaptureState::MitmDecrypted,
+                                                        Some(req_target),
+                                                    )
+                                                    .await,
                                                 )
-                                                .await,
-                                            )
-                                        }
-                                    });
-                                    let _ = server_http1::Builder::new()
-                                        .preserve_header_case(true)
-                                        .title_case_headers(true)
-                                        .serve_connection(TokioIo::new(stream), svc)
-                                        .with_upgrades()
-                                        .await;
+                                            }
+                                        });
+                                        let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+                                        builder
+                                            .http1()
+                                            .preserve_header_case(true)
+                                            .title_case_headers(true);
+                                        let _ = builder
+                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
+                                            .await;
+                                    } else {
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let req_ctx = Arc::clone(&conn_ctx);
+                                            let req_target = conn_target.clone();
+                                            let req_app = conn_app.clone();
+                                            async move {
+                                                if req.method() == Method::CONNECT {
+                                                    return Ok::<_, Infallible>(build_error_response(
+                                                        StatusCode::METHOD_NOT_ALLOWED,
+                                                        "capture.reverse_proxy_connect_unsupported",
+                                                        "CONNECT is not supported on a reverse proxy capture listener",
+                                                    ));
+                                                }
+                                                Ok::<_, Infallible>(
+                                                    handle_http_forward(
+                                                        req,
+                                                        client_addr,
+                                                        req_ctx,
+                                                        req_app,
+                                                        "http",
+                                                        None,
+                                                        TlsCaptureState::PlainHttp,
+                                                        Some(req_target),
+                                                    )
+                                                    .await,
+                                                )
+                                            }
+                                        });
+                                        let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+                                        builder
+                                            .http1()
+                                            .preserve_header_case(true)
+                                            .title_case_headers(true);
+                                        let _ = builder
+                                            .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                                            .await;
+                                    }
                                 });
                             }
                             Err(_) => {
@@ -6612,6 +6690,8 @@ mod tests {
             listen_host: "127.0.0.1".to_string(),
             listen_port: 0,
             target_base_url: format!("http://127.0.0.1:{origin_port}/api"),
+            listen_tls: false,
+            tls_host: None,
         };
         let rp = ReverseProxyServerHandle::start(&rule, Arc::clone(&ctx))
             .await
@@ -6658,6 +6738,59 @@ mod tests {
         let (head, _) = read_http_response_head(&mut conn_stream).await.unwrap();
         let (status, _, _) = parse_raw_response_head(&head);
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        rp.stop().await;
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_tls_listener_serves_https_with_ca_leaf_cert() {
+        let (origin_port, origin_task) = spawn_echo_upstream().await;
+        let (ctx, mut rx) = make_test_shared_context();
+        ctx.ca.ensure_loaded().unwrap();
+        ctx.bound_port.store(8888, Ordering::Relaxed);
+        let rule = ReverseProxyRule {
+            id: "rp-tls".to_string(),
+            name: "OrdersTls".to_string(),
+            enabled: true,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: 0,
+            target_base_url: format!("http://127.0.0.1:{origin_port}/secure"),
+            listen_tls: true,
+            tls_host: Some("127.0.0.1".to_string()),
+        };
+        let rp = ReverseProxyServerHandle::start(&rule, Arc::clone(&ctx))
+            .await
+            .unwrap();
+        let rp_port = rp.port();
+
+        let connector = build_tls_client_connector(true, vec![b"http/1.1".to_vec()]);
+        let tcp = TcpStream::connect(("127.0.0.1", rp_port)).await.unwrap();
+        let tls = connector
+            .connect(parse_server_name("127.0.0.1").unwrap(), tcp)
+            .await
+            .unwrap();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/ping?tls=1")
+            .header(HOST, format!("127.0.0.1:{rp_port}"))
+            .body(full_box_body(Bytes::new()))
+            .unwrap();
+        let resp = send_hyper_http1(TokioIo::new(tls), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(body_str.contains("/secure/ping?tls=1"), "got: {body_str}");
+
+        let rec = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.detail.summary.tls_state, TlsCaptureState::MitmDecrypted);
+        assert_eq!(
+            rec.detail.summary.outbound_route.as_deref(),
+            Some("reverse_proxy")
+        );
 
         rp.stop().await;
         origin_task.abort();

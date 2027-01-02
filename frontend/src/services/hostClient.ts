@@ -268,6 +268,7 @@ export const HOST_IPC_COMMANDS = {
   captureSetSystemProxy: 'capture_set_system_proxy',
   captureDetectUpstreamProxy: 'capture_detect_upstream_proxy',
   captureDetectTunUpstreamProxies: 'capture_detect_tun_upstream_proxies',
+  captureExtractPacCandidates: 'capture_extract_pac_candidates',
   captureGenerateMihomoMergeYaml: 'capture_generate_mihomo_merge_yaml',
   captureTestMihomoController: 'capture_test_mihomo_controller',
   captureProbeUpstreamProxy: 'capture_probe_upstream_proxy',
@@ -1614,9 +1615,11 @@ export function createBrowserDemoTransport(): HostTransport {
     port: 8888,
     bind_host: '127.0.0.1',
     auto_system_proxy: false,
+    takeover_system_socks_proxy: false,
     capture_loopback: false,
     upstream_proxy_mode: 'auto_follow_original',
     manual_upstream_proxy: null,
+    upstream_routing_rules: [],
     https_decrypt_mode: 'all',
     decrypt_whitelist: [],
     decrypt_blacklist: [],
@@ -3844,6 +3847,26 @@ export function createBrowserDemoTransport(): HostTransport {
         return demoCaptureStatus.active_upstream_proxy
       case HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies:
         return [...(demoCaptureStatus.tun_detected_upstream_candidates ?? [])]
+      case HOST_IPC_COMMANDS.captureExtractPacCandidates: {
+        const raw = String(args.pacTextOrUrl ?? '')
+        const re = /\b(PROXY|HTTP|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+([a-zA-Z0-9._\-[\]:]+):(\d{1,5})\b/gi
+        const seen = new Set<string>()
+        const results: DetectedLocalProxyCandidate[] = []
+        let m: RegExpExecArray | null
+        while ((m = re.exec(raw)) !== null) {
+          const kind = m[1].toUpperCase()
+          const host = m[2]
+          const port = Number(m[3])
+          if (!Number.isInteger(port) || port <= 0 || port > 65535) continue
+          const scheme = kind === 'HTTPS' ? 'https' : kind.startsWith('SOCKS') ? 'socks5' : 'http'
+          const url = `${scheme}://${host}:${port}`
+          if (!seen.has(url)) {
+            seen.add(url)
+            results.push({ url, port, label: `PAC (${kind} ${host}:${port})`, protocol: scheme })
+          }
+        }
+        return results
+      }
       case HOST_IPC_COMMANDS.captureGenerateMihomoMergeYaml: {
         const req = (args.request ?? {}) as Partial<MihomoMergeRequest>
         const returnPort = req.return_listener_port ?? 17891
@@ -5940,6 +5963,13 @@ export class HostClient {
   captureDetectTunUpstreamProxies(): Promise<DetectedLocalProxyCandidate[]> {
     return this.invoke<DetectedLocalProxyCandidate[]>(
       HOST_IPC_COMMANDS.captureDetectTunUpstreamProxies,
+    )
+  }
+
+  captureExtractPacCandidates(pacTextOrUrl: string): Promise<DetectedLocalProxyCandidate[]> {
+    return this.invoke<DetectedLocalProxyCandidate[]>(
+      HOST_IPC_COMMANDS.captureExtractPacCandidates,
+      { pacTextOrUrl },
     )
   }
 

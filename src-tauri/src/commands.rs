@@ -1628,6 +1628,14 @@ pub async fn capture_detect_tun_upstream_proxies(
 }
 
 #[tauri::command]
+pub async fn capture_extract_pac_candidates(
+    capture: State<'_, CaptureManager>,
+    pac_text_or_url: String,
+) -> Result<Vec<crate::capture::types::DetectedLocalProxyCandidate>, DesktopHostError> {
+    capture.extract_pac_candidates(pac_text_or_url).await
+}
+
+#[tauri::command]
 pub fn capture_generate_mihomo_merge_yaml(
     capture: State<'_, CaptureManager>,
     request: crate::capture::mihomo::MihomoMergeRequest,

@@ -43,6 +43,8 @@ pub struct SystemProxyState {
     pub linux_mode: Option<String>,
     #[serde(default)]
     pub linux_ignore_hosts: Option<String>,
+    #[serde(default)]
+    pub took_over_socks: bool,
 }
 
 /// Abstract OS proxy adapter (mocked in unit tests to never touch developer networking).
@@ -50,13 +52,14 @@ pub trait OsProxyBackend: Send + Sync {
     /// Captures the current OS proxy state across active network services / scopes.
     fn snapshot_current(&self) -> Result<SystemProxyState, DesktopHostError>;
 
-    /// Points OS HTTP/HTTPS proxy settings to `bind_host:port` with `bypass_domains`.
+    /// Points OS HTTP/HTTPS (and optionally SOCKS) proxy settings to `bind_host:port` with `bypass_domains`.
     fn apply_proxy(
         &self,
         snapshot: &SystemProxyState,
         bind_host: &str,
         port: u16,
         bypass_domains: &[String],
+        include_socks: bool,
     ) -> Result<(), DesktopHostError>;
 
     /// Restores the OS proxy configuration captured in `snapshot`.
@@ -157,7 +160,10 @@ pub fn is_proxy_owned_by_port(current: &SystemProxyState, expected_port: u16) ->
         let https_owned = svc.https_enabled
             && is_loopback_host(&svc.https_host)
             && svc.https_port == expected_port;
-        http_owned || https_owned
+        let socks_owned = svc.socks_enabled
+            && is_loopback_host(&svc.socks_host)
+            && svc.socks_port == expected_port;
+        http_owned || https_owned || socks_owned
     })
 }
 
@@ -198,18 +204,19 @@ impl OsProxyBackend for NativeOsProxyBackend {
         bind_host: &str,
         port: u16,
         bypass_domains: &[String],
+        include_socks: bool,
     ) -> Result<(), DesktopHostError> {
         #[cfg(target_os = "macos")]
         {
-            macos::apply_proxy(snapshot, bind_host, port, bypass_domains)
+            macos::apply_proxy(snapshot, bind_host, port, bypass_domains, include_socks)
         }
         #[cfg(target_os = "windows")]
         {
-            windows::apply_proxy(snapshot, bind_host, port, bypass_domains)
+            windows::apply_proxy(snapshot, bind_host, port, bypass_domains, include_socks)
         }
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
-            linux::apply_proxy(snapshot, bind_host, port, bypass_domains)
+            linux::apply_proxy(snapshot, bind_host, port, bypass_domains, include_socks)
         }
     }
 
@@ -427,6 +434,7 @@ mod macos {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         })
     }
 
@@ -435,6 +443,7 @@ mod macos {
         bind_host: &str,
         port: u16,
         bypass_domains: &[String],
+        include_socks: bool,
     ) -> Result<(), DesktopHostError> {
         if snapshot.services.is_empty() {
             return Err(DesktopHostError::new(
@@ -458,6 +467,16 @@ mod macos {
                 .and_then(|_| run_networksetup(&["-setsecurewebproxy", &svc.name, bind_host, &port_str]))
                 .and_then(|_| run_networksetup(&["-setwebproxystate", &svc.name, "on"]))
                 .and_then(|_| run_networksetup(&["-setsecurewebproxystate", &svc.name, "on"]))
+                .and_then(|_| {
+                    if include_socks {
+                        run_networksetup(&["-setsocksfirewallproxy", &svc.name, bind_host, &port_str])
+                            .and_then(|_| {
+                                run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"])
+                            })
+                    } else {
+                        Ok(String::new())
+                    }
+                })
                 .and_then(|_| run_networksetup(&args));
             applied.push(svc);
             if let Err(err) = res {
@@ -469,6 +488,7 @@ mod macos {
                     raw_proxy_override: None,
                     linux_mode: None,
                     linux_ignore_hosts: None,
+                    took_over_socks: include_socks,
                 };
                 let _ = restore_snapshot(&partial);
                 return Err(err);
@@ -498,6 +518,18 @@ mod macos {
                 }
             } else if let Err(err) = run_networksetup(&["-setsecurewebproxystate", &svc.name, "off"]) {
                 first_err.get_or_insert(err);
+            }
+
+            if svc.socks_enabled && !svc.socks_host.is_empty() && svc.socks_port > 0 {
+                let p = svc.socks_port.to_string();
+                let _ = run_networksetup(&["-setsocksfirewallproxy", &svc.name, &svc.socks_host, &p]);
+                if let Err(err) = run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "on"]) {
+                    first_err.get_or_insert(err);
+                }
+            } else if snapshot.took_over_socks {
+                if let Err(err) = run_networksetup(&["-setsocksfirewallproxystate", &svc.name, "off"]) {
+                    first_err.get_or_insert(err);
+                }
             }
 
             let mut bypass_args: Vec<&str> = vec!["-setproxybypassdomains", &svc.name];
@@ -600,6 +632,16 @@ mod windows {
         (stripped.to_string(), 0)
     }
 
+    fn parse_proxy_server_socks(raw: &str) -> Option<(String, u16)> {
+        let target = raw
+            .split(';')
+            .find(|part| part.trim().to_ascii_lowercase().starts_with("socks="))?;
+        let val = target.split_once('=')?.1.trim();
+        let (h, p) = val.rsplit_once(':')?;
+        let port = p.parse::<u16>().ok()?;
+        (!h.is_empty() && port > 0).then(|| (h.to_string(), port))
+    }
+
     fn notify_wininet_refresh() {
         let ps = r#"
 $sig = '[DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'
@@ -628,6 +670,11 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
             .as_deref()
             .map(parse_proxy_server)
             .unwrap_or_default();
+        let (socks_enabled, socks_host, socks_port) = raw_proxy_server
+            .as_deref()
+            .and_then(parse_proxy_server_socks)
+            .map(|(h, p)| (enabled, h, p))
+            .unwrap_or((false, String::new(), 0));
         let raw_proxy_override = reg_query_value("ProxyOverride");
         let bypass_domains = raw_proxy_override
             .as_deref()
@@ -652,6 +699,9 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
                 https_host: host,
                 https_port: port,
                 bypass_domains,
+                socks_enabled,
+                socks_host,
+                socks_port,
                 ..Default::default()
             }],
             auto_config_url,
@@ -659,6 +709,7 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
             raw_proxy_override,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         })
     }
 
@@ -667,8 +718,13 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
         bind_host: &str,
         port: u16,
         bypass_domains: &[String],
+        include_socks: bool,
     ) -> Result<(), DesktopHostError> {
-        let addr = format!("{bind_host}:{port}");
+        let addr = if include_socks {
+            format!("http={bind_host}:{port};https={bind_host}:{port};socks={bind_host}:{port}")
+        } else {
+            format!("{bind_host}:{port}")
+        };
         let override_str = super::build_windows_proxy_override(bypass_domains);
 
         for args in [
@@ -827,6 +883,10 @@ mod linux {
         let https_port = gsettings_get("org.gnome.system.proxy.https", "port")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(0);
+        let socks_host = gsettings_get("org.gnome.system.proxy.socks", "host").unwrap_or_default();
+        let socks_port = gsettings_get("org.gnome.system.proxy.socks", "port")
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
         let auto_config_url = gsettings_get("org.gnome.system.proxy", "autoconfig-url")
             .filter(|s| !s.is_empty());
         let linux_ignore_hosts = gsettings_get("org.gnome.system.proxy", "ignore-hosts");
@@ -842,6 +902,9 @@ mod linux {
                 https_host,
                 https_port,
                 bypass_domains: Vec::new(),
+                socks_enabled: enabled && !socks_host.is_empty() && socks_port > 0,
+                socks_host,
+                socks_port,
                 ..Default::default()
             }],
             auto_config_url,
@@ -849,6 +912,7 @@ mod linux {
             raw_proxy_override: None,
             linux_mode: Some(mode),
             linux_ignore_hosts,
+            took_over_socks: false,
         })
     }
 
@@ -857,12 +921,17 @@ mod linux {
         bind_host: &str,
         port: u16,
         bypass_domains: &[String],
+        include_socks: bool,
     ) -> Result<(), DesktopHostError> {
         let port_str = port.to_string();
         gsettings_set("org.gnome.system.proxy.http", "host", bind_host)?;
         gsettings_set("org.gnome.system.proxy.http", "port", &port_str)?;
         gsettings_set("org.gnome.system.proxy.https", "host", bind_host)?;
         gsettings_set("org.gnome.system.proxy.https", "port", &port_str)?;
+        if include_socks {
+            gsettings_set("org.gnome.system.proxy.socks", "host", bind_host)?;
+            gsettings_set("org.gnome.system.proxy.socks", "port", &port_str)?;
+        }
         let ignore_val = if bypass_domains.is_empty() {
             "@as []".to_string()
         } else {
@@ -900,6 +969,17 @@ mod linux {
                 "port",
                 &svc.https_port.to_string(),
             );
+        }
+        if !svc.socks_host.is_empty() && svc.socks_port > 0 {
+            let _ = gsettings_set("org.gnome.system.proxy.socks", "host", &svc.socks_host);
+            let _ = gsettings_set(
+                "org.gnome.system.proxy.socks",
+                "port",
+                &svc.socks_port.to_string(),
+            );
+        } else if snapshot.took_over_socks {
+            let _ = gsettings_set("org.gnome.system.proxy.socks", "host", "");
+            let _ = gsettings_set("org.gnome.system.proxy.socks", "port", "0");
         }
         if let Some(ignore_raw) = snapshot.linux_ignore_hosts.as_deref() {
             let _ = gsettings_set("org.gnome.system.proxy", "ignore-hosts", ignore_raw);
@@ -960,6 +1040,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         assert_eq!(
             extract_detected_upstream_proxy(&snapshot, 8888),
@@ -984,6 +1065,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: Some("manual".to_string()),
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         assert_eq!(
             extract_detected_upstream_proxy(&ipv6_snap, 8888),
@@ -1025,6 +1107,7 @@ mod tests {
                 bind_host: &str,
                 port: u16,
                 bypass: &[String],
+                include_socks: bool,
             ) -> Result<(), DesktopHostError> {
                 let mut cur = self.current.lock().unwrap();
                 cur.services[0].http_enabled = true;
@@ -1033,7 +1116,13 @@ mod tests {
                 cur.services[0].https_enabled = true;
                 cur.services[0].https_host = bind_host.to_string();
                 cur.services[0].https_port = port;
+                if include_socks {
+                    cur.services[0].socks_enabled = true;
+                    cur.services[0].socks_host = bind_host.to_string();
+                    cur.services[0].socks_port = port;
+                }
                 cur.services[0].bypass_domains = bypass.to_vec();
+                cur.took_over_socks = include_socks;
                 Ok(())
             }
             fn restore_snapshot(&self, snapshot: &SystemProxyState) -> Result<(), DesktopHostError> {
@@ -1060,6 +1149,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         let backend = FakeBackend {
             current: Arc::new(Mutex::new(initial.clone())),
@@ -1071,14 +1161,17 @@ mod tests {
         );
 
         backend
-            .apply_proxy(&snap, "127.0.0.1", 8888, &["localhost".to_string()])
+            .apply_proxy(&snap, "127.0.0.1", 8888, &["localhost".to_string()], false)
             .unwrap();
         assert_eq!(backend.current.lock().unwrap().services[0].http_port, 8888);
 
         backend
-            .apply_proxy(&snap, "127.0.0.1", 9888, &["localhost".to_string()])
+            .apply_proxy(&snap, "127.0.0.1", 9888, &["localhost".to_string()], true)
             .unwrap();
         assert_eq!(backend.current.lock().unwrap().services[0].http_port, 9888);
+        assert!(backend.current.lock().unwrap().services[0].socks_enabled);
+        assert_eq!(backend.current.lock().unwrap().services[0].socks_port, 9888);
+        assert!(is_proxy_owned_by_port(&backend.current.lock().unwrap(), 9888));
 
         backend.restore_snapshot(&snap).unwrap();
         assert_eq!(*backend.current.lock().unwrap(), initial);
@@ -1169,6 +1262,7 @@ mod tests {
                 raw_proxy_override: None,
                 linux_mode: None,
                 linux_ignore_hosts: None,
+                took_over_socks: false,
             }
         };
 
@@ -1177,6 +1271,11 @@ mod tests {
         assert!(!is_proxy_owned_by_port(&state(true, "127.0.0.1", 7890, true, "127.0.0.1", 7890), 8888));
         assert!(!is_proxy_owned_by_port(&state(false, "127.0.0.1", 8888, false, "127.0.0.1", 8888), 8888));
         assert!(!is_proxy_owned_by_port(&state(true, "127.0.0.1", 8888, false, "", 0), 0));
+        let mut socks_only = state(false, "", 0, false, "", 0);
+        socks_only.services[0].socks_enabled = true;
+        socks_only.services[0].socks_host = "127.0.0.1".to_string();
+        socks_only.services[0].socks_port = 8888;
+        assert!(is_proxy_owned_by_port(&socks_only, 8888));
     }
 
     #[test]
@@ -1206,6 +1305,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         assert_eq!(
             extract_detected_upstream_proxy(&socks_snap, 8888),
@@ -1224,6 +1324,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         assert_eq!(extract_detected_pac_url(&self_pac), None);
     }

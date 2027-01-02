@@ -163,9 +163,11 @@ const DEFAULT_SETTINGS: CaptureSettings = {
   port: 8888,
   bind_host: '127.0.0.1',
   auto_system_proxy: false,
+  takeover_system_socks_proxy: false,
   capture_loopback: false,
   upstream_proxy_mode: 'auto_follow_original',
   manual_upstream_proxy: null,
+  upstream_routing_rules: [],
   https_decrypt_mode: 'all',
   decrypt_whitelist: [],
   decrypt_blacklist: [],
@@ -1432,6 +1434,18 @@ export const useCaptureStore = defineStore('capture', () => {
       const candidates = await client.captureDetectTunUpstreamProxies()
       status.value = await client.captureGetStatus()
       return candidates
+    } catch (err: unknown) {
+      lastError.value = parseHostError(err)
+      return []
+    }
+  }
+
+  async function extractPacCandidates(
+    pacTextOrUrl: string,
+  ): Promise<DetectedLocalProxyCandidate[]> {
+    lastError.value = null
+    try {
+      return await client.captureExtractPacCandidates(pacTextOrUrl)
     } catch (err: unknown) {
       lastError.value = parseHostError(err)
       return []
@@ -3153,6 +3167,7 @@ export const useCaptureStore = defineStore('capture', () => {
     quickUpdatePort,
     detectUpstreamProxy,
     detectTunUpstreamProxies,
+    extractPacCandidates,
     generateMihomoMergeYaml,
     testMihomoController,
     applyDetectedTunUpstream,

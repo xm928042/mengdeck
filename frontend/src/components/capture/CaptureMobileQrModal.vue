@@ -33,6 +33,7 @@ const lanEnabled = computed<boolean>(
 )
 const certPageUrl = computed<string>(() => `http://${activeIp.value}:${activePort.value}/cert`)
 const certDownloadUrl = computed<string>(() => `http://${activeIp.value}:${activePort.value}/ca.crt`)
+const pacLanUrl = computed<string>(() => `http://${activeIp.value}:${activePort.value}/proxy.pac`)
 
 const qrCode = computed(() => {
   if (!hasRealLanIp.value) return null
@@ -237,6 +238,21 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeyDown))
                       class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
                       :title="t('capture.mobile.copyCertUrlBtn')"
                       @click="copyValue(certDownloadUrl, 'capture.mobile.certUrlCopied')"
+                    >
+                      <Copy :size="12" />
+                    </button>
+                  </div>
+                </div>
+
+                <div class="meta-kv">
+                  <span class="meta-label">{{ t('capture.mobile.pacLanLabel') }}</span>
+                  <div class="copy-row">
+                    <code class="sm-mono meta-code truncate">{{ pacLanUrl }}</code>
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+                      :title="t('capture.mobile.copyPacLanBtn')"
+                      @click="copyValue(pacLanUrl, 'capture.mobile.pacLanCopied')"
                     >
                       <Copy :size="12" />
                     </button>

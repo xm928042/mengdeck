@@ -37,7 +37,8 @@ use crate::capture::sys_proxy::{
     OsProxyBackend, SystemProxyState,
 };
 use crate::capture::types::{
-    effective_bypass_domains, normalize_host, BreakpointScope, CaInfo, CaTrustState,
+    effective_bypass_domains, extract_pac_proxy_candidates, normalize_host, BreakpointScope, CaInfo,
+    CaTrustState,
     CaptureBreakpointRule, CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary,
     CaptureLanInfo, CaptureListFilter, CaptureRewriteRule, CaptureSettings, CaptureStatus,
     CaptureUndoActionKind, CaptureUndoMeta, CaptureUndoResult, DetectedLocalProxyCandidate,
@@ -838,9 +839,16 @@ impl CaptureManager {
                             let bind = local_proxy_host(&new_settings.bind_host).to_string();
                             let port = new_server.port();
                             let bypass = effective_bypass_domains(&new_settings);
+                            let include_socks = new_settings.takeover_system_socks_proxy;
                             let os_state_apply = os_state.clone();
                             let apply_res = tokio::task::spawn_blocking(move || {
-                                backend.apply_proxy(&os_state_apply, &bind, port, &bypass)
+                                backend.apply_proxy(
+                                    &os_state_apply,
+                                    &bind,
+                                    port,
+                                    &bypass,
+                                    include_socks,
+                                )
                             })
                             .await
                             .unwrap_or_else(|e| {
@@ -919,7 +927,8 @@ impl CaptureManager {
         }
 
         let bypass_changed = old_settings.capture_loopback != new_settings.capture_loopback
-            || old_settings.bypass_domains != new_settings.bypass_domains;
+            || old_settings.bypass_domains != new_settings.bypass_domains
+            || old_settings.takeover_system_socks_proxy != new_settings.takeover_system_socks_proxy;
         if !bind_changed && bypass_changed && self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
             self.sync_active_os_proxy_bypass(&new_settings).await?;
         }
@@ -1034,7 +1043,7 @@ impl CaptureManager {
                         .map(|st| (st, snap.upstream_proxy_url.clone()))
                 });
 
-            let (os_state, detected_upstream) = if let Some((orig, orig_upstream)) = reused_state {
+            let (mut os_state, detected_upstream) = if let Some((orig, orig_upstream)) = reused_state {
                 (orig, orig_upstream)
             } else {
                 let backend = Arc::clone(&self.inner.os_backend);
@@ -1060,6 +1069,7 @@ impl CaptureManager {
 
             let service_names: Vec<String> =
                 os_state.services.iter().map(|s| s.name.clone()).collect();
+            os_state.took_over_socks = settings.takeover_system_socks_proxy;
             let snapshot = SysProxySnapshot {
                 id: Uuid::new_v4().to_string(),
                 platform: os_state.platform.clone(),
@@ -1076,9 +1086,16 @@ impl CaptureManager {
             let backend_apply = Arc::clone(&self.inner.os_backend);
             let bind_host = local_proxy_host(&settings.bind_host).to_string();
             let bypass = effective_bypass_domains(&settings);
+            let include_socks = settings.takeover_system_socks_proxy;
             let os_state_apply = os_state.clone();
             let apply_res = tokio::task::spawn_blocking(move || {
-                backend_apply.apply_proxy(&os_state_apply, &bind_host, active_port, &bypass)
+                backend_apply.apply_proxy(
+                    &os_state_apply,
+                    &bind_host,
+                    active_port,
+                    &bypass,
+                    include_socks,
+                )
             })
             .await
             .map_err(|e| {
@@ -1328,6 +1345,92 @@ impl CaptureManager {
         build_mihomo_merge_yaml(&req, port)
     }
 
+    /// Statically extracts candidate upstream proxy endpoints from pasted PAC text or a PAC URL
+    /// without executing any JavaScript.
+    pub async fn extract_pac_candidates(
+        &self,
+        pac_text_or_url: String,
+    ) -> Result<Vec<DetectedLocalProxyCandidate>, DesktopHostError> {
+        let trimmed = pac_text_or_url.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own_port = {
+            let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+            if bound > 0 {
+                bound
+            } else {
+                self.get_settings().port
+            }
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        let pac_text = if lower.starts_with("http://") || lower.starts_with("https://") {
+            let parsed = url::Url::parse(trimmed).map_err(|err| {
+                DesktopHostError::new(
+                    "capture.invalid_pac_url",
+                    format!("PAC 地址格式无效：{err}"),
+                    format!("Invalid PAC URL: {err}"),
+                )
+            })?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(DesktopHostError::new(
+                    "capture.invalid_pac_url",
+                    "PAC 地址禁止嵌入账号密码",
+                    "PAC URL must not embed credentials",
+                ));
+            }
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("创建 PAC 拉取客户端失败：{err}"),
+                        format!("Failed to build PAC HTTP client: {err}"),
+                    )
+                })?;
+            let resp = client.get(parsed).send().await.map_err(|err| {
+                DesktopHostError::new(
+                    "capture.pac_fetch_failed",
+                    format!("拉取 PAC 文件失败：{err}"),
+                    format!("Failed to fetch PAC file: {err}"),
+                )
+            })?;
+            if !resp.status().is_success() {
+                return Err(DesktopHostError::new(
+                    "capture.pac_fetch_failed",
+                    format!("拉取 PAC 文件返回 HTTP {}", resp.status().as_u16()),
+                    format!("PAC fetch returned HTTP {}", resp.status().as_u16()),
+                ));
+            }
+            let bytes = resp.bytes().await.map_err(|err| {
+                DesktopHostError::new(
+                    "capture.pac_fetch_failed",
+                    format!("读取 PAC 响应失败：{err}"),
+                    format!("Failed to read PAC response body: {err}"),
+                )
+            })?;
+            if bytes.len() > 256 * 1024 {
+                return Err(DesktopHostError::new(
+                    "capture.pac_too_large",
+                    "PAC 文件超过 256 KiB 上限",
+                    "PAC file exceeds the 256 KiB limit",
+                ));
+            }
+            String::from_utf8_lossy(&bytes).to_string()
+        } else {
+            if trimmed.len() > 512 * 1024 {
+                return Err(DesktopHostError::new(
+                    "capture.pac_too_large",
+                    "PAC 文本超过 512 KiB 上限",
+                    "PAC text exceeds the 512 KiB limit",
+                ));
+            }
+            trimmed.to_string()
+        };
+        Ok(extract_pac_proxy_candidates(&pac_text, own_port))
+    }
+
     pub async fn test_mihomo_controller(
         &self,
         controller_url: String,
@@ -1506,8 +1609,11 @@ impl CaptureManager {
         let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
         let port = if bound > 0 { bound } else { settings.port };
         let bypass = effective_bypass_domains(settings);
+        let include_socks = settings.takeover_system_socks_proxy;
         let backend_check = Arc::clone(&backend);
-        tokio::task::spawn_blocking(move || backend.apply_proxy(&os_state, &bind, port, &bypass))
+        tokio::task::spawn_blocking(move || {
+            backend.apply_proxy(&os_state, &bind, port, &bypass, include_socks)
+        })
             .await
             .map_err(|e| {
                 DesktopHostError::internal(
@@ -3228,6 +3334,7 @@ mod tests {
             bind_host: &str,
             port: u16,
             bypass: &[String],
+            include_socks: bool,
         ) -> Result<(), DesktopHostError> {
             if *self.fail_apply_port.lock().unwrap() == Some(port) {
                 return Err(DesktopHostError::new(
@@ -3243,7 +3350,13 @@ mod tests {
             st.services[0].https_enabled = true;
             st.services[0].https_host = bind_host.to_string();
             st.services[0].https_port = port;
+            if include_socks {
+                st.services[0].socks_enabled = true;
+                st.services[0].socks_host = bind_host.to_string();
+                st.services[0].socks_port = port;
+            }
             st.services[0].bypass_domains = bypass.to_vec();
+            st.took_over_socks = include_socks;
             Ok(())
         }
         fn restore_snapshot(&self, snapshot: &SystemProxyState) -> Result<(), DesktopHostError> {
@@ -3368,6 +3481,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         let backend = Arc::new(FakeOsBackend::new(initial_os));
         let mgr = CaptureManager::new(
@@ -3925,6 +4039,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         let backend = Arc::new(FakeOsBackend::new(initial_os));
         let mgr = CaptureManager::new(
@@ -4695,6 +4810,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         let mut settings = mgr.get_settings();
         settings.port = 18888;
@@ -4733,6 +4849,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
 
         // Calling set_system_proxy(true) twice must reuse stale original (7890) and be idempotent.
@@ -5115,6 +5232,7 @@ mod tests {
             raw_proxy_override: None,
             linux_mode: None,
             linux_ignore_hosts: None,
+            took_over_socks: false,
         };
         let mut settings = mgr.get_settings();
         settings.port = 18891;
